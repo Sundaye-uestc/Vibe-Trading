@@ -514,6 +514,18 @@ def _result_data_gone(content: Any) -> bool:
     return _is_cleared(content) or content == _STUB_RESULT_CONTENT
 
 
+def _tag_result_view(content: str, field: str, call_id: str) -> str:
+    """Annotate the model view; persisted tool evidence remains byte-for-byte original."""
+    try:
+        result = json.loads(content)
+    except (TypeError, ValueError):
+        result = None
+    if isinstance(result, dict):
+        result[field] = call_id
+        return json.dumps(result, ensure_ascii=False)
+    return f"{content}\n[{field}: {call_id}]"
+
+
 def _slim_result_receipt(content: Any) -> str | None:
     """Keep the complete-result locator intact while dropping its preview."""
     if not isinstance(content, str):
@@ -1078,6 +1090,7 @@ class AgentLoop:
         event_callback: Optional[Callable[[str, Dict[str, Any]], None]] = None,
         max_iterations: Optional[int] = None,
         persistent_memory: Optional[Any] = None,
+        cancel_event: threading.Event | None = None,
     ) -> None:
         """Initialize AgentLoop.
 
@@ -1090,6 +1103,7 @@ class AgentLoop:
                 default) defers to ``VIBE_TRADING_MAX_ITERATIONS`` and finally
                 to :data:`DEFAULT_MAX_ITERATIONS`.
             persistent_memory: PersistentMemory for cross-session recall.
+            cancel_event: Optional caller-owned stop signal for this turn and its tools.
         """
         self.registry = prepare_registry(registry)
         self.llm = llm
@@ -1127,7 +1141,11 @@ class AgentLoop:
         # Capture successful identities before context collapse can stub args.
         # Skipped/error call IDs never enter this ledger.
         self._successful_call_keys: dict[str, tuple[str, str]] = {}
-        self._cancel_event = threading.Event()
+        # Preserve the latest of multiple deliveries when compression removes it.
+        # Values are bounded model-facing results (or immutable result locators).
+        self._superseded_read_replays: dict[tuple[str, str], tuple[str, str]] = {}
+        self._owns_cancel_event = cancel_event is None
+        self._cancel_event = cancel_event if cancel_event is not None else threading.Event()
         self._previous_summary: str = ""
         self._persistent_memory = persistent_memory
         self._run_iteration: int = 0
@@ -1244,12 +1262,12 @@ class AgentLoop:
         # Preserve cancellation accepted while the first run is queued.  A
         # completed loop may still be reused deliberately, so clear terminal
         # state only after the first run has begun.
-        if self._has_run:
+        if self._has_run and self._owns_cancel_event:
             self._cancel_event.clear()
-        else:
-            self._has_run = True
+        self._has_run = True
         self._called_ok = set()
         self._successful_call_keys = {}
+        self._superseded_read_replays.clear()
         self._previous_summary = ""
         self._released_fallback = False
         self._released_fallback_reason = None
@@ -2002,7 +2020,7 @@ class AgentLoop:
                     not self._cancel_event.is_set()
                     and self._tool_progress.finish_iteration()
                 ):
-                    limitation = (self._grounding.market_data_limitation() or self._grounding.daily_move_summary()
+                    limitation = (self._grounding.source_limitation() or self._grounding.daily_move_summary()
                                   if self._grounding else "")
                     if limitation:
                         final_content = limitation
@@ -2266,7 +2284,18 @@ class AgentLoop:
         compact_requested = False
         focus_topic = ""
         batch_message_start = len(messages)
-        execution_plan: list[tuple[Any, str | None]] = []
+        pending_reads: list[Any] = []
+
+        def flush_pending_reads() -> None:
+            if self._cancel_event.is_set() or self._budget_stop_reason:
+                pending_reads.clear()
+                return
+            if len(pending_reads) == 1:
+                self._execute_single(pending_reads[0], context, messages, trace, react_trace, iteration)
+            elif pending_reads:
+                self._batch_execute(pending_reads, context, messages, trace, react_trace, iteration)
+            pending_reads.clear()
+
         deferred_codes: dict[str, list[str]] = {}
         if self._cancel_event.is_set() or self._budget_stop_reason:
             return compact_requested, focus_topic
@@ -2289,8 +2318,11 @@ class AgentLoop:
             return compact_requested, focus_topic
 
         for tc in tool_calls:
+            if self._cancel_event.is_set() or self._budget_stop_reason:
+                return compact_requested, focus_topic
             # Layer 4: compact tool — mark then defer execution
             if tc.name == "compact":
+                flush_pending_reads()
                 compact_requested = True
                 focus_topic = tc.arguments.get("focus_topic", "")
                 messages.append(context.format_tool_result(tc.id, "compact", '{"status":"ok","message":"Compressing..."}'))
@@ -2299,9 +2331,17 @@ class AgentLoop:
 
             tool_def = self.registry.get(tc.name)
             is_repeatable = tool_def.repeatable if tool_def else False
+            readonly = bool(tool_def and getattr(tool_def, "is_readonly", False))
+            fresh_read = readonly and bool((tc.arguments or {}).get("no_cache"))
+            if not readonly:
+                # A write is a barrier for both execution and cache lookups in
+                # this very provider batch (read v1, write, read v2).
+                flush_pending_reads()
+                if self._cancel_event.is_set() or self._budget_stop_reason:
+                    return compact_requested, focus_topic
             market_field = getattr(tool_def, "market_identity_argument", None)
             if (market_field and self._grounding is not None
-                    and batch_identity_status == "locked" and self._is_tool_readonly(tc.name)):
+                    and batch_identity_status == "locked" and readonly):
                 ready, deferred = self._grounding.partition_market_codes(
                     tc.arguments.get(market_field), batch_authorized_symbols,
                 )
@@ -2323,6 +2363,7 @@ class AgentLoop:
             # the second one would be skipped without ever running.
             dedup_key = self._identical_call_key(tc.name, tc.arguments)
             if dedup_key is not None and self._tool_progress.is_blocked(dedup_key):
+                flush_pending_reads()
                 failed_result = json.dumps(
                     {
                         "status": "error",
@@ -2343,8 +2384,9 @@ class AgentLoop:
             if (
                 dedup_key is not None
                 and dedup_key in self._called_ok
-                and not is_repeatable
+                and not is_repeatable and not fresh_read
             ):
+                flush_pending_reads()
                 logger.warning(f"Blocked duplicate call: {tc.name} (already succeeded)")
                 skip_msg = json.dumps({"skipped": True, "reason": f"{tc.name} already completed successfully. Use the previous result."})
                 messages.append(context.format_tool_result(tc.id, tc.name, skip_msg))
@@ -2366,14 +2408,10 @@ class AgentLoop:
                     batch_identity_status=batch_identity_status if market_field else previous_status,
                 )
                 if not authorization.allowed:
-                    execution_plan.append(
-                        (
-                            tc,
-                            authorization.error_payload(
-                                tc.name,
-                                self._grounding.identity_summary(),
-                            ),
-                        )
+                    flush_pending_reads()
+                    self._record_blocked_tool_call(
+                        tc, authorization.error_payload(tc.name, self._grounding.identity_summary()),
+                        context, messages, trace, react_trace, iteration,
                     )
                     continue
 
@@ -2385,100 +2423,53 @@ class AgentLoop:
             # 5-9x each (2026-08-20 INTC run) to re-verify numbers it could
             # no longer see. Serve an identical prior call from cache instead.
             cache_ttl = self._identical_cache_ttl(tool_def)
-            if cache_ttl > 0:
-                cache_key = self._identical_call_key(tc.name, tc.arguments)
-                cached: str | None = None
-                if cache_key is not None and cache_key in self._called_identical:
-                    stored_at = self._identical_cached_at.get(cache_key, 0.0)
-                    if cache_ttl == float("inf") or (
-                        _time.time() - stored_at
-                    ) <= cache_ttl:
-                        cached = redact_tool_result(self._called_identical[cache_key])
-                        self._called_identical[cache_key] = cached
-                if cached is not None:
+            cache_key = dedup_key
+            replay = self._superseded_read_replays.pop(cache_key, None)
+            delivered = None
+            if replay is not None and not fresh_read:
+                source_call_id, receipt = replay
+                delivered = _tag_result_view(receipt, "_restored_from_call_id", source_call_id)
+                event_type = "tool_result_replayed"
+            elif cache_ttl > 0 and not fresh_read and cache_key in self._called_identical:
+                stored_at = self._identical_cached_at.get(cache_key, 0.0)
+                if cache_ttl == float("inf") or _time.time() - stored_at <= cache_ttl:
+                    cached = redact_tool_result(self._called_identical[cache_key])
+                    self._called_identical[cache_key] = cached
                     if self._grounding is not None and tc.name == "search_symbol":
                         # A different lookup variant or a later conflicting
                         # result supersedes the cached payload's authority.
                         if (prior_resolution is None
                                 or prior_resolution.status not in {"locked", "ambiguous", "not_found"}
                                 or self._successful_call_keys.get(prior_resolution.source_tool_call_id) != cache_key):
-                            execution_plan.append((tc, None))
+                            pending_reads.append(tc)
                             continue
                         self._grounding.ingest_tool_result(
                             tool_name=tc.name, arguments=tc.arguments, result=cached,
                             call_id=prior_resolution.source_tool_call_id, success=True,
                         )
-                    messages.append(context.format_tool_result(
-                        tc.id, tc.name, deliver_tool_result(cached, self.memory.run_dir, self.registry)
-                    ))
-                    self._pending_tool_observations.add(tc.id)
-                    self._successful_call_keys[tc.id] = cache_key
-                    self._called_ok.add(cache_key)
-                    trace.write({
-                        "type": "tool_result_cached",
-                        "iter": iteration,
-                        "tool": tc.name,
-                        "call_id": tc.id,
-                    })
-                    react_trace.append({"type": "tool_result_cached", "tool": tc.name})
-                    self._emit(
-                        "tool_result",
-                        {
-                            "tool": tc.name,
-                            "status": "ok",
-                            "elapsed_ms": 0,
-                            "preview": cached[:200],
-                            "call_id": tc.id,
-                            "cached": True,
-                        },
-                    )
-                    continue
-
-            execution_plan.append((tc, None))
-
-        # Preserve provider tool-result ordering. A synthetic blocked result
-        # acts as a batch boundary, while adjacent authorized calls retain the
-        # existing readonly-parallel/write-serial scheduler.
-        authorized_segment: list[Any] = []
-
-        def flush_authorized_segment() -> None:
-            if not authorized_segment:
-                return
-            if len(authorized_segment) == 1:
-                self._execute_single(
-                    authorized_segment[0],
-                    context,
-                    messages,
-                    trace,
-                    react_trace,
-                    iteration,
-                )
-            else:
-                self._batch_execute(
-                    authorized_segment,
-                    context,
-                    messages,
-                    trace,
-                    react_trace,
-                    iteration,
-                )
-            authorized_segment.clear()
-
-        for tc, blocked_result in execution_plan:
-            if blocked_result is None:
-                authorized_segment.append(tc)
+                    delivered = deliver_tool_result(cached, self.memory.run_dir, self.registry)
+                    event_type = "tool_result_cached"
+            if delivered is not None:
+                flush_pending_reads()
+                messages.append(context.format_tool_result(tc.id, tc.name, delivered))
+                self._pending_tool_observations.add(tc.id)
+                self._successful_call_keys[tc.id] = cache_key
+                self._called_ok.add(cache_key)
+                trace.write({
+                    "type": event_type, "iter": iteration, "tool": tc.name, "call_id": tc.id,
+                    **({"source_call_id": source_call_id} if event_type == "tool_result_replayed" else {}),
+                })
+                react_trace.append({"type": event_type, "tool": tc.name})
+                self._emit("tool_result", {"tool": tc.name, "status": "ok", "elapsed_ms": 0,
+                                          "preview": delivered[:200], "call_id": tc.id, "cached": True})
                 continue
-            flush_authorized_segment()
-            self._record_blocked_tool_call(
-                tc,
-                blocked_result,
-                context,
-                messages,
-                trace,
-                react_trace,
-                iteration,
-            )
-        flush_authorized_segment()
+
+            if readonly:
+                pending_reads.append(tc)
+            else:
+                self._execute_single(tc, context, messages, trace, react_trace, iteration)
+
+        flush_pending_reads()
 
         self._attach_resolution_feedback(tool_calls, messages[batch_message_start:])
         if deferred_codes:
@@ -3171,7 +3162,7 @@ class AgentLoop:
 
         A readable result for another argument variant, or a synthetic skip,
         cannot satisfy "use the previous result". Keep an exact call gated if
-        any successful copy survives; never re-open mutating tools just because
+        its latest successful delivery survives; never re-open mutating tools just because
         their results were compacted away.
 
         Args:
@@ -3184,7 +3175,7 @@ class AgentLoop:
         Returns:
             The tool names re-opened, for callers and tests to assert on.
         """
-        readable_before = self._readable_success_keys(messages)
+        readable_before = self._readable_success_results(messages)
         _microcompact(messages, target_tokens=target_tokens, measure=measure,
                       preserve_tool_call_ids=preserve_tool_call_ids)
         unreadable_tools = self._unblock_lost_readonly_results(messages, readable_before)
@@ -3196,24 +3187,51 @@ class AgentLoop:
             })
         return unreadable_tools
 
-    def _readable_success_keys(self, messages: list) -> set[tuple[str, str]]:
-        """Identify surviving successful results, not synthetic skip/stub calls."""
+    def _readable_success_results(self, messages: list) -> dict[str, str]:
+        """Snapshot delivered content by successful call ID before messages are mutated."""
         return {
-            self._successful_call_keys[msg["tool_call_id"]]
+            msg["tool_call_id"]: msg["content"]
             for msg in messages
             if msg.get("role") == "tool"
             and msg.get("tool_call_id") in self._successful_call_keys
-            and not _result_data_gone(msg.get("content"))
+            and isinstance(msg.get("content"), str)
+            and not _result_data_gone(msg["content"])
         }
 
     def _unblock_lost_readonly_results(
-        self, messages: list, readable_before: set[tuple[str, str]]
+        self, messages: list, readable_before: dict[str, str]
     ) -> list[str]:
-        """Recover only lost exact queries; context loss cannot replay writes."""
-        lost = readable_before - self._readable_success_keys(messages)
-        reopened = {
-            key for key in lost & self._called_ok if self._is_tool_readonly(key[0])
-        }
+        """Recover lost reads by the latest successful delivery of each exact query."""
+        after = self._readable_success_results(messages)
+        before_keys = {self._successful_call_keys[call_id] for call_id in readable_before}
+        latest = {}
+        revised = set()
+        for call_id, key in self._successful_call_keys.items():
+            if key in latest:
+                revised.add(key)
+            latest[key] = call_id
+        reopened = set()
+        for key in self._called_ok & before_keys:
+            call_id = latest[key]
+            if call_id in after or not self._is_tool_readonly(key[0]):
+                continue
+            reopened.add(key)
+            tool = self.registry.get(key[0])
+            if (key in revised and call_id in readable_before and not tool.repeatable
+                    and self._identical_cache_ttl(tool) == 0 and key[0] != "search_symbol"):
+                # A summary or surviving copy can describe an older version.
+                # Restore the last actual delivery (which can be a file locator).
+                self._superseded_read_replays[key] = (call_id, readable_before[call_id])
+        # The regular re-read remains available if many distinct versions no
+        # longer fit. Each saved value is already bounded at tool delivery.
+        while len(self._superseded_read_replays) > 32:
+            self._superseded_read_replays.pop(next(iter(self._superseded_read_replays)))
+        # A small old delivery may still fit after the latest one was pruned.
+        # Tell the model which evidence was superseded before it relies on it.
+        for msg in messages:
+            call_id = msg.get("tool_call_id")
+            if call_id in after and (key := self._successful_call_keys[call_id]) in reopened:
+                msg["content"] = _tag_result_view(after[call_id], "_superseded_by_compacted_call_id", latest[key])
         self._called_ok.difference_update(reopened)
         return sorted({key[0] for key in reopened})
 
@@ -3229,7 +3247,7 @@ class AgentLoop:
             within a run), the declared ``cache_ttl`` for a read-only data fetch
             that opted in, and 0.0 when the tool is not cacheable at all.
         """
-        if tool_def is None:
+        if tool_def is None or not getattr(tool_def, "is_readonly", False):
             return 0.0
         try:
             ttl = float(getattr(tool_def, "cache_ttl", 0.0) or 0.0)
@@ -3306,6 +3324,14 @@ class AgentLoop:
             )
         if success:
             recorded_key = self._identical_call_key(tc.name, tc.arguments)
+            if (update_memory and not self._is_tool_readonly(tc.name)
+                    and getattr(self.registry.get(tc.name), "invalidates_readonly_cache", True)):
+                self._called_ok = {key for key in self._called_ok if not self._is_tool_readonly(key[0])}
+                self._superseded_read_replays.clear()
+                for key in list(self._called_identical):
+                    if not getattr(self.registry.get(key[0]), "deterministic", False):
+                        self._called_identical.pop(key)
+                        self._identical_cached_at.pop(key, None)
             if recorded_key is not None:
                 self._called_ok.add(recorded_key)
                 self._successful_call_keys[tc.id] = recorded_key
@@ -3356,6 +3382,7 @@ class AgentLoop:
             envelope = json.loads(result)
             if (tc.name, envelope.get("error_code")) in (
                 ("get_market_data", "market_data_unavailable"), ("get_stock_news", "unsupported_news_market"),
+                ("read_url", "verification_required"), ("read_url", "empty_content"),
             ):
                 outcome = "no_data"
         truncated = deliver_tool_result(result, self.memory.run_dir, self.registry)
@@ -3455,7 +3482,7 @@ class AgentLoop:
             for msg in messages:
                 f.write(json.dumps(msg, default=str, ensure_ascii=False) + "\n")
 
-        readable_before = self._readable_success_keys(messages)
+        readable_before = self._readable_success_results(messages)
         system_msg = messages[0]
         body = messages[1:]
 

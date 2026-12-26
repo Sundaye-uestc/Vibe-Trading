@@ -125,9 +125,17 @@ def recover_recorded_interpretation(sessions_dir: Path, runs: Path, attempt: Att
             if not original:
                 ledger.validate_final_answer(body)
                 continue
+            expected_facts = original["facts_sha256"]
+            matches_facts = _hash(ledger.verified_facts_for_revision()) == expected_facts
+            if (not matches_facts and "facts_format" not in original
+                    and recorded.get("team_observation_inventory") == ledger.team_inventory_for_model()):
+                # The previous table layout predates hyperlinks and the quote
+                # availability list. Verify its exact hash against the same
+                # replayed receipts, then validate the draft with current rules.
+                matches_facts = _hash(ledger.verified_facts_for_revision(facts_format=1)) == expected_facts
             if (ledger._completed_team_report != receipt
                     or ledger.authorized_symbols != set(recorded["identity"]["authorized_symbols"])
-                    or _hash(ledger.verified_facts_for_revision()) != original["facts_sha256"]):
+                    or not matches_facts):
                 raise TeamRecoveryError("The report, identity or verified observations differ from the original audit.")
             checked = ledger.validate_final_answer(body, interpretation_only=True)
             if restored is None and checked.valid and checked.rendered_answer:

@@ -25,6 +25,9 @@ class BaseTool(ABC):
     parameters: Dict[str, Any] = {}
     repeatable: bool = False
     is_readonly: bool = True
+    # Workspace mutations invalidate earlier reads; a write isolated to a
+    # different store may opt out (for example, cross-session memory).
+    invalidates_readonly_cache: bool = True
     # Opt in only for read tools whose provider understands a canonical
     # security identifier. Execution/trading tools never infer permission here.
     market_identity_argument: str | None = None

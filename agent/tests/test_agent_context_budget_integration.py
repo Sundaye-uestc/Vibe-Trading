@@ -199,3 +199,39 @@ def test_collapse_keeps_valid_json_receipt_and_complete_file_locator(create_agen
                 *[{"role": "user", "content": "later"} for _ in range(8)]]
     _context_collapse(messages)
     assert json.loads(messages[1]["content"])["_result_file"] == json.loads(receipt)["_result_file"]
+
+
+def test_run_recovers_post_write_receipt_after_explicit_compact(create_agent, monkeypatch):
+    """The model sees the newest original read on its next turn, with its call ID."""
+    from src.tools.compact_tool import CompactTool
+
+    registry = ToolRegistry()
+    read = Probe("read_dataset", content='{"version":"initial"}')
+    read.repeatable = False
+    read.deterministic = False
+    write = Probe("update_dataset")
+    write.is_readonly = False
+    write.deterministic = False
+
+    def update(**kwargs):
+        read.content = '{"version":"revised"}'
+        return '{"status":"ok"}'
+
+    monkeypatch.setattr(write, "execute", update)
+    for tool in (read, write, CompactTool()):
+        registry.register(tool)
+    model = Model([
+        LLMResponse(tool_calls=[ToolCallRequest("r1", read.name, {}),
+                                ToolCallRequest("w1", write.name, {}),
+                                ToolCallRequest("r2", read.name, {})]),
+        LLMResponse(tool_calls=[ToolCallRequest("summarize", "compact", {})]),
+        LLMResponse(tool_calls=[ToolCallRequest("recover", read.name, {})]),
+        LLMResponse(content="Finished."),
+    ])
+    agent = create_agent(model, registry, max_iterations=5)
+    assert agent.run("Summarize the supplied dataset.")["status"] == "success"
+    assert model.summaries and read.calls == 2
+    assert len(model.requests) == 4
+    view = next(m for m in model.requests[-1][0] if m.get("tool_call_id") == "recover")
+    assert json.loads(view["content"]) == {"version": "revised", "_restored_from_call_id": "r2"}
+    assert list(Path(agent.memory.run_dir).glob("transcript_*.jsonl"))

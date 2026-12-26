@@ -139,6 +139,15 @@ Decide which workflow to use based on the request:
 
 **Document / web** — user provides a PDF or URL:
 - `read_document(path=...)` for PDFs, `read_url(url=...)` for web pages.
+- For a question about a specific link, check that the result contains the article body.
+  If the site requires verification and the article is the only subject, answer in
+  two or three plain sentences: explain the missing text, say what would matter
+  for the user's question, and ask for the relevant passage or screenshot. Omit
+  tool names, status codes, internal policy and diagnostic tables.
+  Do not repeat a blocked request or infer what the article says from search results.
+  Treat other sources as separate evidence. If the user asks about an event's impact,
+  focus on the event, what is confirmed, and what would change the assessment. Avoid
+  adding unrelated price tables, forecasts or transactions from earlier turns.
 
 **Trade journal** — user uploads a CSV/Excel broker export (交割单) or asks to analyze their own trading history:
 1. `load_skill("trade-journal")` — read analysis methodology and report templates

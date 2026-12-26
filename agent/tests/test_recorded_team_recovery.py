@@ -21,7 +21,7 @@ def sha(text):
 
 
 @pytest.fixture
-def recorded(tmp_path, monkeypatch):
+def recorded(tmp_path, monkeypatch, request):
     sid, aid, rid = "example", "original", "run_original"
     prompt = "评估 600522.SH 做多还是做空"
     store = SessionStore(tmp_path / "sessions")
@@ -39,6 +39,17 @@ def recorded(tmp_path, monkeypatch):
     ledger = GroundingLedger(run_dir=run, user_message=prompt)
     team = {"status": "completed", "run_id": "swarm_original", "error": None,
             "tasks": [{"status": "completed", "error": None}], "final_report": "投委会倾向有条件做多。"}
+    old_table = getattr(request, "param", None) == "plain_source_names"
+    if old_table:
+        team["tasks"][0].update(id="economy", agent_id="researcher")
+        team["market_evidence"] = [{
+            "run_id": team["run_id"], "task_id": "economy", "agent_id": "researcher", "call_id": "rate",
+            "tool": "get_macro_series", "observation": {
+                "series_id": "UNRATE", "source": "fred", "source_url": "https://fred.stlouisfed.org/series/UNRATE",
+                "title": "Unemployment Rate", "value": 4.1, "unit": "Percent", "frequency": "Monthly",
+                "date": "2026-10-01",
+            },
+        }]
     quotes = {"600522.SH": [{"trade_date": "2026-11-24", "close": 21.86}],
               "_provenance": {"600522.SH": {"source": "tencent"}}}
     trail = []
@@ -57,7 +68,7 @@ def recorded(tmp_path, monkeypatch):
     q = ledger.validate_final_answer(invalid)
     assert not q.valid
     writer.write({"type": "answer_rejected", "iter": 3, "content": invalid, "issues": q.issues})
-    facts = ledger.verified_facts_for_revision()
+    facts = ledger.verified_facts_for_revision(facts_format=1 if old_table else 2)
     path = run / "artifacts/grounding_evidence.json"
     audit = json.loads(path.read_text())
     drafts = ["委员会倾向有条件做多。做多的前提是盈利兑现，而现金流质量仍需核实。",
@@ -143,3 +154,20 @@ def test_offloaded_draft_requires_original_content_address_and_size(recorded, ba
     with pytest.raises(TeamRecoveryError):
         asyncio.run(svc.recover_team_reply(sid, aid))
     assert len(svc.get_messages(sid)) == 1
+
+
+@pytest.mark.parametrize("recorded", ["plain_source_names"], indirect=True)
+@pytest.mark.parametrize("alter_receipt", [False, True])
+def test_old_public_table_preserves_original_receipts_and_hash(recorded, alter_receipt):
+    svc, sid, aid, _, path = recorded
+    if alter_receipt:
+        audit = json.loads(path.read_text())
+        audit["team_observation_inventory"][0]["source_url"] = "https://example.org/changed"
+        path.write_text(json.dumps(audit))
+        with pytest.raises(TeamRecoveryError):
+            asyncio.run(svc.recover_team_reply(sid, aid))
+        assert len(svc.get_messages(sid)) == 1
+    else:
+        msg = asyncio.run(svc.recover_team_reply(sid, aid))
+        assert "[fred](https://fred.stlouisfed.org/series/UNRATE)" in msg.content
+        assert "4.1 Percent" in msg.content

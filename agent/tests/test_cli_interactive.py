@@ -286,6 +286,9 @@ class TestMainDispatch:
             return 0
 
         monkeypatch.setattr(cli._legacy, "cmd_list", fake_cmd_list)
+        # The wrapper copies the package override into the legacy module.
+        # Restore both globals at teardown, regardless of test ordering.
+        monkeypatch.setattr(cli._legacy, "RUNS_DIR", Path("/tmp/before-sync"))
         monkeypatch.setattr(cli, "RUNS_DIR", Path("/tmp/regression-runs-dir"))
 
         cli.cmd_list(20)

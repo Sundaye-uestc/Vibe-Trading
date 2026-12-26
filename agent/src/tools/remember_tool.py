@@ -25,6 +25,7 @@ class RememberTool(BaseTool):
         "reinforce: provide quality feedback on a memory."
     )
     is_readonly = False
+    invalidates_readonly_cache = False
     parameters = {
         "type": "object",
         "properties": {

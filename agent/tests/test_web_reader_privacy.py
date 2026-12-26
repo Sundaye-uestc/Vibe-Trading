@@ -75,3 +75,46 @@ def test_no_cache_header_opt_in_only(captured):
     assert "x-no-cache" not in {k.lower() for k in captured["headers"]}
     read_url(URL, no_cache=True)
     assert captured["headers"].get("x-no-cache") == "true"
+
+
+@pytest.mark.parametrize("no_cache", [False, True])
+def test_verification_response_is_not_an_article(captured, no_cache):
+    captured["resp"] = _Resp(200, (
+        "Title: Weixin Official Accounts Platform\n\nURL Source: https://mp.weixin.qq.com/s/test\n\n"
+        "Final URL: https://mp.weixin.qq.com/mp/wappoc_appmsgcaptcha?poc_token=private\n\n"
+        "Warning: This page maybe requiring CAPTCHA, please make sure you are authorized to access this page.\n\n"
+        "Markdown Content:\n## 环境异常\n\n当前环境异常，完成验证后即可继续访问。"
+    ))
+    result = read_url("https://mp.weixin.qq.com/s/test", no_cache=no_cache)
+    out = json.loads(result)
+    assert out["status"] == "error"
+    assert out["error_code"] == "verification_required"
+    assert "screenshot" in out["error"]
+    assert "content" not in out and "poc_token" not in result
+
+
+@pytest.mark.parametrize(("text", "code"), [
+    ("\ufeff \r\n\t", "empty_content"),
+    ("Title: News\nURL Source: https://example.com/", "empty_content"),
+    ("Title: News\r\n\r\nMarkdown Content:\r\n  ", "empty_content"),
+    ("Title: Failed\nWarning: Target URL returned error 404: Not Found\n\nMarkdown Content:\nNot found",
+     "upstream_http_error"),
+    ("Title: Failed\nWarning: Target URL returned HTTP 403\n\nForbidden", "upstream_http_error"),
+    ("## 环境异常\n\n当前环境异常，完成验证后即可继续访问。", "verification_required"),
+    ("Title: Just a moment...\n\nMarkdown Content:\nVerify you are human to continue.", "verification_required"),
+])
+def test_reader_http_200_can_still_fail(captured, text, code):
+    captured["resp"] = _Resp(200, text)
+    out = json.loads(read_url(URL))
+    assert out["status"] == "error" and out["error_code"] == code
+    assert "content" not in out
+
+
+def test_article_discussing_errors_is_readable(captured):
+    content = ("Title: CAPTCHA troubleshooting\n\nMarkdown Content:\n"
+               "Warning: Target URL returned error 404: Not Found\n\n"
+               "Verify you are human to continue.\nThis is an example of an error message.")
+    captured["resp"] = _Resp(200, content)
+    out = json.loads(read_url(URL))
+    assert out["status"] == "ok"
+    assert out["content"] == content

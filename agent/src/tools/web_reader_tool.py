@@ -5,6 +5,7 @@ from __future__ import annotations
 import ipaddress
 import json
 import logging
+import re
 from urllib.parse import urlsplit
 
 import requests
@@ -19,6 +20,43 @@ _JINA_PREFIX = "https://r.jina.ai/"
 _TIMEOUT = 30
 _MAX_LENGTH = 8000
 _CACHED_MARKER = "Warning: This is a cached snapshot"
+_TARGET_ERROR = re.compile(
+    r"^Warning:\s*Target URL returned (?:an? )?(?:error|HTTP(?: status(?: code)?)?)[: ]+([45]\d\d)\b",
+    re.I,
+)
+_CAPTCHA_WARNING = re.compile(r"^Warning:.*\b(?:captcha|human verification)\b", re.I)
+_CHALLENGE = re.compile(
+    r"^(?:#{1,6}\s*)?(?:环境异常\s+当前环境异常，完成验证后即可继续访问|"
+    r"(?:just a moment\.*\s+)?(?:verifying (?:that )?you are human|verify (?:that )?you are human|"
+    r"enable javascript and cookies to continue)\b)", re.I,
+)
+
+
+def _page_issue(text: str) -> tuple[str, str] | None:
+    """Distinguish the reader's successful HTTP response from usable page text."""
+    lines = iter(text.lstrip("\ufeff").splitlines())
+    challenge = False
+    body = ""
+    for raw in lines:
+        line = raw.strip()
+        if not line or line.startswith(("Title:", "URL Source:", "Published Time:", "Final URL:")):
+            continue
+        if line.startswith("Warning:"):
+            target_error = _TARGET_ERROR.match(line)
+            if target_error:
+                return "upstream_http_error", f"Target site returned HTTP {target_error[1]}."
+            challenge |= bool(_CAPTCHA_WARNING.match(line))
+            continue
+        # Only interpret the reader's leading metadata. The article can itself
+        # discuss verification pages or contain examples of reader warnings.
+        body = "\n".join([line.removeprefix("Markdown Content:"), *lines]).strip()
+        break
+
+    if challenge or (len(body) < 1500 and _CHALLENGE.match(body)):
+        return "verification_required", "The site returned a verification challenge."
+    if not body:
+        return "empty_content", "The reader returned no page body."
+    return None
 
 
 def _url_allowed(url: str) -> tuple[bool, str]:
@@ -100,6 +138,20 @@ def read_url(url: str, no_cache: bool = False) -> str:
             }, ensure_ascii=False)
 
         text = resp.text
+        issue = _page_issue(text)
+        if issue:
+            code, reason = issue
+            # Do not propagate challenge URLs, session tokens or the interstitial
+            # as if they were the source document.
+            return json.dumps({
+                "status": "error",
+                "error_code": code,
+                "error": (
+                    f"{reason} The original page was not read. Do not infer its contents from other pages. "
+                    "If asked to interpret this page, explain the access issue and ask for pasted text "
+                    "or a screenshot. Attribute any independent sources separately."
+                ),
+            })
         title = ""
         for line in text.split("\n"):
             if line.startswith("Title:"):

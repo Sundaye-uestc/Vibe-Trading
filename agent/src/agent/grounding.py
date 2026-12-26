@@ -34,7 +34,9 @@ from typing import Any, Iterable, Mapping, Sequence
 from src.market_data import FIAT_CODES, canonical_fx_pair
 from src.instrument_query import TREASURY_TENORS as _TREASURY_TENORS, exact_candidate_match, matches_instrument_kind, qualified_symbol
 from src.agent.daily_move import named_indices, render_daily_moves, requested_daily_move
+from src.agent.deal_terms import reported_deal_prices, separate_deal_prices
 from src.agent.team_excerpt import team_decision_excerpt
+from src.agent.source_access import RequestedPages, without_urls
 
 from src.agent.resolution_context import (
     IdentityConstraint,
@@ -271,6 +273,11 @@ _PRIVATE_ASSERTION_RE = re.compile(
 # volume ("traded 1.2M shares") or a corporate event ("the deal closed at a
 # 30% premium" — a percentage, already masked) is not read as a quote.
 _PRICE_VERB_PAST_RE = r"\b(?:closed|opened|traded|quoted|priced|settled|fixed)\s+at\b"
+_REPORTED_CLOSE_RE = re.compile(
+    r"(?:收盘|收报|昨收|前收|\bclos(?:e|ed|ing)\b)[^\d。；;]{0,24}\d"
+    r"|\d\s*(?:元|CNY)?\s*(?:为|是|为当日|was the)\s*(?:收盘|closing price|close\b)",
+    re.I,
+)
 _PRICE_CONTEXT_RE = re.compile(
     r"(?:\b(?:opening|open|high|low|closing|close|price|quote)\b|"
     + _PRICE_VERB_PAST_RE + r"|"
@@ -425,6 +432,21 @@ _RETURN_EQUALITY_RE = re.compile(
 _NEGATED_METRIC_TYPE_RE = re.compile(
     r"(?:非|并非|不是|不属于)\s*(?:最大)?回撤(?:统计量|统计指标)"
     r"|\bnot\s+(?:an?\s+)?(?:maximum\s+)?drawdown\s+(?:statistic|metric)\b",
+    re.IGNORECASE,
+)
+# An annualized accounting figure or valuation multiple has its own units.
+# Mark the complete noun phrase, so its modifier cannot become a generic
+# "annualized return" header or borrow the type of a preceding performance metric.
+_ACCOUNTING_MEASURE = (
+    r"(?:营收|(?:营业|主营业务|销售)?收入|营业额|销售额|(?:营业|毛|净)?利润|"
+    r"(?:经营|自由)?现金流|每股收益(?!率)|市销率|市盈率|市净率|估值(?:倍数)?|"
+    r"(?<![A-Za-z])(?:(?:net|gross|operating|free)\s+)?(?:revenues?|sales|earnings|profits?|cash\s+flow|"
+    r"EPS|EBIT(?:DA)?|P/?[ESB])(?![A-Za-z]))"
+)
+_ACCOUNTING_METRIC_RE = re.compile(
+    r"(?:年化|\bannualized\b)\s*" + _ACCOUNTING_MEASURE
+    + r"|" + _ACCOUNTING_MEASURE + r"\s*[(（]?\s*(?:年化(?!收益|回报|波动)|\bannualized\b(?!\s+(?:return|vol)))"
+    r"|每股收益(?!率)",
     re.IGNORECASE,
 )
 
@@ -586,6 +608,10 @@ _SENSITIVITY_UNIT_RE = re.compile(
     r"[ -]+(?:change|increase|decrease|rise|fall|move|decline)\b",
     re.IGNORECASE,
 )
+# In 任一成立 ("if any of these holds"), 一 belongs to the determiner and
+# 成 belongs to the verb. Dropping every 成 followed by 立 would also allow
+# an actual fraction in “仓位减一成立即平仓”.
+_CONDITION_DETERMINER_RE = re.compile(r"(?:任一|其一|之一|逐一|一一)(?=成立)")
 _QUANTITATIVE_PHRASE_RE = re.compile(
     r"[\d]+(?:[.,]\d+)*\s*(?:%|％)?|[%％$€£¥]|[百千]分之[零〇一二两三四五六七八九十百千万亿点]*|"
     r"[零〇一二两三四五六七八九十百千万亿]+(?:点[零一二三四五六七八九]+)?"
@@ -642,15 +668,23 @@ _ZONED_CLOCK = (
 )
 _ZONED_CLOCK_RE = re.compile(r"(?<![\d.:])" + _ZONED_CLOCK, re.IGNORECASE)
 _DASH_DATE_RE = re.compile(
-    r"(?<![\d/-])(?:"
+    r"(?<![\d./$€£¥￥-])(?:"
     r"0[1-9]-(?:0[1-9]|[12]\d|3[01])"
     r"|1[0-2]-(?:0[1-9]|[12]\d|3[01])"
     r"(?=\s*(?:[(（]\s*(?:周|星期)?[一二三四五六日天]\s*[)）]"
     r"|盘中|盘后|盘前|(?:的\s*)?(?:收盘|开盘|最低|最高|低点|高点)|前低|前高|见底|见顶"
+    r"|(?:收|开|报)\s*(?:于|在)?\s*[*`]*\d|公告|披露|发布|交易日|当日|单日|当天"
+    r"|的\s*[*`]*\d"
     rf"|{_ZONED_CLOCK}"
     r"|\s*(?:close|open|intraday|low|high)\b))"
-    r")(?![\d/-])",
+    r")(?![\d/-]|\.\d|\s*" + _PRICE_CURRENCY_SUFFIX + r")",
     re.IGNORECASE,
+)
+# A parenthetical date attached to an amount ("5.75 (11-12)") is distinct
+# from a pair of prices with its own currency unit ("股价 (11-12 元)").
+_TRAILING_DATE_RE = re.compile(
+    r"(?<=\d)\s*(?:元|美元|港元|[A-Z]{3})?\s*[(（]\s*"
+    r"(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])\s*[)）]"
 )
 # A date introduced by an explicit as-of label may end at a parenthesis,
 # e.g. "当周（截至 11-06）最低 358.94". Do not mask a bare dash range or a
@@ -750,8 +784,28 @@ _TECHNICAL_WINDOW_RE = re.compile(
 # goes unchecked — provenance still requires symbol, source, and currency.
 _AGGREGATE_AMOUNT_RE = re.compile(
     r"(?:成本|总额|总价|总市值|市值|合计|金额|cost|total|notional|market value)"
-    r"\s*(?:为|是|约)?\s*[:：]?\s*[-+]?\d[\d,]*(?:\.\d+)?",
+    r"\s*(?:为|是|约)?\s*[:：]?\s*[-+]?\d[\d,]*(?:\.\d+)?"
+    r"|\d[\d,]*(?:\.\d+)?\s*(?:万亿|亿|万|千)\s*"
+    r"(?:现金(?:回笼|流|收入|支出)?|回款|对价|资金|现金流|营收|收入|利润|市值|成交额|金额)",
     re.IGNORECASE,
+)
+# EPS and stock quotations share a per-share unit. Bind only the number
+# immediately after an earnings label, leaving nearby quotes available.
+_EARNINGS_PER_SHARE_RE = re.compile(
+    r"(?:每股(?:收益(?!率)|盈利|利润)|(?<![A-Za-z0-9_])(?:EPS|earnings\s+per\s+share)(?![A-Za-z0-9_]))"
+    r"\s*[*`]*\s*(?:为|是|约|[:：=]|of\b|was\b|is\b)?\s*[*`]*\s*"
+    r"(?:[$¥￥€£]|人民币|USD|CNY|HKD)?\s*[-+]?\d[\d,]*(?:\.\d+)?",
+    re.IGNORECASE,
+)
+# A security identifier can introduce a new subject inside a quote clause.
+# Only recognize labelled codes, never six digits following a price word.
+_LABELLED_SECURITY_CODE_RE = re.compile(
+    r"(?:(?:转债|债券|可交换债|国债|股票|基金|ETF)(?:代码)?[”’」』]*\s*[(（]\s*"
+    r"(?=[*`]*\d{5,6}[*`]*\s*[)）])"
+    r"|(?:证券|股票|债券|转债|基金|交易|合约)?代码\s*(?:为|是|[:：])?\s*"
+    r"|\b(?:ticker|security code|stock code|bond code)\s*[:：]?\s*)"
+    r"[*`]*(?P<code>\d{5,6})(?![\d.]|\s*" + _PRICE_CURRENCY_SUFFIX + r")",
+    re.I,
 )
 # Quantities, horizons, lot sizes, and lookback windows are unit-bearing:
 # "100 股", "1–4 周", "3 个月", "52-week", "20/50/200-day". None are prices.
@@ -1468,6 +1522,7 @@ def _metric_kind_for_text(text: str) -> str | None:
     # Remove only the recognized yield phrase. An independent claim such as
     # "美债收益率 4.9%，策略年化收益 30%" must retain its return gate.
     metric_text = _NEGATED_METRIC_TYPE_RE.sub(lambda match: " " * len(match.group(0)), text)
+    metric_text = _ACCOUNTING_METRIC_RE.sub(lambda match: " " * len(match.group(0)), metric_text)
     for start, end in yield_matches:
         metric_text = metric_text[:start] + " " * (end - start) + metric_text[end:]
     for pattern, kind in _ANALYSIS_KIND_PATTERNS:
@@ -1493,6 +1548,7 @@ def _metric_measurements(
         masked = pattern.sub(lambda match: " " * len(match.group(0)), masked)
     markers = [(start, end, "yield") for start, end in _bond_yield_spans(text, yield_symbol)]
     markers += [(match.start(), match.end(), "other") for match in _NEGATED_METRIC_TYPE_RE.finditer(text)]
+    markers += [(match.start(), match.end(), "other") for match in _ACCOUNTING_METRIC_RE.finditer(text)]
     markers += [(match.start(), match.end(), "other") for match in _OTHER_METRIC_MARKER_RE.finditer(text)]
     for pattern, kind in _ANALYSIS_KIND_PATTERNS:
         markers += [(match.start(), match.end(), kind) for match in pattern.finditer(text)]
@@ -1515,9 +1571,33 @@ def _metric_measurements(
                 kind = ordered[0][2]
             elif inherited_kind is None:
                 kind = None
+        if kind == "probability" and preceding and _probability_describes_price(text, preceding[-1], match):
+            continue
         if kind and kind != "other":
             measurements.append((kind, match.group(0).replace(" ", "").replace(",", "")))
     return measurements
+
+
+def _probability_describes_price(
+    text: str, marker: tuple[int, int, str], number: re.Match[str],
+) -> bool:
+    """Separate price levels following a likelihood adverb from probability estimates."""
+    if number.group().rstrip().endswith(("%", "％")):
+        return False
+    start, end, _ = marker
+    # A currency amount already has a type. The price validator still checks it.
+    if re.match(_PRICE_CURRENCY_SUFFIX, text[number.end():].lstrip()) or re.search(r"[$¥￥€£]\s*$", text[:number.start()]):
+        return True
+    # Likelihood adverbs qualify a price move. Keep bare probabilities and
+    # their ranges (including the extrema 最大概率 and 最小概率) measurable.
+    if not re.search(r"(?<!最)[大小高低]\s*$|\b(?:high|low)\s+$", text[:start], re.I):
+        return False
+    between = text[end:number.start()]
+    if _PRICE_CONTEXT_RE.search(between):
+        return True
+    return bool(_PRICE_CONTEXT_RE.search(text[:start]) and re.search(
+        r"(?:从|到|至|在|站上|突破|跌破|上探|下探|\b(?:from|to|at))[\s*~约]*$", between, re.I,
+    ))
 
 
 def _metric_row_label(text: str) -> bool:
@@ -1794,6 +1874,7 @@ class GroundingLedger:
         """
         self.run_dir = Path(run_dir)
         self.user_message = user_message
+        self._pages = RequestedPages(user_message)
         self._request_time = datetime.now(timezone.utc)
         self._daily_bar_calls: set[str] = set()
         self.resolution_context = ResolutionContext.from_messages(
@@ -1806,7 +1887,11 @@ class GroundingLedger:
         self._tool_failures: list[dict[str, Any]] = []
         self._analysis_completed: list[dict[str, Any]] = []
         self._completed_team_report: dict[str, str] | None = None
+        self._team_requested = False
         self._team_verdict_excerpt = ""
+        self._team_inventory: list[dict] = []
+        self._pending_team_quotes: list[tuple[str, dict]] = []
+        self._reported_deal_prices: dict[tuple[str, str], set[Decimal]] = {}
         self._analysis_metrics: list[dict[str, Any]] = []
         self._validations: list[dict[str, Any]] = []
         self._historical_observations: list[dict[str, str]] = []
@@ -2272,7 +2357,14 @@ class GroundingLedger:
             success: Result-envelope success classification.
         """
         payload = _json_object(result)
+        if tool_name == "read_url":
+            self._pages.record(str(arguments.get("url") or ""), payload or {}, success)
+            if self._pages.limitation() or self._pages.has_read:
+                self._buffer_output = True
         if tool_name == "run_swarm":
+            self._team_requested = True
+            self._team_inventory.clear()
+            self._pending_team_quotes.clear()
             self._completed_team_report = self._team_report_receipt(payload, call_id) if success else None
             self._team_verdict_excerpt = (team_decision_excerpt(payload["final_report"])
                                           if self._completed_team_report else "")
@@ -2283,6 +2375,20 @@ class GroundingLedger:
             self.persist()
             return
 
+        if tool_name == "get_ashare_quote":
+            from src.swarm.market_evidence import snapshot_result
+
+            snapshot = snapshot_result(arguments, payload)
+            if not snapshot or snapshot["code"] not in self.authorized_symbols:
+                self._record_tool_failure(tool_name, call_id, json.dumps({
+                    "error_code": "unverified_snapshot", "error": "Unverified snapshot identity, source or time",
+                }))
+                self.persist()
+                return
+            # Keep only the dated trade as snapshot evidence. Never import a
+            # previous close or change percentage as a second daily bar.
+            payload = {"data": snapshot, "source": payload["source"]}
+
         # A team's report and task summaries are model prose; even mentioning
         # a ticker in that prose cannot grant the parent new symbol authority.
         if tool_name != "run_swarm" and not (tool_name == _RESOLVER_TOOL and payload and payload.get("_require_exact_identity")):
@@ -2291,6 +2397,7 @@ class GroundingLedger:
             self._ingest_analysis_result(tool_name, arguments, payload, call_id)
         if tool_name == _RESOLVER_TOOL:
             self._ingest_resolution(arguments, payload, call_id)
+            self._apply_pending_team_quotes()
         elif tool_name == "get_market_data":
             self._ingest_market_data(arguments, payload, call_id)
         elif tool_name == "run_swarm":
@@ -2301,9 +2408,10 @@ class GroundingLedger:
 
     def _ingest_team_market_evidence(self, payload: dict[str, Any] | None, call_id: str) -> None:
         """Reuse source-linked observations from this completed team's actual quote calls."""
-        from src.swarm.market_evidence import MAX_SERIES, checked_bars, valid_id, verified_source
+        from src.swarm.market_evidence import MAX_SERIES, checked_bars, checked_snapshot, valid_id, verified_source
+        from src.swarm.observation_inventory import PUBLIC_TOOLS, latest_inventory
 
-        if not payload or not self._completed_team_report or self.identity_status != "locked":
+        if not payload or not self._completed_team_report:
             return
         run_id = payload["run_id"]
         batches = payload.get("market_evidence")
@@ -2311,25 +2419,119 @@ class GroundingLedger:
             return
         tasks = {(t.get("id"), t.get("agent_id")) for t in payload["tasks"]
                  if valid_id(t.get("id")) and valid_id(t.get("agent_id"))}
-        for entry in batches[:MAX_SERIES]:
-            if not isinstance(entry, dict) or entry.get("run_id") != run_id or entry.get("tool") != "get_market_data":
+        checked = []
+        for entry in batches[:MAX_SERIES * (2 + len(PUBLIC_TOOLS))]:
+            if not isinstance(entry, dict) or entry.get("run_id") != run_id:
                 continue
             task, agent, child_call = (entry.get(k) for k in ("task_id", "agent_id", "call_id"))
             if not all(valid_id(v) for v in (task, agent, child_call)) or (task, agent) not in tasks:
                 continue
-            symbol = _normalize_symbol(entry.get("symbol"))
-            if symbol not in self.authorized_symbols:
+            if entry.get("tool") in PUBLIC_TOOLS:
+                checked.append(entry)
+                continue
+            if entry.get("tool") not in ("get_market_data", "get_ashare_quote"):
+                continue
+            raw_symbol = entry.get("symbol")
+            if not isinstance(raw_symbol, str) or not re.fullmatch(r"[a-zA-Z0-9^=./:_&-]{1,64}", raw_symbol):
                 continue
             prov = entry.get("provenance")
-            if not verified_source(prov, symbol):
+            if not verified_source(prov, raw_symbol):
                 continue
-            bars = checked_bars(entry.get("bars"))
-            interval = entry.get("interval")
-            if not bars or not valid_id(interval):
-                continue
+            if entry["tool"] == "get_ashare_quote":
+                snapshot = checked_snapshot(raw_symbol, prov["source"], entry.get("snapshot"))
+                if not snapshot or entry.get("interval") != "snapshot":
+                    continue
+                quote = {**entry, "snapshot": snapshot}
+            else:
+                bars = checked_bars(entry.get("bars"))
+                if not bars or not valid_id(entry.get("interval")):
+                    continue
+                quote = {**entry, "bars": bars}
             reference = f"{call_id}/{run_id}/{task}/{agent}/{child_call}"
-            self._ingest_market_data({"codes": [symbol], "interval": interval},
-                                     {symbol: bars, "_provenance": {symbol: prov}}, reference)
+            self._pending_team_quotes.append((reference, quote))
+            checked.append(quote)
+        # Availability records that a tool observed its requested series. This
+        # cannot authorize that symbol as the parent's target or price evidence.
+        self._team_inventory = latest_inventory(checked)
+        self._apply_pending_team_quotes()
+
+    def _apply_pending_team_quotes(self) -> None:
+        if self.identity_status != "locked" or not self._pending_team_quotes:
+            return
+        allowed = self.authorized_symbols
+        remaining = []
+        for reference, quote in self._pending_team_quotes:
+            symbol = self._authorized_team_symbol(quote["symbol"], quote["provenance"]["source"], allowed)
+            if not symbol:
+                remaining.append((reference, quote))
+                continue
+            if quote["tool"] == "get_ashare_quote":
+                self._ingest_generic_numeric(quote["tool"], {"code": symbol}, {
+                    "data": quote["snapshot"], "source": quote["provenance"]["source"],
+                }, reference)
+                continue
+            self._ingest_market_data({"codes": [symbol], "interval": quote["interval"]},
+                                     {symbol: quote["bars"], "_provenance": {symbol: quote["provenance"]}}, reference)
+        self._pending_team_quotes = remaining
+
+    def team_inventory_for_model(self) -> list[dict]:
+        """Keep the inventory visible even when the full swarm result is offloaded."""
+        return list(self._team_inventory)
+
+    def _team_observation_facts(self, is_zh: bool, *, facts_format: int = 2) -> str:
+        if not self._team_inventory:
+            return ""
+        from src.swarm.observation_inventory import PUBLIC_TOOLS
+
+        rows = [row for row in self._team_inventory if row["tool"] in PUBLIC_TOOLS]
+
+        def cell(raw: Any) -> str:
+            return " ".join(str(raw or "").split()).replace("|", "／").replace("<", "‹").replace(">", "›")
+
+        parts = []
+        if rows:
+            header = ("| 公开序列 | 指标 | 最新观测 | 数据日期 | 来源 |" if is_zh else
+                      "| Public series | Indicator | Observed value | Observation date | Source |")
+            lines = [header, "|---|---|---:|---|---|"]
+            for row in rows:
+                value = f"{row['value']:,g} {row.get('unit') or ''}".strip()
+                source = cell(row["source"]) if facts_format == 1 else f"[{row['source']}]({row['source_url']})"
+                cells = [*map(cell, (row["series_id"], row.get("title"), value, row["date"])), source]
+                lines.append("| " + " | ".join(cells) + " |")
+            parts.append("\n".join(lines))
+        if facts_format == 1:
+            # The first public-series table used bare source names and carried
+            # only the parent's authorized quotes. Preserve its audit hash.
+            return "\n\n".join(parts)
+        # A returned quote can establish availability even when its corresponding
+        # instrument was never resolved in the parent. Don't promote its price.
+        locked = self.authorized_symbols
+        additional = {}
+        for row in self._team_inventory:
+            if row["tool"] not in ("get_market_data", "get_ashare_quote"):
+                continue
+            symbol = row["series_id"]
+            if self._authorized_team_symbol(symbol, row["source"], locked):
+                continue
+            previous = additional.get(symbol)
+            if previous is None or row["date"] > previous["date"]:
+                additional[symbol] = row
+        if additional:
+            label = "团队另已取得以下行情（数据日期、来源）：" if is_zh else "Additional series observed by the team (date, source): "
+            parts.append(label + " · ".join(f"{cell(s)} ({cell(r['date'])}, {cell(r['source'])})"
+                                           for s, r in sorted(additional.items())))
+        return "\n\n".join(parts)
+
+    @staticmethod
+    def _authorized_team_symbol(raw: str, source: str, allowed: set[str]) -> str | None:
+        symbol = _normalize_symbol(raw)
+        if symbol in allowed:
+            return symbol
+        if (source in {"yahoo", "yfinance"} and symbol.endswith(".US")
+                and (symbol.startswith("^") or symbol.endswith(("=F.US", "=X.US")))
+                and symbol[:-3] in allowed):
+            return symbol[:-3]
+        return None
 
     @staticmethod
     def _team_report_receipt(payload: dict[str, Any] | None, call_id: str) -> dict[str, str] | None:
@@ -2544,6 +2746,15 @@ class GroundingLedger:
         """
         self._ingest_run_dir_ohlc_csvs()
         issues: list[dict[str, Any]] = []
+        access_conflict = self._pages.conflict(content)
+        if access_conflict:
+            issues.append(access_conflict)
+        if self._team_inventory:
+            from src.swarm.observation_inventory import coverage_conflict
+
+            coverage_issue = coverage_conflict(content, self._team_inventory)
+            if coverage_issue:
+                issues.append(coverage_issue)
         issues.extend(self._validate_identity(content))
         issues.extend(self._validate_unsourced_symbols(content))
         issues.extend(self._validate_price_claims(content))
@@ -2574,6 +2785,7 @@ class GroundingLedger:
             audit = {
                 "mode": "full_quantitative_answer" if quantitative else "verified_facts_and_interpretation",
                 "model_content_sha256": hashlib.sha256(content.encode("utf-8")).hexdigest(),
+                "facts_format": 2,
                 "facts_sha256": hashlib.sha256(facts.encode("utf-8")).hexdigest(),
             }
         result = ValidationResult(valid=not issues, issues=issues, rendered_answer=rendered)
@@ -2632,29 +2844,41 @@ class GroundingLedger:
                 })
         return issues
 
-    def verified_facts_for_revision(self) -> str:
+    def verified_facts_for_revision(self, *, facts_format: int = 2) -> str:
         """Choose factual context for a bounded, read-only market explanation."""
-        if self.identity_status != "locked" or not self.validation_count:
+        macro_only = (self.identity_status == "not_required" and self._completed_team_report
+                      and any(r["tool"] not in ("get_market_data", "get_ashare_quote") for r in self._team_inventory))
+        if not self.validation_count or (self._team_requested and not self._completed_team_report):
             return ""
-        question = self.user_message
+        question = without_urls(self.user_message)
         if re.search(r"下单|撤单|买入|卖出|(?:买|卖)\s*\d|建仓|平仓|调仓|执行交易|回测|定时|发送|邮件|"
                      r"导出|文件|生成报告|写入|保存|生成.{0,8}(?:PDF|报告)|"
                      r"\b(?:order|buy|sell|backtest|schedule|email|send|export|save|file|pdf|write)\b|"
                      r"\b(?:create|generate)\s+(?:a\s+)?report\b",
                      question, re.I):
             return ""
+        # Treat a requested document as its own evidence scope. A previous
+        # stock quote cannot tell us what a blocked web page says.
+        if not self._completed_team_report and self._pages.limitation():
+            return self._pages.limitation()
+        if not (self.identity_status == "locked" or macro_only or self._pages.has_read):
+            return ""
         if requested_daily_move(question):
             # A closing quote alone cannot answer a daily-change request.
             return self.daily_move_summary()
-        if not self._completed_team_report and (self.validation_count < 2 or not re.search(
-                r"解读|分析|看待|怎么看|走势|行情|趋势|展望|预测|表现|"
-                r"\b(?:analy[sz]e|analysis|interpret|explain|outlook|trend|forecast|performance)\b",
-                question, re.I)):
+        # Read-only follow-ups can be phrased in any language. Require an
+        # actual observation, not a particular verb in the user's question.
+        if not self._completed_team_report and self.validation_count < 2:
             return ""
         # Restrict to data with a source and a timestamp. A missing as-of can
         # still be disclosed in a degraded answer but cannot anchor a revision.
         is_zh = bool(re.search(r"[\u3400-\u9fff]", question))
         facts = self._fallback_observations(is_zh, dated_only=True)
+        if self._pages.has_read and not facts and not self._completed_team_report:
+            return "已取得所提供链接的正文。" if is_zh else "The linked text was retrieved."
+        team_facts = self._team_observation_facts(is_zh, facts_format=facts_format)
+        if team_facts:
+            facts = "\n\n".join(filter(None, [facts, team_facts]))
         if self._completed_team_report and (facts or self.validation_count >= 2):
             # Preserve the first opportunity to fetch an actual quote. Later
             # the report's delivery alone supports an attributed summary of
@@ -2694,8 +2918,24 @@ class GroundingLedger:
                                mask, plain, flags=re.I | re.ASCII)
             if identity.symbol in _INDEX_NAME_RE:
                 plain = _INDEX_NAME_RE[identity.symbol].sub(mask, plain)
+        # An exact observed macro series ID and its maturity are labels, like
+        # the digits in S&P 500. Mask only the observed label, leaving measured
+        # yields, dates, position fractions and other maturities to validation.
+        for row in self._team_inventory:
+            if row["source"] != "fred":
+                continue
+            series = row["series_id"]
+            if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_.-]*", series):
+                continue
+            plain = re.sub(r"(?<![\w.])" + re.escape(series) + r"(?![\w.])", mask, plain, flags=re.I | re.ASCII)
+            match = re.fullmatch(r"(DGS|DFII)(\d+)", series)
+            if match:
+                kind = r"(?:名义|nominal)" if match[1] == "DGS" else r"(?:实际|实质|real)"
+                maturity_label = rf"(?<![.\d]){match[2]}(?=\s*(?:年期|[- ]years?)\s*{kind}\s*(?:收益率|利率|yields?))"
+                plain = re.sub(maturity_label, mask, plain, flags=re.I)
         plain = _MD_LIST_ITEM_RE.sub(mask, plain)
         plain = _SENSITIVITY_UNIT_RE.sub(mask, plain)
+        plain = _CONDITION_DETERMINER_RE.sub(mask, plain)
         measurements = _QUANTITATIVE_PHRASE_RE.finditer(plain)
         measurement = next(measurements, None)
         if measurement:
@@ -2730,6 +2970,15 @@ class GroundingLedger:
                     feedback += " Rephrase each of these quantities: " + json.dumps(issue["rejected_phrases"], ensure_ascii=False)
             if feedback:
                 feedback = "\nRepair the specific issues from the previous draft:" + feedback
+            if self._pages.limitation() and not self._completed_team_report:
+                return (
+                    "[REBUILD THE ANSWER] The application will display the access limitation below. "
+                    "The linked page did not return its body. Do not infer what it says or judge its impact. "
+                    "Explain in the user's language which facts would resolve the question. Distinguish "
+                    "hypothetical conditions from independently confirmed evidence. Do not give prices, "
+                    "dates, quantities, tables or unrelated market commentary." + feedback + "\n\n"
+                    + self._pages.limitation()
+                )
             if self._completed_team_report:
                 return (
                     "[REBUILD THE ANSWER] Return the team's assessment in the user's language. "
@@ -2739,13 +2988,14 @@ class GroundingLedger:
                     "as an opinion. The application supplies the verified facts below. Write only the "
                     "qualitative explanation. Omit numerical claims, prices, multiples, probabilities, "
                     "scenario parameters, dates and tables. Do not invent a consensus or imply an "
-                    "order was placed." + feedback + "\n\n" + self.verified_facts_for_revision()
+                    "order was placed. Check team-wide availability against the returned observation inventory. "
+                    "A role not independently rechecking an observation is not an absence of data." + feedback + "\n\n" + self.verified_facts_for_revision()
                 )
             return (
                 "[REBUILD THE ANSWER] Write ONLY a brief qualitative interpretation in the user's language. "
                 "The application will print the verified observations below verbatim above your prose. "
-                "Answer the original question in two short paragraphs. Explain the relative move or "
-                "price pattern and what could confirm or weaken that reading. If a cause has not been "
+                "Answer the original question in two short paragraphs. Explain the relevant event, "
+                "evidence or price pattern, and what would confirm or weaken the interpretation. If a cause has not been "
                 "established, describe it as a hypothesis. Do not repeat numbers, dates, amounts, "
                 "percentages, formulas or tables, including numbers spelled out in words. No numbered "
                 "headings, no placeholders, no comments about drafting or validation. Use the actual "
@@ -2954,11 +3204,13 @@ class GroundingLedger:
         ledger also happens to contain OHLC data.
         """
         is_zh = bool(re.search(r"[\u3400-\u9fff]", self.user_message))
-        clarification = self.market_data_limitation()
+        clarification = self.source_limitation()
         if clarification:
             return clarification
         issues = self._validations[-1].get("issues", []) if self._validations else []
         if allow_team_excerpt and self._completed_team_report and self.verified_facts_for_revision():
+            from src.swarm.observation_inventory import coverage_conflict
+
             quote = self._team_verdict_excerpt
             commentary = []
             if (quote and self._is_qualitative_interpretation(quote)
@@ -2967,7 +3219,8 @@ class GroundingLedger:
                     and not self._validate_unsourced_symbols(quote)
                     and not self._validate_price_claims(quote)
                     and not self._validate_analysis_claims(quote)
-                    and not self._return_arithmetic_conflicts(quote)):
+                    and not self._return_arithmetic_conflicts(quote)
+                    and not coverage_conflict(quote, self._team_inventory)):
                 commentary.extend([
                     "团队原稿中的裁决（节选）：" if is_zh else "Ruling quoted from the team's report:",
                     f"> {quote}",
@@ -2977,6 +3230,9 @@ class GroundingLedger:
             facts = self.daily_move_summary() or self._fallback_observations(is_zh, dated_only=True)
             if facts:
                 commentary.extend(["已核实的行情观测：" if is_zh else "Verified market observations:", facts])
+            team_facts = self._team_observation_facts(is_zh)
+            if team_facts:
+                commentary.append(team_facts)
             return "\n\n".join(commentary)
         codes = {item.get("code") for item in issues}
         reasons: list[str] = []
@@ -3011,6 +3267,10 @@ class GroundingLedger:
         parts.append("这些观测不等于未来预测；未通过的指标需用对应数据和明确公式核验后再补充。" if is_zh else
                      "These observations are not a forecast. The withheld metrics need matching data and an explicit, checked calculation.")
         return "\n\n".join(parts)
+
+    def source_limitation(self) -> str:
+        """Prefer a failed user-supplied link over incidental lookup errors."""
+        return self._pages.limitation() or self.market_data_limitation()
 
     def market_data_limitation(self) -> str:
         """Give the user an actionable next step when no instrument was established."""
@@ -3122,7 +3382,8 @@ class GroundingLedger:
                 "evidence": [asdict(record) for record in self._evidence],
                 "tool_failures": list(self._tool_failures),
                 "analysis_completed": list(self._analysis_completed),
-                **({"team_report_receipt": self._completed_team_report} if self._completed_team_report else {}),
+                **({"team_report_receipt": self._completed_team_report,
+                    "team_observation_inventory": self._team_inventory} if self._completed_team_report else {}),
                 "analysis_evidence": list(self._analysis_metrics),
                 "validations": list(self._validations),
                 "historical_observations": list(self._historical_observations),
@@ -3609,6 +3870,8 @@ class GroundingLedger:
         call_id: str,
     ) -> None:
         """Flatten bounded numeric leaves from other market-sensitive tools."""
+        for subject, unit, amount in reported_deal_prices(tool_name, payload):
+            self._reported_deal_prices.setdefault((subject, unit), set()).add(amount)
         symbols = self._extract_symbol_arguments(arguments)
         symbol = symbols[0] if len(symbols) == 1 else None
         if symbol:
@@ -4731,11 +4994,14 @@ class GroundingLedger:
                     paragraph_symbols.add(explicit_symbol)
                     if explicit_symbol and explicit_symbol == document_symbol:
                         document_subject_seen = True
-                if not (_PRICE_CONTEXT_RE.search(segment) or _PRICE_EXTREMUM_CONTEXT_RE.search(segment)):
+                price_text, deal_issues = separate_deal_prices(segment, self._reported_deal_prices)
+                issues.extend(deal_issues)
+                if not (_PRICE_CONTEXT_RE.search(price_text) or _PRICE_EXTREMUM_CONTEXT_RE.search(price_text)):
                     continue
                 # "100" in 纳指100 labels an instrument, not an observation.
                 index_name = _INDEX_NAME_RE.get(explicit_symbol)
-                price_text = index_name.sub(" ", segment) if index_name else segment
+                if index_name:
+                    price_text = index_name.sub(" ", price_text)
                 values = self._direct_price_values(price_text)
                 if not values:
                     continue
@@ -4819,6 +5085,12 @@ class GroundingLedger:
         known = {record.symbol for record in records if record.symbol}
         mentions = [(match.start(), match.end(), _normalize_symbol(match.group(0)))
                     for match in _CANONICAL_SYMBOL_RE.finditer(content)]
+        for match in _LABELLED_SECURITY_CODE_RE.finditer(content):
+            code = match["code"]
+            candidates = {symbol for symbol in known if symbol.split(".")[0] == code}
+            # An unobserved bond cannot borrow the underlying stock's price.
+            symbol = next(iter(candidates)) if len(candidates) == 1 else code
+            mentions.append((match.start(), match.end(), symbol))
         for symbol in known.intersection(_INDEX_NAME_RE):
             mentions.extend((match.start(), match.end(), symbol)
                             for match in _INDEX_NAME_RE[symbol].finditer(content))
@@ -5109,6 +5381,15 @@ class GroundingLedger:
                     ))
                 for position in value_columns:
                     label = _strip_emphasis(row[position - 1])
+                    cell = row[position]
+                    if "转让" in label:
+                        term = f"{label} {cell}"
+                        remaining, deal_issues = separate_deal_prices(term, self._reported_deal_prices)
+                        if remaining != term:
+                            issues.extend(deal_issues)
+                            cell = remaining[len(label) + 1:]
+                            if not self._numbers_without_dates_or_percent(cell):
+                                continue
                     if not _PRICE_CONTEXT_RE.search(label):
                         continue
                     # Price-like option/risk/return labels have different units.
@@ -5130,7 +5411,7 @@ class GroundingLedger:
                     }
                     row_field = next(iter(labelled_fields)) if len(labelled_fields) == 1 else None
                     issues.extend(self._check_price_table_cell(
-                        row[position], label=label, symbol=row_symbol, date_value=row_date,
+                        cell, label=label, symbol=row_symbol, date_value=row_date,
                         field_name=row_field, records=records,
                     ))
                 row_index += 1
@@ -5207,6 +5488,9 @@ class GroundingLedger:
             }
         if field_name:
             candidates = [record for record in candidates if record.field == field_name]
+        elif _REPORTED_CLOSE_RE.search(claim):
+            # An unlabelled prose clause can still explicitly say "closed at".
+            candidates = [record for record in candidates if record.tool != "get_ashare_quote"]
         if date_value:
             candidates = [
                 record
@@ -5293,6 +5577,7 @@ class GroundingLedger:
             _MD_LIST_ITEM_RE,
             _RATE_FORMULA_IDENTITY_RE,
             _SYMBOLIC_CLOSE_RETURN_RE,
+            _LABELLED_SECURITY_CODE_RE,
             _CANONICAL_SYMBOL_RE,
             _TECHNICAL_WINDOW_RE,
             _LOCALIZED_DATE_RE,
@@ -5300,12 +5585,14 @@ class GroundingLedger:
             _SHORT_DATE_RE,
             _DASH_DATE_PAIR_RE,
             _CONTEXTUAL_DASH_DATE_RE,
+            _TRAILING_DATE_RE,
             _DASH_DATE_RE,
             _ZONED_CLOCK_RE,
             _PERCENT_RANGE_RE,
             _PERCENTAGE_POINT_RE,
             _ORDER_LEVEL_RE,
             _AGGREGATE_AMOUNT_RE,
+            _EARNINGS_PER_SHARE_RE,
             _LABELLED_SCORE_RE,
             _INDICATOR_VALUE_RE,
             _SIGNAL_VALUE_RE,

@@ -279,3 +279,172 @@ def test_auto_compact_reopens_head_but_preserves_tail_gate(
     result = h.call({"statement": "balance"})
     assert json.loads(result["content"])["skipped"] is True
     assert len(h.tool.calls) == 3
+
+
+class _WorkspaceWrite(BaseTool):
+    is_readonly = False
+
+    def __init__(self, path):
+        self.name = "revise_input"
+        self.path = path
+
+    def execute(self, value, **kwargs):
+        self.path.write_text(value)
+        return '{"status":"ok"}'
+
+
+def _file_tools(h, monkeypatch):
+    path = h.run_dir / "filing.txt"
+    path.write_text("v1")
+    writer = _WorkspaceWrite(path)
+    h.agent.registry.register(writer)
+
+    def read(**kwargs):
+        h.tool.calls.append(kwargs)
+        return json.dumps({"value": path.read_text()})
+
+    monkeypatch.setattr(h.tool, "execute", read)
+    return path, writer
+
+
+def _batch(h, names_and_args):
+    calls = [SimpleNamespace(id=f"batch_{i}", name=name, arguments=args)
+             for i, (name, args) in enumerate(names_and_args)]
+    h.messages.append({"role": "assistant", "content": "", "tool_calls": [
+        {"id": tc.id, "type": "function", "function": {"name": tc.name, "arguments": json.dumps(tc.arguments)}}
+        for tc in calls
+    ]})
+    h.agent._process_tool_calls(calls, ContextBuilder, h.messages, h.trace, [], 1)
+
+
+@pytest.mark.parametrize("ttl", [0, 300])
+def test_same_batch_write_refreshes_duplicate_and_cached_reads(harness, monkeypatch, ttl):
+    h = harness
+    path, writer = _file_tools(h, monkeypatch)
+    h.tool.cache_ttl = ttl
+    _batch(h, [(h.tool.name, {}), (writer.name, {"value": "v2"}), (h.tool.name, {})])
+    replies = [m for m in h.messages if m["role"] == "tool"]
+    assert [m["tool_call_id"] for m in replies] == ["batch_0", "batch_1", "batch_2"]
+    assert [json.loads(m["content"])["value"] for m in (replies[0], replies[2])] == ["v1", "v2"]
+    assert path.read_text() == "v2" and len(h.tool.calls) == 2
+
+
+@pytest.mark.parametrize("stop", ["cancel", "budget"])
+def test_write_barrier_respects_stop_during_preceding_read(harness, monkeypatch, stop):
+    h = harness
+    path, writer = _file_tools(h, monkeypatch)
+
+    def interrupt(**kwargs):
+        if stop == "cancel":
+            h.agent.cancel()
+        else:
+            h.agent._budget_stop_reason = "budget exhausted"
+        return '{"status":"ok"}'
+
+    monkeypatch.setattr(h.tool, "execute", interrupt)
+    _batch(h, [(h.tool.name, {}), (writer.name, {"value": "unwanted"}), (h.tool.name, {"next": True})])
+    assert [m["tool_call_id"] for m in h.messages if m["role"] == "tool"] == ["batch_0"]
+    assert path.read_text() == "v1"
+
+
+@pytest.mark.parametrize("compact", ["micro", "auto"])
+def test_lost_latest_version_is_restored_by_original_call_id(harness, monkeypatch, compact):
+    h = harness
+    path, writer = _file_tools(h, monkeypatch)
+    tc_args = {"path": path.name}
+    v1 = h.call(tc_args)
+    h.call({"value": "v2" * 120}, name=writer.name)
+    v2 = h.call(tc_args)
+    content_v2 = v2["content"]
+    h.pad()
+    if compact == "micro":
+        h.agent._microcompact_and_unblock(h.messages, h.trace, 3)
+        old = json.loads(v1["content"])
+        assert old["value"] == "v1"
+        assert old["_superseded_by_compacted_call_id"] == v2["tool_call_id"]
+        assert _is_cleared(v2["content"])
+    else:
+        h.agent._auto_compact(h.messages, h.run_dir, h.trace, tail_token_budget=20)
+        assert v2 not in h.messages
+        saved = next(h.run_dir.glob("transcript_*.jsonl"))
+        assert any(json.loads(line).get("content") == content_v2 for line in saved.read_text().splitlines())
+
+    # The source can change outside the Agent; a historical receipt must
+    # carry its original content and provenance rather than claiming a refetch.
+    path.write_text("later external version")
+    latest = h.call(tc_args)
+    payload = json.loads(latest["content"])
+    assert payload.pop("_restored_from_call_id") == v2["tool_call_id"]
+    assert payload == json.loads(content_v2)
+    assert len(h.tool.calls) == 2
+    events = list(TraceWriter.read(h.run_dir))
+    replay = next(row for row in events if row["type"] == "tool_result_replayed")
+    assert (replay["source_call_id"], replay["call_id"]) == (v2["tool_call_id"], latest["tool_call_id"])
+    assert json.loads(h.call(tc_args)["content"])["skipped"]
+
+
+def test_a_later_write_expires_pending_replay_but_a_note_and_a_failed_write_do_not(harness, monkeypatch):
+    from src.tools.remember_tool import RememberTool
+
+    h = harness
+    path, writer = _file_tools(h, monkeypatch)
+    tc_args = {"path": path.name}
+    h.call(tc_args)
+    h.call({"value": "v2" * 120}, name=writer.name)
+    v2 = h.call(tc_args)["content"]
+    h.pad()
+    h.agent._microcompact_and_unblock(h.messages, h.trace, 3)
+
+    h.agent.registry.register(RememberTool(memory=SimpleNamespace()))
+    monkeypatch.setattr(h.agent.registry.get("remember"), "execute", lambda **kwargs: '{"status":"ok"}')
+    h.call({"action": "save", "content": "prefers concise answers"}, name="remember")
+    with monkeypatch.context() as patch:
+        patch.setattr(writer, "execute", lambda **kwargs: '{"status":"error"}')
+        h.call({"value": "unwritten"}, name=writer.name)
+    assert json.loads(h.call(tc_args)["content"])["value"] == json.loads(v2)["value"]
+    assert len(h.tool.calls) == 2
+
+    h.pad()
+    h.agent._microcompact_and_unblock(h.messages, h.trace, 4)
+    h.call({"value": "v3"}, name=writer.name)
+    assert json.loads(h.call(tc_args)["content"])["value"] == "v3"
+    assert len(h.tool.calls) == 3
+
+
+@pytest.mark.parametrize("freshness", ["ttl_expired", "no_cache"])
+def test_expired_or_explicitly_fresh_read_is_not_restored(harness, monkeypatch, freshness):
+    h = harness
+    path, writer = _file_tools(h, monkeypatch)
+    args = {"path": path.name}
+    if freshness == "ttl_expired":
+        h.tool.cache_ttl = 300
+    else:
+        args["no_cache"] = True
+
+    h.call(args)
+    h.call({"value": "v2" * 100}, name=writer.name)
+    h.call(args)
+    h.pad()
+    h.agent._microcompact_and_unblock(h.messages, h.trace, 3)
+    path.write_text("v3")
+    if freshness == "ttl_expired":
+        h.agent._identical_cached_at[h.agent._identical_call_key(h.tool.name, args)] = 0
+    reply = json.loads(h.call(args)["content"])
+    assert reply == {"value": "v3"}
+    assert len(h.tool.calls) == 3
+
+
+def test_a_successful_mutating_tool_is_never_served_from_a_cache(harness, monkeypatch):
+    h = harness
+    _, writer = _file_tools(h, monkeypatch)
+    writer.cache_ttl = 300
+    writer.repeatable = True
+    calls = []
+
+    def run(**kwargs):
+        calls.append(kwargs)
+        return json.dumps({"number": len(calls)})
+
+    monkeypatch.setattr(writer, "execute", run)
+    assert json.loads(h.call({"value": "ok"}, name=writer.name)["content"])["number"] == 1
+    assert json.loads(h.call({"value": "ok"}, name=writer.name)["content"])["number"] == 2

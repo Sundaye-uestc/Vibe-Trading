@@ -95,8 +95,8 @@ def _market_payload(symbol: str = "562500.SS") -> str:
     )
 
 
+# Instance names keep these doubles out of application-wide BaseTool discovery.
 class _ResolverTool(BaseTool):
-    name = "search_symbol"
     description = "Resolve a company or instrument name."
     parameters = {
         "type": "object",
@@ -106,6 +106,7 @@ class _ResolverTool(BaseTool):
     repeatable = True
 
     def __init__(self, result: str) -> None:
+        self.name = "search_symbol"
         self.result = result
         self.calls = 0
 
@@ -115,7 +116,6 @@ class _ResolverTool(BaseTool):
 
 
 class _MarketTool(BaseTool):
-    name = "get_market_data"
     description = "Fetch OHLCV bars."
     parameters = {
         "type": "object",
@@ -125,6 +125,7 @@ class _MarketTool(BaseTool):
     repeatable = True
 
     def __init__(self, result: str) -> None:
+        self.name = "get_market_data"
         self.result = result
         self.calls = 0
 
@@ -134,7 +135,6 @@ class _MarketTool(BaseTool):
 
 
 class _PrivateCompanySkillTool(BaseTool):
-    name = "load_skill"
     description = "Load a skill."
     parameters = {
         "type": "object",
@@ -144,6 +144,7 @@ class _PrivateCompanySkillTool(BaseTool):
     repeatable = True
 
     def __init__(self) -> None:
+        self.name = "load_skill"
         self.calls = 0
 
     def execute(self, **kwargs: Any) -> str:

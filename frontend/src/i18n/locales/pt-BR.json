@@ -399,6 +399,12 @@
   },
   "settings": {
     "title": "Configurações",
+    "tabs": {
+      "models": "Modelos",
+      "data": "Dados de mercado",
+      "channels": "Canais",
+      "general": "Geral"
+    },
     "authRequired": "Autenticação necessária",
     "authDesc": "Insira a chave de autenticação da API para desbloquear as configurações.",
     "dataSources": "Fontes de dados",
@@ -492,6 +498,7 @@
       "stopFailed": "Falha ao parar canais de mensagens instantâneas"
     },
     "generation": "Geração",
+    "analysisNotifications": "Mostrar uma notificação do macOS quando a análise terminar",
     "dataSourceSettings": "Configurações de fonte de dados",
     "dataSourceSettingsDesc": "Configure credenciais opcionais de dados de mercado usadas por backtests e agentes de pesquisa.",
     "sourcePriority": {

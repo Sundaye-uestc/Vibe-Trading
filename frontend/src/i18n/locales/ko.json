@@ -399,6 +399,12 @@
   },
   "settings": {
     "title": "설정",
+    "tabs": {
+      "models": "모델",
+      "data": "시장 데이터",
+      "channels": "채널",
+      "general": "일반"
+    },
     "authRequired": "인증 필요",
     "authDesc": "설정 잠금을 해제하려면 API 인증 키를 입력하세요.",
     "dataSources": "데이터 소스",
@@ -492,6 +498,7 @@
       "stopFailed": "IM 채널 중지 실패"
     },
     "generation": "생성 설정",
+    "analysisNotifications": "분석이 완료되면 macOS 알림 표시",
     "dataSourceSettings": "데이터 소스 설정",
     "dataSourceSettingsDesc": "백테스트와 리서치 에이전트가 사용하는 선택적 마켓 데이터 자격 증명을 구성합니다.",
     "sourcePriority": {

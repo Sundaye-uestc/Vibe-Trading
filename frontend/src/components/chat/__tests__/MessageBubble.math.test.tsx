@@ -54,6 +54,32 @@ describe("MessageBubble LaTeX rendering", () => {
     expect(container.querySelector(".animate-pulse")).not.toBeNull();
   });
 
+  it("renders math around a multi-backtick code span without changing its source", () => {
+    const content = "Price \\(x\\) and ``use `\\(literal\\)` here`` then \\(y\\).";
+    const { container } = render(<MessageBubble msg={answer(content)} />);
+    expect(container.querySelectorAll(".katex")).toHaveLength(2);
+    expect(container.querySelector("code")).toHaveTextContent("use `\\(literal\\)` here");
+  });
+
+  it.each([
+    ["a blank line", "\n \t\nNext `word`"],
+    ["a fenced block", "\n~~~text\n` and \\(literal\\)\n~~~"],
+  ])("does not pair an unmatched inline delimiter across %s", (_, boundary) => {
+    const content = "Unmatched ` before \\(x\\)" + boundary + "\nthen \\(y\\).";
+    const { container } = render(<MessageBubble msg={answer(content)} />);
+    expect(container.querySelectorAll(".katex")).toHaveLength(2);
+  });
+
+  it("preserves an incomplete fence across streaming and final rendering", () => {
+    const content = "Formula \\(a\\)\n\n````text\n```\n\\(literal\\)";
+    const { container, rerender } = render(<MarkdownContent content={content} streaming />);
+    expect(container.querySelector("pre code")?.textContent).toContain("```\n\\(literal\\)");
+    expect(container.querySelector(".katex")).toBeNull();
+    rerender(<MessageBubble msg={answer(content + "\n````\n\\(b\\)")} />);
+    expect(container.querySelector("pre code")?.textContent).toContain("```\n\\(literal\\)");
+    expect(container.querySelectorAll(".katex")).toHaveLength(2);
+  });
+
   it("wraps markdown tables in a horizontal scroll container", () => {
     const { container } = render(
       <MarkdownContent content={"| Symbol | Return |\n| --- | ---: |\n| AAPL | 12% |"} />,

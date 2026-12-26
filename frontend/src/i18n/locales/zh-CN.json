@@ -387,6 +387,12 @@
   },
   "settings": {
     "title": "设置",
+    "tabs": {
+      "models": "模型服务",
+      "data": "行情数据",
+      "channels": "消息渠道",
+      "general": "通用"
+    },
     "authRequired": "需要认证",
     "authDesc": "请输入 API 认证密钥以解锁设置。",
     "dataSources": "数据源",
@@ -480,6 +486,7 @@
       "stopFailed": "停止 IM 通道失败"
     },
     "generation": "生成设置",
+    "analysisNotifications": "分析完成时发送 macOS 系统通知",
     "dataSourceSettings": "数据源设置",
     "dataSourceSettingsDesc": "配置回测引擎和研究智能体使用的可选市场数据凭证。",
     "sourcePriority": {

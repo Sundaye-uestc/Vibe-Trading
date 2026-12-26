@@ -16,10 +16,20 @@ from fastapi import Depends, FastAPI, HTTPException, Query, Request, status
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
+from src.api.security import _is_loopback_bind_host, _is_loopback_origin
 from src.session.events import SSEEvent
 from src.session.service import SessionBusyError
 
 logger = logging.getLogger(__name__)
+
+
+def _is_local_web_ui(request: Request) -> bool:
+    if not request.client or not _is_loopback_origin(request.headers.get("origin", "")):
+        return False
+    # The development proxy is itself a loopback peer even for LAN browsers.
+    # It overwrites this header with its actual inbound socket address.
+    peers = (request.client.host, request.headers.get("x-vibe-ui-peer", request.client.host))
+    return all(_is_loopback_bind_host(peer.removeprefix("::ffff:")) for peer in peers)
 
 
 # ============================================================================
@@ -46,6 +56,7 @@ class SessionResponse(BaseModel):
 class SendMessageRequest(BaseModel):
     """Send chat message: natural-language strategy description."""
     content: str = Field(..., description="Natural language strategy description", min_length=1, max_length=5000)
+    notify_on_completion: bool = Field(False, description="Notify on the local Mac when this reply is ready.")
     reasoning_effort: Optional[str] = Field(
         None,
         description=(
@@ -763,6 +774,7 @@ def register_sessions_routes(app: FastAPI) -> None:
                 content=payload.content,
                 include_shell_tools=_host_shell_tools_enabled_for_request(http_request),
                 reasoning_effort=reasoning_effort,
+                notify_on_completion=payload.notify_on_completion and _is_local_web_ui(http_request),
             )
             return result
         except SessionBusyError as exc:

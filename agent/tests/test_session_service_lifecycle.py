@@ -208,6 +208,68 @@ def test_partial_verified_answer_preserves_degraded_flag_in_history_and_events(t
     asyncio.run(scenario())
 
 
+@pytest.mark.parametrize(("result", "expected_notifications"), [
+    ({"status": "success", "content": "Final answer"}, [False]),
+    ({"status": "success", "content": "Partial findings", "degraded": True}, [True]),
+    ({"status": "success", "content": "  "}, []),
+    ({"status": "failed", "reason": "unavailable"}, []),
+    ({"status": "cancelled"}, []),
+])
+def test_desktop_notification_follows_the_committed_reply(
+    tmp_path, monkeypatch, result, expected_notifications,
+):
+    async def scenario():
+        service = _service(tmp_path, monkeypatch)
+        sid = service.create_session().session_id
+        notified = []
+        events = []
+        service.event_bus.add_listener(lambda event: events.append(event.event_type))
+
+        def record(*, degraded):
+            saved = service.store.get_message_for_attempt(sid, sent["attempt_id"])
+            status = service.store.get_attempt(sid, sent["attempt_id"]).status
+            notified.append((degraded, saved.content, status, events[-1]))
+
+        monkeypatch.setattr("src.session.desktop_notifications.notify_analysis_completed", record)
+        _stub_agent(service, monkeypatch, result)
+        sent = await service.send_message(sid, "Research", notify_on_completion=True)
+        await service._active_tasks[sid]
+        assert notified == [
+            (degraded, result["content"], AttemptStatus.COMPLETED, "attempt.completed")
+            for degraded in expected_notifications
+        ]
+
+        # The next caller can use the same session without requesting alerts.
+        _stub_agent(service, monkeypatch, {"status": "success", "content": "Follow-up"})
+        await service.send_message(sid, "Continue")
+        await service._active_tasks[sid]
+        assert len(notified) == len(expected_notifications)
+
+    asyncio.run(scenario())
+
+
+def test_desktop_notification_error_preserves_completed_attempt(tmp_path, monkeypatch):
+    async def scenario():
+        service = _service(tmp_path, monkeypatch)
+        sid = service.create_session().session_id
+        events = []
+        service.event_bus.add_listener(lambda event: events.append(event.event_type))
+
+        def fail(*, degraded):
+            raise RuntimeError("notification service unavailable")
+
+        monkeypatch.setattr("src.session.desktop_notifications.notify_analysis_completed", fail)
+        _stub_agent(service, monkeypatch, {"status": "success", "content": "Final answer"})
+        sent = await service.send_message(sid, "Research", notify_on_completion=True)
+        await service._active_tasks[sid]
+        assert events[-1] == "attempt.completed"
+        assert "attempt.failed" not in events
+        assert service.store.get_attempt(sid, sent["attempt_id"]).status == AttemptStatus.COMPLETED
+        assert service.store.get_message_for_attempt(sid, sent["attempt_id"]).content == "Final answer"
+
+    asyncio.run(scenario())
+
+
 # ---------------------------------------------------------------------------
 # Concurrency
 # ---------------------------------------------------------------------------

@@ -116,9 +116,10 @@ describe("Settings IM channels panel", () => {
 
   it("renders channel runtime status and refreshes it", async () => {
     render(<Settings />);
+    fireEvent.click(screen.getByRole("tab", { name: "Channels" }));
 
-    expect(await screen.findByText("IM Channels")).toBeInTheDocument();
-    expect(screen.getByText("websocket")).toBeInTheDocument();
+    expect(await screen.findByText("websocket")).toBeVisible();
+    expect(screen.getByRole("heading", { name: "IM Channels" })).toBeVisible();
     expect(screen.getByText("telegram")).toBeInTheDocument();
     expect(screen.getByText("pip install 'vibe-trading-ai[telegram]'")).toBeInTheDocument();
 
@@ -129,7 +130,8 @@ describe("Settings IM channels panel", () => {
 
   it("starts channels from the settings control surface", async () => {
     render(<Settings />);
-    await screen.findByText("IM Channels");
+    fireEvent.click(screen.getByRole("tab", { name: "Channels" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Start channels" })).toBeEnabled());
 
     fireEvent.click(screen.getByRole("button", { name: "Start channels" }));
 
@@ -143,9 +145,11 @@ describe("Settings IM channels panel", () => {
 
     render(<Settings />);
 
-    expect(await screen.findByText("LLM Settings")).toBeInTheDocument();
-    expect(screen.getByText("Data Source Settings")).toBeInTheDocument();
-    expect(screen.getByText("IM Channels")).toBeInTheDocument();
+    expect(await screen.findByDisplayValue("https://openrouter.ai/api/v1")).toBeVisible();
+    fireEvent.click(screen.getByRole("tab", { name: "Market data" }));
+    expect(await screen.findByRole("heading", { name: "Data Source Settings" })).toBeVisible();
+    fireEvent.click(screen.getByRole("tab", { name: "Channels" }));
+    expect(screen.getByRole("heading", { name: "IM Channels" })).toBeVisible();
     expect(screen.getByRole("button", { name: "Refresh" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Start channels" })).toBeDisabled();
   });
@@ -186,12 +190,44 @@ describe("Settings IM channels panel", () => {
 
   it("translates stable model-discovery warning codes in the frontend", async () => {
     render(<Settings />);
-    await screen.findByText("LLM Settings");
-
-    fireEvent.click(screen.getByRole("button", { name: "Load models" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Load models" }));
 
     expect(await screen.findByText(
       "Enter or save this provider's API key to load its available models.",
     )).toBeInTheDocument();
+  });
+
+  it("moves selection and keyboard focus together and exposes only the selected panel", async () => {
+    render(<Settings />);
+    const models = screen.getByRole("tab", { name: "Models" });
+    const data = screen.getByRole("tab", { name: "Market data" });
+    const general = screen.getByRole("tab", { name: "General" });
+    expect(models).toHaveAttribute("aria-selected", "true");
+    expect(models.tabIndex).toBe(0);
+    expect(data.tabIndex).toBe(-1);
+    models.focus();
+    fireEvent.keyDown(models, { key: "ArrowRight" });
+    expect(data).toHaveFocus();
+    expect(data).toHaveAttribute("aria-selected", "true");
+    expect(screen.getByRole("tabpanel")).toHaveAccessibleName("Market data");
+    expect(screen.getByRole("tabpanel").id).toBe(data.getAttribute("aria-controls"));
+
+    fireEvent.keyDown(data, { key: "End" });
+    expect(general).toHaveFocus();
+    expect(screen.getByRole("tabpanel")).toHaveAccessibleName("General");
+    fireEvent.keyDown(general, { key: "Home" });
+    expect(models).toHaveFocus();
+    expect(screen.getByRole("tabpanel")).toHaveAccessibleName("Models");
+    await screen.findByDisplayValue("https://openrouter.ai/api/v1");
+  });
+
+  it("keeps local API access and other settings reachable when model settings cannot load", async () => {
+    apiMock.getLLMSettings.mockRejectedValue(new Error("Model configuration unavailable"));
+    render(<Settings />);
+    await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent("Model configuration unavailable"));
+    fireEvent.click(screen.getByRole("tab", { name: "General" }));
+    expect(screen.getByLabelText("Server API key")).toBeVisible();
+    fireEvent.click(screen.getByRole("tab", { name: "Market data" }));
+    expect(await screen.findByRole("heading", { name: "Data Source Settings" })).toBeVisible();
   });
 });

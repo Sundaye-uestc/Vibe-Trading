@@ -209,16 +209,16 @@ export function ProfileSwitcher({ providers, onActivated }: Props) {
     : undefined;
 
   return (
-    <section className="rounded-lg border bg-card p-5 shadow-sm">
-      <div className="mb-4 flex items-start justify-between gap-4">
-        <div className="space-y-1">
+    <section className="min-w-0 rounded-lg border bg-card p-4 shadow-sm sm:p-5">
+      <div className="mb-4 flex flex-wrap items-start justify-between gap-3">
+        <div className="min-w-0 flex-[1_1_16rem] space-y-1">
           <h2 className="text-base font-semibold">{t("settings.profilesTitle")}</h2>
           <p className="max-w-3xl text-sm text-muted-foreground">{t("settings.profilesDesc")}</p>
         </div>
         <button
           type="button"
           onClick={() => setEditor(blankEditor(providerOptions))}
-          className="inline-flex shrink-0 items-center gap-2 rounded-md bg-primary px-3 py-2 text-sm font-medium text-primary-foreground transition hover:opacity-90"
+          className="inline-flex min-h-11 items-center gap-2 rounded-md bg-primary px-3 py-2 text-sm font-medium text-primary-foreground transition hover:opacity-90"
         >
           <Plus className="h-4 w-4" />
           {t("settings.addProfile")}
@@ -239,13 +239,13 @@ export function ProfileSwitcher({ providers, onActivated }: Props) {
           {t("settings.noProfiles")}
         </p>
       ) : (
-        <div className="grid gap-3">
+        <div className="grid grid-cols-1 gap-3">
           {data.profiles.map((profile) => {
             const busy = busyId === profile.id;
             return (
               <div
                 key={profile.id}
-                className={`flex items-center gap-3 rounded-lg border px-4 py-3 transition ${
+                className={`grid min-w-0 grid-cols-[auto_minmax(0,1fr)] items-center gap-x-3 gap-y-2 rounded-lg border px-3 py-3 transition sm:px-4 lg:grid-cols-[auto_minmax(0,1fr)_auto] ${
                   profile.active
                     ? "border-primary/60 bg-primary/5"
                     : "bg-muted/10 hover:border-primary/30 hover:bg-muted/20"
@@ -259,7 +259,7 @@ export function ProfileSwitcher({ providers, onActivated }: Props) {
                   {providerInitial(profile)}
                 </div>
 
-                <div className="min-w-0 flex-1">
+                <div className="min-w-0">
                   <div className="flex flex-wrap items-center gap-2">
                     <span className="truncate text-sm font-semibold">{profile.name}</span>
                     {profile.active && (
@@ -287,40 +287,44 @@ export function ProfileSwitcher({ providers, onActivated }: Props) {
                   </div>
                 </div>
 
-                <button
-                  type="button"
-                  onClick={() => void activate(profile)}
-                  disabled={profile.active || busy}
-                  className={`inline-flex shrink-0 items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition ${
-                    profile.active
-                      ? "cursor-default bg-muted text-muted-foreground"
-                      : "bg-primary text-primary-foreground hover:opacity-90 disabled:opacity-60"
-                  }`}
-                >
-                  {busy ? (
-                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                  ) : (
-                    <Zap className="h-3.5 w-3.5" />
-                  )}
-                  {busy ? t("settings.activating") : t("settings.activate")}
-                </button>
+                <div className="col-span-full flex min-w-0 flex-wrap items-center justify-end gap-1 border-t pt-2 lg:col-span-1 lg:border-0 lg:pt-0">
+                  <button
+                    type="button"
+                    onClick={() => void activate(profile)}
+                    disabled={profile.active || busy}
+                    className={`inline-flex min-h-11 items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition ${
+                      profile.active
+                        ? "cursor-default bg-muted text-muted-foreground"
+                        : "bg-primary text-primary-foreground hover:opacity-90 disabled:opacity-60"
+                    }`}
+                  >
+                    {busy ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Zap className="h-3.5 w-3.5" />
+                    )}
+                    {busy ? t("settings.activating") : t("settings.activate")}
+                  </button>
 
-                <button
-                  type="button"
-                  onClick={() => setEditor(editorFromProfile(profile))}
-                  title={t("settings.editProfile")}
-                  className="shrink-0 rounded-md p-1.5 text-muted-foreground transition hover:bg-muted hover:text-foreground"
-                >
-                  <Pencil className="h-4 w-4" />
-                </button>
-                <button
-                  type="button"
-                  onClick={() => void remove(profile)}
-                  title={t("settings.deleteProfile")}
-                  className="shrink-0 rounded-md p-1.5 text-muted-foreground transition hover:bg-destructive/10 hover:text-destructive"
-                >
-                  <Trash2 className="h-4 w-4" />
-                </button>
+                  <button
+                    type="button"
+                    onClick={() => setEditor(editorFromProfile(profile))}
+                    title={t("settings.editProfile")}
+                    aria-label={t("settings.editProfile")}
+                    className="grid h-11 w-11 shrink-0 place-items-center rounded-md text-muted-foreground transition hover:bg-muted hover:text-foreground"
+                  >
+                    <Pencil className="h-4 w-4" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void remove(profile)}
+                    title={t("settings.deleteProfile")}
+                    aria-label={t("settings.deleteProfile")}
+                    className="grid h-11 w-11 shrink-0 place-items-center rounded-md text-muted-foreground transition hover:bg-destructive/10 hover:text-destructive"
+                  >
+                    <Trash2 className="h-4 w-4" />
+                  </button>
+                </div>
               </div>
             );
           })}

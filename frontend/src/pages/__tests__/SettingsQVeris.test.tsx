@@ -158,16 +158,28 @@ describe("Settings QVeris card", () => {
     vi.unstubAllGlobals();
   });
 
-  it("renders inside Settings and shows loaded config, balance, and recent usage", async () => {
-    mockQVerisFetch();
+  it("loads QVeris on the Market data tab and retains its unsaved form across tab switches", async () => {
+    const requests = mockQVerisFetch();
 
     render(<Settings />);
+    expect(screen.getByRole("tab", { name: "Models" })).toHaveAttribute("aria-selected", "true");
+    expect(requests.mock.calls.some(([url]) => url === "/qveris/config")).toBe(false);
+    fireEvent.click(screen.getByRole("tab", { name: "Market data" }));
 
-    expect(await screen.findByText("QVeris Tool Marketplace")).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: "QVeris Tool Marketplace" })).toBeVisible();
     expect(await screen.findByDisplayValue("https://qveris.ai/api/v1")).toBeInTheDocument();
     expect(screen.getByPlaceholderText("sk-...8TI")).toBeInTheDocument();
     expect(screen.getByText("123.45")).toBeInTheDocument();
     expect(screen.getByText("sec_filings")).toBeInTheDocument();
+
+    fireEvent.change(screen.getByDisplayValue("https://qveris.ai/api/v1"), {
+      target: { value: "https://example.test/draft" },
+    });
+    fireEvent.click(screen.getByRole("tab", { name: "Models" }));
+    expect(screen.queryByRole("heading", { name: "QVeris Tool Marketplace" })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("tab", { name: "Market data" }));
+    expect(screen.getByDisplayValue("https://example.test/draft")).toBeVisible();
+    expect(requests.mock.calls.filter(([url]) => url === "/qveris/config")).toHaveLength(1);
   });
 
   it("sends the configured PUT payload when saving with a new API key", async () => {

@@ -399,6 +399,12 @@
   },
   "settings": {
     "title": "設定",
+    "tabs": {
+      "models": "モデル",
+      "data": "市場データ",
+      "channels": "チャネル",
+      "general": "一般"
+    },
     "authRequired": "認証が必要です",
     "authDesc": "設定のロックを解除するには API 認証キーを入力してください。",
     "dataSources": "データソース",
@@ -492,6 +498,7 @@
       "stopFailed": "IM チャンネルの停止に失敗しました"
     },
     "generation": "生成設定",
+    "analysisNotifications": "分析が完了したら macOS の通知を表示",
     "dataSourceSettings": "データソース設定",
     "dataSourceSettingsDesc": "バックテストとリサーチエージェントが使用するオプションのマーケットデータ認証情報を設定します。",
     "sourcePriority": {

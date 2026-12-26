@@ -5,7 +5,6 @@ import path from "path";
 const PROXY_PATHS = [
   "/api",
   "/auth",
-  "/sessions",
   "/swarm/presets",
   "/swarm/runs",
   "/qveris",
@@ -47,6 +46,14 @@ export default defineConfig(({ mode }) => {
       host: "::",
       proxy: {
         ...Object.fromEntries(PROXY_PATHS.map((p) => [p, apiProxy])),
+        "/sessions": {
+          ...apiProxy,
+          configure(proxy) {
+            proxy.on("proxyReq", (outgoing, incoming) => {
+              outgoing.setHeader("X-Vibe-UI-Peer", incoming.socket.remoteAddress ?? "unknown");
+            });
+          },
+        },
         // SPA RunDetail page — only the two-segment ``/runs/{id}``
         // form should fall back to ``index.html`` on browser navigation.
         // ``/runs/{id}/code`` and ``/runs/{id}/pine`` are API-only and

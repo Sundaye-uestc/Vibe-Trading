@@ -399,6 +399,12 @@
   },
   "settings": {
     "title": "الإعدادات",
+    "tabs": {
+      "models": "النماذج",
+      "data": "بيانات السوق",
+      "channels": "القنوات",
+      "general": "عام"
+    },
     "authRequired": "المصادقة مطلوبة",
     "authDesc": "أدخل مفتاح مصادقة API لفتح الإعدادات.",
     "dataSources": "مصادر البيانات",
@@ -492,6 +498,7 @@
       "stopFailed": "فشل إيقاف قنوات IM"
     },
     "generation": "إعدادات التوليد",
+    "analysisNotifications": "إظهار إشعار macOS عند اكتمال التحليل",
     "dataSourceSettings": "إعدادات مصادر البيانات",
     "dataSourceSettingsDesc": "اضبط بيانات اعتماد بيانات السوق الاختيارية المستخدمة في الاختبارات العكسية ووكلاء البحث.",
     "sourcePriority": {

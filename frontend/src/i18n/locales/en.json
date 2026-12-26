@@ -399,6 +399,12 @@
   },
   "settings": {
     "title": "Settings",
+    "tabs": {
+      "models": "Models",
+      "data": "Market data",
+      "channels": "Channels",
+      "general": "General"
+    },
     "authRequired": "Authentication Required",
     "authDesc": "Enter the API auth key to unlock settings.",
     "dataSources": "Data Sources",
@@ -492,6 +498,7 @@
       "stopFailed": "Failed to stop IM channels"
     },
     "generation": "Generation",
+    "analysisNotifications": "Show a macOS notification when analysis is complete",
     "dataSourceSettings": "Data Source Settings",
     "dataSourceSettingsDesc": "Configure optional market data credentials used by backtests and research agents.",
     "sourcePriority": {

@@ -399,6 +399,12 @@
   },
   "settings": {
     "title": "Einstellungen",
+    "tabs": {
+      "models": "Modelle",
+      "data": "Marktdaten",
+      "channels": "Kanäle",
+      "general": "Allgemein"
+    },
     "authRequired": "Authentifizierung erforderlich",
     "authDesc": "Geben Sie den API-Authentifizierungsschlüssel ein, um die Einstellungen freizuschalten.",
     "dataSources": "Datenquellen",
@@ -492,6 +498,7 @@
       "stopFailed": "IM-Kanäle konnten nicht gestoppt werden"
     },
     "generation": "Generierung",
+    "analysisNotifications": "Bei Abschluss der Analyse eine macOS-Mitteilung anzeigen",
     "dataSourceSettings": "Datenquellen-Einstellungen",
     "dataSourceSettingsDesc": "Konfigurieren Sie optionale Marktdaten-Anmeldeinformationen, die von Backtests und Research-Agenten verwendet werden.",
     "sourcePriority": {

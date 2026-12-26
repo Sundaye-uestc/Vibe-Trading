@@ -1,6 +1,7 @@
 import i18n from "@/i18n";
 import type { ToolFailureOutcome } from "@/types/agent";
 import { authHeaders, withAuthTicket } from "@/lib/apiAuth";
+import { analysisNotificationsEnabled } from "@/lib/analysisNotifications";
 import type {
   OptionsChainResponse,
   OptionsPayoffRequest,
@@ -449,11 +450,11 @@ export const api = {
       `/sessions/${sid}/messages`,
       {
         method: "POST",
-        body: JSON.stringify(
-          reasoningEffort === undefined
-            ? { content }
-            : { content, reasoning_effort: reasoningEffort },
-        ),
+        body: JSON.stringify({
+          content,
+          reasoning_effort: reasoningEffort,
+          notify_on_completion: analysisNotificationsEnabled() || undefined,
+        }),
       },
     ),
   compactSession: (sid: string) =>

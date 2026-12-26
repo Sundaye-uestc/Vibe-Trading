@@ -334,6 +334,7 @@ class SessionService:
         *,
         include_shell_tools: bool = False,
         reasoning_effort: Optional[str] = None,
+        notify_on_completion: bool = False,
     ) -> Dict[str, Any]:
         """Send a message to a session and trigger execution.
 
@@ -346,6 +347,7 @@ class SessionService:
                 effort (``none``/``low``/``medium``/``high``/``max``, or ``""``
                 for the provider default). ``None`` leaves the stored value
                 untouched so a plain follow-up keeps the last choice.
+            notify_on_completion: Request a desktop notification for this reply.
 
         Returns:
             Dictionary containing message_id and attempt_id.
@@ -388,7 +390,11 @@ class SessionService:
             self.event_bus.emit(session_id, "attempt.created", {"attempt_id": attempt.attempt_id, "prompt": content})
 
             task = asyncio.create_task(
-                self._run_attempt(session, attempt, include_shell_tools=include_shell_tools)
+                self._run_attempt(
+                    session, attempt,
+                    include_shell_tools=include_shell_tools,
+                    notify_on_completion=notify_on_completion,
+                )
             )
             self._active_tasks[session_id] = task
             # _run_attempt now owns the claim and releases it in its finally.
@@ -636,7 +642,14 @@ class SessionService:
             "usage_metadata": usage_summary,
         }
 
-    async def _run_attempt(self, session: Session, attempt: Attempt, *, include_shell_tools: bool = False) -> None:
+    async def _run_attempt(
+        self,
+        session: Session,
+        attempt: Attempt,
+        *,
+        include_shell_tools: bool = False,
+        notify_on_completion: bool = False,
+    ) -> None:
         """Execute an Attempt in the background.
 
         The whole body runs under try/finally: this coroutine owns the
@@ -783,6 +796,18 @@ class SessionService:
             self.store.update_attempt(attempt)
             self.store.delete_partial_response(session.session_id, attempt.attempt_id)
             self.event_bus.emit(session.session_id, "attempt.failed", {"attempt_id": attempt.attempt_id, "error": str(exc)})
+        else:
+            if (
+                notify_on_completion
+                and attempt.status == AttemptStatus.COMPLETED
+                and (attempt.summary or "").strip()
+            ):
+                try:
+                    from src.session.desktop_notifications import notify_analysis_completed
+
+                    notify_analysis_completed(degraded=bool(reply_metadata.get("degraded")))
+                except Exception:
+                    logger.warning("Could not schedule the desktop completion notification", exc_info=True)
         finally:
             # The only release path for the claim taken in send_message.
             self._active_tasks.pop(session.session_id, None)

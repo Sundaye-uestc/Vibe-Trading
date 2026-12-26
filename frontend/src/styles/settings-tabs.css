@@ -1,0 +1,75 @@
+.settings-tabbar-wrap {
+  container-type: inline-size;
+  width: 100%;
+}
+
+.settings-model-picker-row { container: settings-model / inline-size; }
+.settings-model-action-label { display: none; }
+@container settings-model (min-width: 35rem) {
+  .settings-model-action-label { display: inline; }
+}
+
+.settings-tabbar {
+  display: grid;
+  grid-auto-columns: minmax(0, 1fr);
+  grid-auto-flow: column;
+  width: fit-content;
+  max-width: 100%;
+  margin-inline: auto;
+  gap: 2px;
+  padding: 4px;
+  border: 1px solid var(--studio-line);
+  border-radius: 18px;
+  background: hsl(var(--card));
+  box-shadow: var(--studio-shadow);
+}
+
+.settings-tabbar button {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-width: 0;
+  min-height: 44px;
+  padding: 7px 18px;
+  border: 1px solid transparent;
+  border-radius: 13px;
+  color: hsl(var(--muted-foreground));
+  font-size: 14px;
+  font-weight: 500;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+  transition: background-color 160ms ease, color 160ms ease, border-color 160ms ease;
+}
+
+.settings-tabbar svg { flex: none; }
+.settings-tabbar button:hover { background: hsl(var(--foreground) / .05); color: hsl(var(--foreground)); }
+.settings-tabbar button[aria-selected="true"] {
+  border-color: hsl(var(--primary) / .29);
+  background: hsl(var(--primary) / .13);
+  color: hsl(var(--primary));
+}
+.settings-tabbar button:focus-visible { outline-offset: 0; }
+
+@supports ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+  .settings-tabbar {
+    background: var(--studio-surface);
+    backdrop-filter: blur(14px);
+    -webkit-backdrop-filter: blur(14px);
+  }
+}
+
+@container (max-width: 30rem) {
+  .settings-tabbar { width: 100%; max-width: 23rem; }
+  .settings-tabbar button { flex-direction: column; gap: 4px; padding: 7px 3px; font-size: 12px; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .settings-tabbar button { transition: none; }
+}
+@media (prefers-reduced-transparency: reduce), (prefers-contrast: more) {
+  .settings-tabbar { background: hsl(var(--card)); backdrop-filter: none; -webkit-backdrop-filter: none; }
+}
+@media (forced-colors: active) {
+  .settings-tabbar button[aria-selected="true"] { border-color: Highlight; }
+}

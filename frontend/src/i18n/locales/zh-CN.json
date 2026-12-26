@@ -1786,6 +1786,14 @@
     }
   },
   "paper": {
+    "checkLedger": "核对账户账本",
+    "checkingLedger": "正在核对账本…",
+    "ledgerMatches": "账本一致",
+    "ledgerMismatches": "发现 {{count}} 处账本差异",
+    "ledgerEmpty": "暂无已结算记录",
+    "ledgerChecked": "账本版本 {{revision}} · {{steps}} 次结算 · {{fills}} 笔成交 · {{nav}} 条净值记录",
+    "ledgerDifference": "复算 {{expected}}，记录 {{actual}}",
+    "ledgerLimits": "本次复核使用已记录的成交和费用规则。持仓估值行情、成交唯一性和状态指纹需另行验证。",
     "title": "模拟交易",
     "description": "使用模拟资金测试每日交易，不向券商发送订单。结果不含现金分红，不代表总回报。",
     "accounts": "账户",

@@ -1786,6 +1786,14 @@
     }
   },
   "paper": {
+    "checkLedger": "Kontobuch prüfen",
+    "checkingLedger": "Kontobuch wird geprüft…",
+    "ledgerMatches": "Kontobuch stimmt überein",
+    "ledgerMismatches": "Abweichungen: {{count}}",
+    "ledgerEmpty": "Noch keine Abrechnungen",
+    "ledgerChecked": "Revision {{revision}} · {{steps}} Abrechnungen · {{fills}} Ausführungen · {{nav}} NAV-Einträge",
+    "ledgerDifference": "Erwartet {{expected}}, erfasst {{actual}}",
+    "ledgerLimits": "Die Prüfung verwendet erfasste Ausführungen und Gebührenregeln. Bewertungskurse, doppelte Ausführungen und Status-Fingerprints sind gesondert zu prüfen.",
     "title": "Simulierter Handel",
     "description": "Tägliche Trades mit virtuellem Kapital testen. Es werden keine Brokeraufträge gesendet. Bardividenden sind nicht enthalten; die Ergebnisse zeigen keine Gesamtrendite.",
     "accounts": "Konten",

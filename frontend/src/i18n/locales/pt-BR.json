@@ -1786,6 +1786,14 @@
     }
   },
   "paper": {
+    "checkLedger": "Conciliar conta",
+    "checkingLedger": "Conciliando…",
+    "ledgerMatches": "Os registros conferem",
+    "ledgerMismatches": "Divergências: {{count}}",
+    "ledgerEmpty": "Ainda não há liquidações",
+    "ledgerChecked": "Revisão {{revision}} · {{steps}} liquidações · {{fills}} execuções · {{nav}} registros de patrimônio",
+    "ledgerDifference": "Esperado {{expected}}, registrado {{actual}}",
+    "ledgerLimits": "A conciliação usa execuções registradas e regras de taxas. Preços de avaliação, duplicação de execuções e assinaturas de estado exigem verificação separada.",
     "title": "Negociação simulada",
     "description": "Teste operações diárias com recursos fictícios. Nenhuma ordem é enviada à corretora. Os resultados excluem dividendos em dinheiro e não representam retorno total.",
     "accounts": "Contas",

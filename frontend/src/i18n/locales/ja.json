@@ -1786,6 +1786,14 @@
     }
   },
   "paper": {
+    "checkLedger": "口座台帳を照合",
+    "checkingLedger": "照合中…",
+    "ledgerMatches": "台帳は一致しました",
+    "ledgerMismatches": "不一致 {{count}} 件",
+    "ledgerEmpty": "決済履歴はまだありません",
+    "ledgerChecked": "版 {{revision}} · 決済 {{steps}} 件 · 約定 {{fills}} 件 · 純資産記録 {{nav}} 件",
+    "ledgerDifference": "再計算 {{expected}}、記録 {{actual}}",
+    "ledgerLimits": "記録済みの約定と手数料規則で照合します。評価価格、約定の重複、状態のフィンガープリントは別途確認が必要です。",
     "title": "模擬取引",
     "description": "仮想資金で日次取引を検証します。証券会社へ注文は送りません。現金配当を含まず、総収益ではありません。",
     "accounts": "口座",

@@ -1786,6 +1786,14 @@
     }
   },
   "paper": {
+    "checkLedger": "Conciliar la cuenta",
+    "checkingLedger": "Conciliando…",
+    "ledgerMatches": "La cuenta cuadra",
+    "ledgerMismatches": "Diferencias: {{count}}",
+    "ledgerEmpty": "Aún no hay liquidaciones",
+    "ledgerChecked": "Revisión {{revision}} · {{steps}} liquidaciones · {{fills}} ejecuciones · {{nav}} registros de valor liquidativo",
+    "ledgerDifference": "Esperado {{expected}}, registrado {{actual}}",
+    "ledgerLimits": "La conciliación usa ejecuciones registradas y reglas de comisiones. Los precios de valoración, las ejecuciones duplicadas y las huellas de estado requieren otra verificación.",
     "title": "Trading simulado",
     "description": "Prueba operaciones diarias con fondos ficticios. No se envían órdenes al bróker. Los resultados excluyen dividendos en efectivo y no representan la rentabilidad total.",
     "accounts": "Cuentas",

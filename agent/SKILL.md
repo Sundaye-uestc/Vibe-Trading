@@ -133,7 +133,7 @@ Comprehensive knowledge base covering:
 
 Use `load_skill(name)` to access full methodology docs with code templates.
 
-## Available MCP Tools (82)
+## Available MCP Tools (83)
 
 `paper_trade_step` is a deterministic research-only simulator, never a broker order path. Persistent paper accounts are available through Web, REST and `vibe-trading paper`; raw prices and complete A-share calendars are required. See `src/tools/paper_trade/README.md`.
 
@@ -147,6 +147,7 @@ Use `load_skill(name)` to access full methodology docs with code templates.
 | `update_research_goal_status` | Update goal lifecycle status | None |
 | `backtest` | Run vectorized backtest engine | None* |
 | `paper_trade_step` | Match a daily step on a virtual ledger; never sends broker orders | None* |
+| `paper_trade_reconcile` | Replay virtual fills and check fees, cash, holdings and NAV | None |
 | `factor_analysis` | IC/IR analysis + layered backtest | None* |
 | `alpha_zoo` | Browse bundled alpha metadata and registry health | None |
 | `alpha_bench` | Benchmark one alpha or a complete zoo | None* |

@@ -1873,6 +1873,14 @@ export interface ToolTrailItem {
 }
 
 export interface PaperPosition { symbol: string; qty: number; avg_cost: number }
+export interface PaperReconciliation {
+  account_id: string;
+  revision: number;
+  reconciled: boolean;
+  summary: { steps_checked: number; fills_checked: number; nav_rows_checked: number; issue_count: number };
+  issues: { code: string; path: string; expected: unknown; actual: unknown }[];
+  not_verified: string[];
+}
 export interface PaperOrder { symbol: string; side: "buy" | "sell"; qty: number; limit?: number }
 export interface PaperResult {
   code?: string; message?: string;
@@ -1944,6 +1952,7 @@ function validatePaperDataStatus(result: PaperDataStatus): PaperDataStatus {
 }
 
 export const paperApi = {
+  reconcile: (id: string) => request<PaperReconciliation>(`/api/paper-accounts/${encodeURIComponent(id)}/reconciliation`),
   list: () => request<PaperAccount[]>("/api/paper-accounts"),
   create: (body: { label: string; market: string; start: string; account_state: { cash: number; positions: PaperPosition[] }; idempotency_key?: string }) =>
     request<PaperAccount>("/api/paper-accounts", { method: "POST", body: JSON.stringify(body) }),

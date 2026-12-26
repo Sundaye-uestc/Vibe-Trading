@@ -45,21 +45,10 @@ def _finite(value: float | None) -> float | None:
     return out if math.isfinite(out) else None
 
 
-def _validate_weights(
-    closes: pd.DataFrame, weights: Mapping[str, float]
-) -> tuple[dict[str, float], list[str]]:
-    """Normalize weights to sum 1; reject unknown symbols and bad values.
-
-    Returns the cleaned weight map (restricted to available columns) and any
-    warnings worth surfacing to the caller.
-    """
-    warnings: list[str] = []
+def held_weights(weights: Mapping[str, float]) -> dict[str, float]:
+    """Validate the long-only basket and keep positions that need prices."""
     if not weights:
         raise ValueError("weights must name at least one symbol")
-
-    unknown = [sym for sym in weights if sym not in closes.columns]
-    if unknown:
-        raise ValueError(f"weights reference symbols with no price data: {sorted(unknown)}")
 
     cleaned: dict[str, float] = {}
     for sym, raw in weights.items():
@@ -73,15 +62,11 @@ def _validate_weights(
             raise ValueError(
                 f"weight for {sym!r} is negative ({value}); the risk x-ray is long-only for now"
             )
-        cleaned[sym] = value
-
-    total = sum(cleaned.values())
-    if total <= 0:
-        raise ValueError("weights must sum to a positive value")
-    if abs(total - 1.0) > 1e-6:
-        warnings.append(f"weights summed to {total:.6f}; renormalized to 1.0")
-        cleaned = {sym: value / total for sym, value in cleaned.items()}
-    return cleaned, warnings
+        if value > 0:
+            cleaned[sym] = value
+    if not cleaned:
+        raise ValueError("weights must include at least one nonzero position")
+    return cleaned
 
 
 def compute_risk_xray(
@@ -97,7 +82,7 @@ def compute_risk_xray(
     Args:
         closes: Close-price panel, one column per symbol, sorted by date.
         weights: Symbol → weight. Renormalized to 1.0 with a warning when the
-            sum differs; must be long-only and reference existing columns.
+            sum differs; only symbols with positive weights require prices.
         periods_per_year: Annualization factor for the bar interval; ``None``
             falls back to span-derived calendar annualization (mirrors
             ``calc_metrics``) — the runner's cross-market convention.
@@ -120,7 +105,17 @@ def compute_risk_xray(
     if frame.empty:
         raise ValueError("price panel has no non-NaN closes")
 
-    weights, warnings = _validate_weights(frame, weights)
+    weights = held_weights(weights)
+    unknown = [sym for sym in weights if sym not in frame.columns]
+    if unknown:
+        raise ValueError(f"weights reference symbols with no price data: {sorted(unknown)}")
+    warnings: list[str] = []
+    total = sum(weights.values())
+    if not math.isfinite(total):
+        raise ValueError("sum of weights must be finite")
+    if abs(total - 1.0) > 1e-6:
+        warnings.append(f"weights summed to {total:.6f}; renormalized to 1.0")
+        weights = {sym: value / total for sym, value in weights.items()}
 
     # History filter: thin symbols are excluded rather than allowed to skew
     # the whole x-ray on a handful of bars.
@@ -150,13 +145,18 @@ def compute_risk_xray(
             "fewer than 2 shared trading days after aligning calendars across symbols"
         )
 
-    returns = aligned.pct_change(fill_method=None).dropna(how="any")
+    changes = aligned.pct_change(fill_method=None)
+    observed = changes.notna().all(axis=1)
+    returns = changes.loc[observed]
     if returns.empty:
         raise ValueError("no overlapping return observations across symbols")
 
     w = np.array([weights[sym] for sym in kept], dtype=float)
     port = returns.to_numpy(dtype=float) @ w
     port_returns = pd.Series(port, index=returns.index)
+    # A return is dated at the close ending it. Its opening wealth belongs
+    # to the previous close of the aligned, invested basket.
+    initial_label = aligned.index[observed.argmax() - 1]
 
     result: dict[str, Any] = {
         "inputs": {
@@ -169,7 +169,7 @@ def compute_risk_xray(
         },
         "concentration": _concentration(w),
         "volatility": _volatility(port_returns, periods_per_year),
-        "drawdown": _drawdown(port_returns),
+        "drawdown": _drawdown(port_returns, initial_label=initial_label),
         "tail_risk": _tail_risk(port_returns, var_levels),
         "diversification": _diversification(returns, w, port_returns, periods_per_year),
         "correlation": _correlation(returns, port_returns),
@@ -219,7 +219,7 @@ def _annualize_factor(ppy: int | None, index: Any) -> float:
     return math.sqrt(float(effective_bars_per_year(index)))
 
 
-def _drawdown(port: pd.Series) -> dict[str, Any]:
+def _drawdown(port: pd.Series, *, initial_label: Any = None) -> dict[str, Any]:
     if port.empty:
         return {"max_drawdown": None, "max_drawdown_start": None, "max_drawdown_trough": None}
     equity = (1.0 + port).cumprod()
@@ -230,7 +230,10 @@ def _drawdown(port: pd.Series) -> dict[str, Any]:
     dd = (equity - peak) / peak
     trough_idx = dd.idxmin()
     pre_trough = equity.loc[:trough_idx]
-    start_idx = port.index[0] if float(pre_trough.max()) < 1.0 else pre_trough.idxmax()
+    if float(pre_trough.max()) < 1.0:
+        start_idx = port.index[0] if initial_label is None else initial_label
+    else:
+        start_idx = pre_trough.idxmax()
     return {
         "max_drawdown": _finite(float(dd.loc[trough_idx])),
         "max_drawdown_start": str(start_idx),
@@ -278,15 +281,16 @@ def _correlation(returns: pd.DataFrame, port: pd.Series) -> dict[str, Any]:
         }
     corr = returns.corr().to_numpy(dtype=float)
     n = corr.shape[0]
-    off_diag = [abs(corr[i, j]) for i in range(n) for j in range(i + 1, n)]
-    avg_pairwise = float(np.mean(off_diag)) if off_diag else None
+    # A flat holding has undefined correlations; it must not hide valid pairs.
+    pairs = [
+        (i, j) for i in range(n) for j in range(i + 1, n)
+        if math.isfinite(corr[i, j])
+    ]
+    avg_pairwise = float(np.mean([abs(corr[i, j]) for i, j in pairs])) if pairs else None
 
     max_pair = None
-    if off_diag:
-        i, j = max(
-            ((i, j) for i in range(n) for j in range(i + 1, n)),
-            key=lambda pair: abs(corr[pair[0], pair[1]]),
-        )
+    if pairs:
+        i, j = max(pairs, key=lambda pair: abs(corr[pair[0], pair[1]]))
         max_pair = {
             "symbols": [str(returns.columns[i]), str(returns.columns[j])],
             "corr": _finite(float(corr[i, j])),

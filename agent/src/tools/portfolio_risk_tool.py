@@ -12,11 +12,12 @@ from __future__ import annotations
 import json
 import logging
 from datetime import datetime, timedelta, timezone
+from functools import partial
 from typing import Any, Callable, Mapping
 
 import pandas as pd
 
-from backtest.risk_xray import compute_risk_xray
+from backtest.risk_xray import compute_risk_xray, held_weights
 from src.agent.tools import BaseTool
 from src.market_data import fetch_market_data
 
@@ -79,7 +80,9 @@ class PortfolioRiskXrayTool(BaseTool):
 
     def __init__(self, data_fetcher: Callable[..., dict[str, Any]] | None = None) -> None:
         # Injectable for tests; production uses the real fallback chain.
-        self._fetch = data_fetcher or fetch_market_data
+        # The default fetcher normally samples longer series for display.
+        # Risk calculations need every bar, including the first held close.
+        self._fetch = data_fetcher or partial(fetch_market_data, max_rows=0)
 
     def execute(self, **kwargs: Any) -> str:
         try:
@@ -102,6 +105,8 @@ class PortfolioRiskXrayTool(BaseTool):
             raise ValueError(f"too many symbols ({len(symbols)}); cap is {_MAX_SYMBOLS}")
 
         weights = self._parse_weights(kwargs.get("weights"), symbols)
+        excluded = [sym for sym in symbols if sym not in weights]
+        symbols = list(weights)
         start_date, end_date = self._parse_dates(kwargs.get("start_date"), kwargs.get("end_date"))
         source = str(kwargs.get("source") or "auto")
         interval = str(kwargs.get("interval") or "1D")
@@ -126,6 +131,7 @@ class PortfolioRiskXrayTool(BaseTool):
                 "interval": interval,
                 "source": source,
                 "unresolved_symbols": list(unresolved or []),
+                "excluded_zero_weight_symbols": excluded,
             },
         }
         return json.dumps(envelope, ensure_ascii=False, indent=2, allow_nan=False)
@@ -143,7 +149,7 @@ class PortfolioRiskXrayTool(BaseTool):
         missing = [sym for sym in symbols if sym not in raw]
         if missing:
             raise ValueError(f"weights missing basket symbols: {sorted(missing)}")
-        return {sym: raw[sym] for sym in symbols}
+        return held_weights({sym: raw[sym] for sym in symbols})
 
     @staticmethod
     def _parse_dates(start_raw: Any, end_raw: Any) -> tuple[str, str]:

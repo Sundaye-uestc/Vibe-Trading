@@ -11,7 +11,7 @@ import hashlib
 import re
 import sqlite3
 import uuid
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from functools import partial
 from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
@@ -33,6 +33,25 @@ IDEMPOTENCY_KEY_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"
 
 class AccountConflict(ValueError):
     """A concurrent update or conflicting creation request cannot be applied."""
+
+
+def reconcile_saved_account(account_id: str, path: Path | None = None) -> dict:
+    """Audit a single committed account and its history from one read-only snapshot."""
+    from .reconcile import reconcile_history
+
+    ledger = path or get_runtime_root() / "paper-trading" / "accounts.db"
+    if not ledger.is_file():
+        raise KeyError("paper account not found")
+    with closing(sqlite3.connect(ledger.resolve().as_uri() + "?mode=ro", uri=True, timeout=10)) as db:
+        db.execute("BEGIN")
+        row = db.execute("SELECT document FROM accounts WHERE id = ?", (account_id,)).fetchone()
+        if row is None:
+            raise KeyError("paper account not found")
+        steps = db.execute(
+            "SELECT revision, document FROM steps WHERE account_id = ? ORDER BY revision",
+            (account_id,),
+        ).fetchall()
+    return reconcile_history(account_id, json.loads(row[0]), steps)
 
 
 class PaperAccounts:

@@ -1786,6 +1786,14 @@
     }
   },
   "paper": {
+    "checkLedger": "Check account ledger",
+    "checkingLedger": "Checking ledger…",
+    "ledgerMatches": "Ledger matches",
+    "ledgerMismatches": "Ledger differences: {{count}}",
+    "ledgerEmpty": "No settled steps yet",
+    "ledgerChecked": "Revision {{revision}} · {{steps}} settlements · {{fills}} fills · {{nav}} NAV rows",
+    "ledgerDifference": "Expected {{expected}}, recorded {{actual}}",
+    "ledgerLimits": "The audit uses recorded fills and fee rules. Valuation prices, fill uniqueness and state fingerprints require separate verification.",
     "title": "Paper trading",
     "description": "Test daily trades with simulated funds. No broker orders are sent. Results exclude cash dividends and are not a total-return record.",
     "accounts": "Accounts",

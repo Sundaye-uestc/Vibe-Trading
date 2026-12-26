@@ -6,7 +6,7 @@ Zero API key required for HK/US/crypto research markets (yfinance, OKX,
 AKShare are free). Trading connector tools are profile-scoped and require the
 selected connector's own local app or OAuth setup.
 
-Surfaces 82 tools: skills, research goals, strategy discovery, paper trading,
+Surfaces 83 tools: skills, research goals, strategy discovery, paper trading,
 backtest/factor/options/pattern
 analysis, market data, fundamentals & capital-flow & news & discovery
 (get_fund_flow / get_dragon_tiger / get_northbound_flow / get_southbound_flow / get_margin_trading /
@@ -877,6 +877,25 @@ def paper_trade_step(
     if fee_model is not None:
         payload["fee_model"] = fee_model
     return run_paper_trade_step(payload)
+
+
+@mcp.tool
+def paper_trade_reconcile(account_state: _lenient_dict_any, result: _lenient_dict_any) -> str:
+    """Independently reconcile a paper-trading result without market or broker access.
+
+    Replays the supplied fills from the initial ledger and checks fees, cash,
+    positions, cn_a T+1 availability, end_state and NAV arithmetic. The report
+    distinguishes verified ledger facts from market-value and hash checks that
+    the result alone cannot establish. Research only; no orders are placed.
+
+    Args:
+        account_state: Initial ``{cash, positions}`` ledger supplied to the step.
+        result: Successful ``paper_trade_step`` document to audit.
+    """
+    registry = _get_registry()
+    return registry.execute(
+        "paper_trade_reconcile", {"account_state": account_state, "result": result}
+    )
 
 
 # ---------------------------------------------------------------------------

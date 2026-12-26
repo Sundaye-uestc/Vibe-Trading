@@ -1786,6 +1786,14 @@
     }
   },
   "paper": {
+    "checkLedger": "계좌 원장 대조",
+    "checkingLedger": "원장 대조 중…",
+    "ledgerMatches": "원장이 일치합니다",
+    "ledgerMismatches": "불일치 {{count}}건",
+    "ledgerEmpty": "정산 내역이 없습니다",
+    "ledgerChecked": "버전 {{revision}} · 정산 {{steps}}건 · 체결 {{fills}}건 · 순자산 기록 {{nav}}건",
+    "ledgerDifference": "예상 {{expected}}, 기록 {{actual}}",
+    "ledgerLimits": "기록된 체결과 수수료 규칙으로 대조합니다. 평가 시세, 체결 중복 및 상태 지문은 별도 확인이 필요합니다.",
     "title": "모의 거래",
     "description": "가상 자금으로 일별 거래를 테스트합니다. 증권사에 주문을 보내지 않습니다. 현금 배당을 제외하므로 총수익이 아닙니다.",
     "accounts": "계좌",

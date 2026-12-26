@@ -95,6 +95,23 @@ The pure `paper_trade_step` agent/MCP tool and `vibe-trading paper step payload.
 remain stateless and accept historical dates for reproducible research. Their
 orders mode requires a single date. Saved accounts enforce forward-only dates.
 
+## Ledger reconciliation
+
+Select a saved account and choose **Check account ledger**, or use
+`GET /api/paper-accounts/{account_id}/reconciliation`. The endpoint opens the
+local database read-only and audits one consistent revision. It starts with
+`initial_state`, replays each committed step and compares the result with the
+saved cash, positions, fees, revision sequence and settlement dates. The
+response includes `reconciled`, counts of checked records and field-level
+differences.
+
+For a standalone simulation, call the Agent or MCP tool
+`paper_trade_reconcile(account_state, result)` with the original input state
+and the successful `paper_trade_step` response. It recomputes per-fill fees,
+cash, quantities and cost basis, checks A-share sell availability and verifies
+`nav = cash + position_value`. Valuation prices, state fingerprints and fill
+uniqueness require additional evidence. Both paths run offline.
+
 ## Strategy contract
 
 Place a Python file under `<runtime_root>/strategies/`. The `SignalEngine` class

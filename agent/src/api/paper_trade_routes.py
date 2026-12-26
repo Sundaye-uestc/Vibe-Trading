@@ -7,7 +7,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictStr, model_validator
 
 from src.api.security import require_auth, require_settings_write_auth
 from src.api.helpers import _validate_path_param
-from src.tools.paper_trade.accounts import AccountConflict, IDEMPOTENCY_KEY_PATTERN, PaperAccounts
+from src.tools.paper_trade.accounts import AccountConflict, IDEMPOTENCY_KEY_PATTERN, PaperAccounts, reconcile_saved_account
 from src.tools.paper_trade.preflight import run_preflight, validate_request
 
 
@@ -90,6 +90,11 @@ def register_paper_trade_routes(app: FastAPI):
     def account_history(account_id: str):
         _validate_path_param(account_id, "account_id")
         return _call(PaperAccounts().history, account_id)
+
+    @app.get("/api/paper-accounts/{account_id}/reconciliation", dependencies=[Depends(require_auth)])
+    def account_reconciliation(account_id: str):
+        _validate_path_param(account_id, "account_id")
+        return _call(reconcile_saved_account, account_id)
 
     @app.post(
         "/api/paper-accounts/{account_id}/advance",

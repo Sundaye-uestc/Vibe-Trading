@@ -4,6 +4,7 @@ import { ArrowUpRight, FlaskConical, Plus, Trash2 } from "lucide-react";
 import "@/styles/paper-studio.css";
 import { PaperDataUpdate } from "@/components/paper/PaperDataUpdate";
 import { PaperDataCheck } from "@/components/paper/PaperDataCheck";
+import { PaperReconciliationPanel } from "@/components/paper/PaperReconciliationPanel";
 import {
   paperApi,
   type PaperAccount,
@@ -585,6 +586,7 @@ export function PaperTrading() {
               ))}
             </section>
           )}
+          {account && <PaperReconciliationPanel key={`${account.id}:${account.revision}`} accountId={account.id} />}
           {!!history.length && (
             <section className={panel}>
               <h2 className="font-semibold">

@@ -216,13 +216,62 @@ def _stub_fetcher(closes_map: dict[str, list[float]]):
 
     return fetch
 
-def test_compute_risk_xray_surviving_symbols_zero_weight():
+def test_zero_weight_symbol_cannot_meet_the_minimum_history():
     closes = pd.DataFrame({
         "AAA": [10.0 + i for i in range(10)],
         "BBB": [5.0] + [None] * 9,
     })
-    with pytest.raises(ValueError, match="surviving symbols have zero total weight"):
+    with pytest.raises(ValueError, match="no symbol has at least 5 valid bars"):
         compute_risk_xray(closes, {"AAA": 0.0, "BBB": 1.0}, min_history=5)
+
+
+@pytest.mark.parametrize(("prices", "peak"), [
+    ([None, 128, 96, 48], 1),
+    ([None, 128, 256, 96], 2),
+])
+def test_saved_drawdown_dates_match_the_observed_closes(tmp_path, prices, peak):
+    dates = pd.bdate_range("2026-01-02", periods=len(prices))
+    closes = pd.DataFrame({"A": prices}, index=dates)
+    report = compute_risk_xray(closes, {"A": 1.0}, min_history=3)
+    artifact = tmp_path / "risk_xray.json"
+    write_risk_xray(artifact, report)
+    assert json.loads(artifact.read_text())["drawdown"] == {
+        "max_drawdown": pytest.approx(-0.625),
+        "max_drawdown_start": str(dates[peak]),
+        "max_drawdown_trough": str(dates[-1]),
+    }
+
+
+@pytest.mark.parametrize("watch_has_prices", [True, False])
+def test_zero_weight_watchlist_neither_fetches_nor_changes_the_sample(monkeypatch, watch_has_prices):
+    from src.market_data import DEFAULT_MAX_ROWS, cap_rows
+
+    dates = pd.bdate_range("2024-01-02", periods=320)
+    closes = pd.DataFrame({"A": 100 + np.arange(len(dates)) % 13}, index=dates)
+    weights = {"A": 1.0, "WATCH": -0.0}
+    if watch_has_prices:
+        closes["WATCH"] = closes["A"].iloc[::2]
+    expected = compute_risk_xray(closes[["A"]], {"A": 1.0})
+    assert compute_risk_xray(closes, weights) == expected
+
+    def fetch(*, codes, max_rows=DEFAULT_MAX_ROWS, **kwargs):
+        assert codes == ["A"]
+        bars = [{"date": str(dt), "close": value} for dt, value in closes["A"].items()]
+        return {"A": cap_rows(bars, max_rows)}
+
+    monkeypatch.setattr("src.tools.portfolio_risk_tool.fetch_market_data", fetch)
+    result = json.loads(PortfolioRiskXrayTool().execute(symbols=list(weights), weights=weights))
+    assert result["status"] == "ok", result
+    assert result["data"] == expected
+    assert result["meta"]["excluded_zero_weight_symbols"] == ["WATCH"]
+    assert result["meta"]["unresolved_symbols"] == []
+
+
+def test_all_zero_basket_fails_before_loading_quotes():
+    tool = PortfolioRiskXrayTool(data_fetcher=lambda **kwargs: pytest.fail("no held positions"))
+    result = json.loads(tool.execute(symbols=["A", "B"], weights={"A": 0.0, "B": -0.0}))
+    assert result["status"] == "error"
+    assert "nonzero position" in result["error"]
 
 def test_tool_happy_path_equal_weights():
     tool = PortfolioRiskXrayTool(

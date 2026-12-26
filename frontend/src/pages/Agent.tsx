@@ -212,6 +212,12 @@ function goalContinuePrompt(snapshot: GoalSnapshot): string {
 }
 
 /* ---------- Component ---------- */
+interface PendingChatSend {
+  id: string;
+  stopped: boolean;
+  sending?: { sid: string; response: ReturnType<typeof api.sendMessage> };
+}
+
 export function Agent() {
   const { t } = useTranslation();
   const [searchParams, setSearchParams] = useSearchParams();
@@ -223,6 +229,8 @@ export function Agent() {
   const prevSseStatusRef = useRef<string>("disconnected");
   const genRef = useRef(0);
   const pendingGoalSessionRef = useRef<string | null>(null);
+  const pendingSendRef = useRef<PendingChatSend | null>(null);
+  const sendSequenceRef = useRef(0);
   const [showScrollBtn, setShowScrollBtn] = useState(false);
   const lastEventRef = useRef(0);
   const sseTimeoutMsRef = useRef(90_000);
@@ -718,6 +726,8 @@ export function Agent() {
           (message) => message.role === "assistant" && message.linked_attempt_id === attemptId,
           );
         if (completed) {
+          const current = act();
+          if (current.sessionId === sid && current.activity && current.activity.attemptId !== attemptId) return true;
           act().clearStreamingSession(sid);
           markBackgroundCompletion(sid, attemptId);
           if (act().sessionId !== sid) return true;
@@ -744,6 +754,13 @@ export function Agent() {
     sseSessionRef.current = sid;
 
     const touch = () => { lastEventRef.current = Date.now(); };
+    const touchSwarmAttempt = (data: Record<string, unknown>) => {
+      const active = act().activity;
+      if (active && (!data.attempt_id || data.attempt_id === active.attemptId)) {
+        touch();
+        replayAttemptSeenRef.current = true;
+      }
+    };
     const identifyActivity = (
       data: Record<string, unknown>,
       state: "thinking" | "working" | "responding",
@@ -1122,6 +1139,9 @@ export function Agent() {
         const archived = act().messages.find(
           (message) => message.meta?.activity?.attemptId === attemptId,
         )?.meta?.activity;
+        const current = act().activity;
+        if (attemptId && current && current.attemptId !== attemptId
+            && (archived || !current.attemptId.startsWith("pending-"))) return;
         if (archived && archived.state !== "stopped") {
           useAgentStore.setState((state) => ({
             messages: state.messages.map((message) => (
@@ -1151,8 +1171,7 @@ export function Agent() {
       },
 
       "swarm.started": (d) => {
-        touch();
-        replayAttemptSeenRef.current = true;
+        touchSwarmAttempt(d);
         const status = buildSwarmStatusFromStarted(d);
         if (!status) return;
         act().upsertSwarmStatus(status);
@@ -1160,9 +1179,9 @@ export function Agent() {
       },
 
       "swarm.event": (d) => {
-        touch();
-        replayAttemptSeenRef.current = true;
-        if (act().status !== "streaming") act().setStatus("streaming");
+        // A committee may finish after its parent was stopped or its tool's
+        // wait timed out. Its final event updates the card only.
+        touchSwarmAttempt(d);
         const runId = String(d.run_id || "");
         const event = d.event;
         if (!runId || !event) return;
@@ -1430,6 +1449,28 @@ export function Agent() {
     return sid;
   }, [setSearchParams, setupSSE]);
 
+  const beginSend = useCallback(() => {
+    const pending: PendingChatSend = { id: `pending-${Date.now()}-${++sendSequenceRef.current}`, stopped: false };
+    pendingSendRef.current = pending;
+    act().startActivity(pending.id);
+    act().setStatus("streaming");
+    return pending;
+  }, []);
+
+  const sendPendingTurn = useCallback(async (pending: PendingChatSend, sid: string, content: string) => {
+    const response = api.sendMessage(sid, content, effortOverride ?? undefined);
+    pending.sending = { sid, response };
+    try {
+      const sent = await response;
+      if (act().sessionId === sid && act().activity?.attemptId === pending.id) {
+        act().setActivityAttemptId(sent.attempt_id);
+      }
+      void syncCompletedAttempt(sid, sent.attempt_id);
+    } finally {
+      if (pendingSendRef.current === pending) pendingSendRef.current = null;
+    }
+  }, [effortOverride, syncCompletedAttempt]);
+
   const runPrompt = useCallback(async (
     prompt: string,
     attachments: ComposerAttachment[] = [],
@@ -1453,15 +1494,10 @@ export function Agent() {
           meta: { goalMode: true, requestText: kickoff },
           timestamp: Date.now(),
         });
-        act().startActivity(`pending-${Date.now()}`);
-        act().setStatus("streaming");
+        const pending = beginSend();
         forceScrollToBottom();
         setupSSE(sid);
-        const sent = await api.sendMessage(sid, kickoff, effortOverride ?? undefined);
-        if (act().activity?.attemptId.startsWith("pending-")) {
-          act().setActivityAttemptId(sent.attempt_id);
-        }
-        void syncCompletedAttempt(sid, sent.attempt_id);
+        await sendPendingTurn(pending, sid, kickoff);
       } catch (error) {
         if (act().activity) archiveActivity("failed");
         act().setStatus("idle");
@@ -1495,8 +1531,7 @@ export function Agent() {
       meta: Object.keys(messageMeta).length > 0 ? messageMeta : undefined,
       timestamp: Date.now(),
     });
-    act().startActivity(`pending-${Date.now()}`);
-    act().setStatus("streaming");
+    const pending = beginSend();
     forceScrollToBottom();
 
     try {
@@ -1505,17 +1540,16 @@ export function Agent() {
         const sessionTitle = prompt.trim()
           || attachments.map(({ filename }) => filename).join(", ");
         const session = await api.createSession(sessionTitle.slice(0, 50));
+        if (pending.stopped) return;
         sid = session.session_id;
         act().setSessionId(sid);
         setSearchParams({ session: sid }, { replace: true });
       }
       setupSSE(sid);
-      const sent = await api.sendMessage(sid, finalPrompt, effortOverride ?? undefined);
-      if (act().activity?.attemptId.startsWith("pending-")) {
-        act().setActivityAttemptId(sent.attempt_id);
-      }
-      void syncCompletedAttempt(sid, sent.attempt_id);
+      await sendPendingTurn(pending, sid, finalPrompt);
     } catch (error) {
+      if (pendingSendRef.current === pending) pendingSendRef.current = null;
+      if (pending.stopped && !pending.sending) return;
       archiveActivity("failed");
       act().setStatus("error");
       const message = isAuthRequiredError(error) ? AUTH_REQUIRED_MESSAGE : t('agent.failedToSend');
@@ -1524,16 +1558,16 @@ export function Agent() {
     }
   }, [
     archiveActivity,
+    beginSend,
     clearStreamingView,
     ensureGoalSession,
     forceScrollToBottom,
-    effortOverride,
+    sendPendingTurn,
     goalComposerActive,
     setSearchParams,
     setupSSE,
     status,
     swarmPreset,
-    syncCompletedAttempt,
     t,
   ]);
 
@@ -1542,7 +1576,17 @@ export function Agent() {
   }, []);
 
   const handleCancel = useCallback(async () => {
-    if (!sessionId) {
+    const currentId = act().activity?.attemptId;
+    const pending = pendingSendRef.current;
+    const awaitingSend = pending !== null && pending.id === currentId;
+    if (awaitingSend) {
+      if (pending.stopped) return;
+      pending.stopped = true;
+    }
+    if (awaitingSend && !pending.sending) {
+      // The session may still be getting created. The submitter will skip
+      // sending the message even if that request completes after a new turn.
+      pendingSendRef.current = null;
       flushPendingStreamUpdate();
       const partialAnswer = act().streamingText;
       const stoppedActivity = archiveActivity("stopped");
@@ -1552,7 +1596,28 @@ export function Agent() {
       return;
     }
     try {
-      await api.cancelSession(sessionId);
+      let sid = act().sessionId;
+      let attemptId = currentId;
+      if (awaitingSend && pending.sending) {
+        // A POST may be in flight before attempt.started or the response. Bind
+        // this click to that exact POST, even if the displayed session changes.
+        sid = pending.sending.sid;
+        const sent = await pending.sending.response.catch(() => null);
+        if (!sent) return; // The submitter surfaces the failed send; no run was accepted.
+        attemptId = sent.attempt_id;
+      } else if (sid && (!attemptId || attemptId.startsWith("pending-"))) {
+        const session = await api.getSession(sid);
+        if (act().sessionId !== sid || act().activity?.attemptId !== currentId) return;
+        attemptId = session.last_attempt_id ?? undefined;
+      }
+      if (!sid || !attemptId) return;
+      const result = await api.cancelSession(sid, attemptId);
+      const now = act();
+      if (now.sessionId !== sid || (now.activity && now.activity.attemptId !== attemptId)) return;
+      if (result.status !== "cancelled") {
+        if (result.status === "no_active_loop") void syncCompletedAttempt(sid, attemptId);
+        return;
+      }
       flushPendingStreamUpdate();
       const partialAnswer = act().streamingText;
       const stoppedActivity = archiveActivity("stopped");
@@ -1569,7 +1634,7 @@ export function Agent() {
     archiveActivity,
     flushPendingStreamUpdate,
     persistPartialAnswer,
-    sessionId,
+    syncCompletedAttempt,
     t,
   ]);
 
@@ -1594,17 +1659,12 @@ export function Agent() {
       meta: { goalMode: true, requestText: prompt },
       timestamp: Date.now(),
     });
-    act().startActivity(`pending-${Date.now()}`);
-    act().setStatus("streaming");
+    const pending = beginSend();
     forceScrollToBottom();
     composerRef.current?.focus();
     try {
       setupSSE(sessionId);
-      const sent = await api.sendMessage(sessionId, prompt, effortOverride ?? undefined);
-      if (act().activity?.attemptId.startsWith("pending-")) {
-        act().setActivityAttemptId(sent.attempt_id);
-      }
-      void syncCompletedAttempt(sessionId, sent.attempt_id);
+      await sendPendingTurn(pending, sessionId, prompt);
     } catch (error) {
       archiveActivity("failed");
       act().setStatus("error");
@@ -1612,7 +1672,7 @@ export function Agent() {
       toast.error(message);
       act().addMessage({ id: "", type: "error", content: message, timestamp: Date.now() });
     }
-  }, [archiveActivity, effortOverride, forceScrollToBottom, goalSnapshot, sessionId, setupSSE, status, syncCompletedAttempt, t]);
+  }, [archiveActivity, beginSend, forceScrollToBottom, goalSnapshot, sendPendingTurn, sessionId, setupSSE, status, t]);
 
   const handleRetry = useCallback((errorMsg: AgentMessage) => {
     if (status === "streaming") return;

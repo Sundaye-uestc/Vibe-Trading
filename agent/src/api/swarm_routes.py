@@ -226,8 +226,8 @@ def register_swarm_routes(
 
         Creates a new run with the same preset and user_vars as the original.
         ``resume=true`` replays: completed upstream tasks and their artifacts
-        are carried into the new run and only the failed/cancelled subgraph
-        re-executes.
+        are carried into the new run. An unfinished worker continues its
+        compatible checkpoint, or starts its task again if none is available.
         """
         _host_validate_path_param(run_id, "run_id")
         runtime = _get_swarm_runtime()

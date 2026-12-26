@@ -15,6 +15,7 @@ import json
 import os
 import threading
 import time
+from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -253,13 +254,22 @@ class SwarmStore:
         Raises:
             FileNotFoundError: If the run directory does not exist.
         """
+        self.append_event_if(run_id, event)
+
+    def append_event_if(
+        self, run_id: str, event: SwarmEvent, accept: Callable[[], bool] | None = None,
+    ) -> bool:
+        """Recheck admission under the journal lock before writing a layer event."""
         rd = self.run_dir(run_id)
         if not rd.exists():
             raise FileNotFoundError(f"Run directory not found: {rd.name}")
         events_file = rd / "events.jsonl"
         with self._write_lock:
+            if accept is not None and not accept():
+                return False
             with events_file.open("a", encoding="utf-8") as f:
                 f.write(event.model_dump_json() + "\n")
+        return True
 
     def read_events(self, run_id: str, after_index: int = 0) -> list[SwarmEvent]:
         """Read the event log with optional offset for SSE incremental streaming.
@@ -371,8 +381,8 @@ class SwarmStore:
         2. **Terminal recovery**: if every task is terminal but ``run.status``
            is still ``running``, derive the real run status from the task
            statuses (all completed → ``completed``; any failed → ``failed``;
-           else ``cancelled``) and fill ``final_report`` from the last
-           completed task's summary. Handles the "host crashed between the
+           else ``cancelled``) and fill ``final_report`` from the final
+           dependency layer. Handles the "host crashed between the
            last layer sync and finalize" case.
         3. **Stale reap**: if the run is still ``running`` past its
            heartbeat-based threshold, mark non-terminal tasks ``failed`` with
@@ -438,10 +448,17 @@ class SwarmStore:
 
         final_report = run.final_report
         if new_status == RunStatus.completed and not final_report:
-            for task in reversed(run.tasks):
-                if task.summary:
-                    final_report = task.summary
-                    break
+            from src.swarm.task_store import topological_layers
+
+            # A poll can see all terminal task files just before the runtime
+            # publishes its report. File order need not put the chair last.
+            try:
+                layers = topological_layers(run.tasks)
+            except ValueError:
+                layers = []  # No reliable synthesis layer in a corrupt DAG.
+            if layers:
+                summaries = {task.id: task.summary for task in run.tasks}
+                final_report = next((summaries[tid] for tid in layers[-1] if summaries[tid]), None)
 
         return run.model_copy(
             update={

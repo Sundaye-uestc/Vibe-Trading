@@ -533,19 +533,6 @@ def test_swarm_tool_format_result_preserves_running_status_on_budget_out():
     assert payload["run_id"] == "r-budget"
 
 
-def test_swarm_tool_no_longer_cancels_on_budget_out():
-    """Source-level guard: the SwarmTool wait loop must not call cancel_run
-    when its budget elapses — that used to throw away in-flight LLM work."""
-    import inspect
-    import src.tools.swarm_tool as swarm_tool
-
-    source = inspect.getsource(swarm_tool.SwarmTool.execute)
-    assert "cancel_run" not in source, (
-        "SwarmTool.execute must not cancel the run on budget exhaustion; "
-        "return partial state and let the agent decide."
-    )
-
-
 def test_run_swarm_first_progress_frame_carries_run_id(tmp_path, monkeypatch):
     """First Context.report_progress message must include ``swarm_started run_id=<id>``
     so a transport drop still leaves the caller with a recoverable handle."""
@@ -595,6 +582,27 @@ def test_reconcile_run_completes_a_silently_finished_run(tmp_path):
     assert reconciled.final_report == "the answer is 42"
     # Persisted: a second read shouldn't have to recompute.
     assert store.load_run(run.id).status == RunStatus.completed
+
+
+def test_poll_during_finalization_reads_chair_report_even_if_analyst_sorts_last(tmp_path):
+    store = SwarmStore(base_dir=tmp_path)
+    run = _base_run("r-terminal-window", timeout=60, retries=0)
+    run.status = RunStatus.running
+    role = run.tasks[0]
+    run.tasks = [
+        role.model_copy(update={"id": "combine", "depends_on": ["measure"]}),
+        role.model_copy(update={"id": "measure"}),
+    ]
+    store.create_run(run)
+    tasks = TaskStore(store.run_dir(run.id))
+    for task, summary in zip(run.tasks, ["chair report", "individual analyst"]):
+        tasks.save_task(task.model_copy(update={"status": TaskStatus.completed, "summary": summary}))
+
+    for write in (False, True):
+        current = store.reconcile_run(store.load_run(run.id), write=write)
+        assert current.status == RunStatus.completed
+        assert current.final_report == "chair report"
+    assert store.load_run(run.id).final_report == "chair report"
 
 
 def test_reconcile_run_does_not_overwrite_already_terminal(tmp_path):

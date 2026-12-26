@@ -9,11 +9,10 @@ from __future__ import annotations
 import json
 import logging
 import shutil
-import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Protocol
 
 from src.agent.context import ContextBuilder
 from src.agent.progress import HeartbeatTimer
@@ -23,6 +22,8 @@ from src.agent.tools import ToolRegistry
 from src.agent.context_budget import is_context_overflow
 from src.agent.result_artifacts import deliver_tool_result
 from src.swarm.market_evidence import SwarmMarketEvidence
+from src.swarm.observation_inventory import PUBLIC_TOOLS, coverage_conflict, latest_inventory, prompt_inventory
+from src.swarm import checkpoint
 from src.tools.market_data_tool import MarketDataTool
 from src.config.schema import AgentConfig
 from src.providers.chat import ChatLLM, LLMResponse, ProviderStreamError
@@ -43,6 +44,12 @@ from src.tools.mcp import MCPRemoteTool
 from src.tools.redaction import redact_payload, redact_tool_result
 
 logger = logging.getLogger(__name__)
+
+
+class _CancellationSignal(Protocol):
+    def is_set(self) -> bool: ...
+
+    def wait(self, timeout: float | None = None) -> bool: ...
 
 def _default_max_iterations() -> int:
     from src.config.accessor import get_env_config
@@ -393,7 +400,7 @@ def build_worker_prompt(
     return "\n\n".join(prompt_parts)
 
 
-def agent_artifact_dir(run_dir: Path, agent_id: str) -> Path:
+def agent_artifact_dir(run_dir: Path, agent_id: str, task_id: str | None = None) -> Path:
     """Return the canonical artifacts directory for one agent within a run.
 
     The single source of truth for this path — shared with the retry loop
@@ -439,6 +446,13 @@ def agent_artifact_dir(run_dir: Path, agent_id: str) -> Path:
             f"Invalid swarm agent id {agent_id!r}: artifact path must be "
             "one level below the run artifacts directory"
         )
+    if artifact_root.is_symlink() or artifact_dir.is_symlink():
+        raise ValueError("Swarm artifact directory must not be a symbolic link")
+    if task_id is not None:
+        if (not task_id or task_id in {".", ".."} or "/" in task_id or "\\" in task_id
+                or (artifact_dir / task_id).is_symlink()):
+            raise ValueError("Invalid swarm task artifact directory")
+        return artifact_dir / task_id
     return artifact_dir
 
 
@@ -471,8 +485,10 @@ def run_worker(
     include_shell_tools: bool = False,
     grounding_block: str = "",
     agent_config: AgentConfig | None = None,
-    cancel_event: threading.Event | None = None,
+    cancel_event: _CancellationSignal | None = None,
     market_evidence: SwarmMarketEvidence | None = None,
+    resume: bool = False,
+    shared_role: bool = False,
 ) -> WorkerResult:
     """Run one worker task, releasing the per-task LLM client on exit.
 
@@ -524,6 +540,8 @@ def run_worker(
             agent_config=agent_config,
             cancel_event=cancel_event,
             market_evidence=market_evidence,
+            resume=resume,
+            shared_role=shared_role,
         )
     finally:
         llm.close()
@@ -541,8 +559,10 @@ def _run_worker_impl(
     agent_config: AgentConfig | None = None,
     *,
     llm: ChatLLM,
-    cancel_event: threading.Event | None = None,
+    cancel_event: _CancellationSignal | None = None,
     market_evidence: SwarmMarketEvidence | None = None,
+    resume: bool = False,
+    shared_role: bool = False,
 ) -> WorkerResult:
     """Execute a single worker task using a lightweight ReAct loop.
 
@@ -639,7 +659,7 @@ def _run_worker_impl(
     ]
 
     # 6. ReAct loop
-    artifact_dir = agent_artifact_dir(run_dir, agent_id)
+    artifact_dir = agent_artifact_dir(run_dir, agent_id, task_id if shared_role else None)
     artifact_dir.mkdir(parents=True, exist_ok=True)
     worker_context = WorkerContext(
         model=agent_spec.model_name or getattr(llm, "model_name", "") or "",
@@ -657,10 +677,75 @@ def _run_worker_impl(
     last_assistant_content = ""
 
     data_tool_calls = 0
+    schemas = registry.get_definitions() if isinstance(registry, DeferredToolRegistry) else request_definitions(registry)
+    key = checkpoint.context_key(messages, schemas, agent_spec.model_name or getattr(llm, "model_name", "") or "")
+    previous_report = None
+    new_content = ""
+    if resume:
+        restored = checkpoint.restore(run_dir, task_id, key, messages[0])
+        if restored is None:
+            clear_agent_artifacts(artifact_dir)
+            artifact_dir.mkdir(parents=True, exist_ok=True)
+            _emit(event_callback, "worker_resume_unavailable", agent_id, task_id)
+        else:
+            messages, last_assistant_content, data_tool_calls, loaded = restored
+            if loaded and isinstance(registry, DeferredToolRegistry):
+                registry.expose(loaded)
+            # Protect the trailing observation batch until the resumed model
+            # has received it, as we do for freshly executed tools.
+            for prior in reversed(messages):
+                if prior.get("tool_calls"):
+                    worker_context.pending.update(call["id"] for call in prior["tool_calls"])
+                    break
+            previous_report = _resolve_summary(artifact_dir, "")
+            _emit(event_callback, "worker_resumed", agent_id, task_id, {"messages": len(messages)})
+
+    is_synthesis = bool(upstream_summaries or task.depends_on)
+    if market_evidence is not None and is_synthesis:
+        # A resumed checkpoint's tool conversation can be useful historical
+        # context, but its earlier coverage inventory is not a new observation.
+        messages[:] = [m for m in messages if not (m.get("role") == "user"
+                      and str(m.get("content", "")).startswith("## Observed series across the team\n"))]
+        upstream_inventory = latest_inventory([r for r in market_evidence.snapshot(run_dir.name)
+                                              if r["task_id"] != task_id])
+        if upstream_inventory:
+            messages.append({"role": "user", "content": prompt_inventory(upstream_inventory)})
+
+    def check_coverage(draft: str) -> dict | None:
+        # The reviewer itself may have queried a new series since its initial
+        # briefing. Validate the report against the receipts at publication.
+        if not is_synthesis or market_evidence is None:
+            return None
+        return coverage_conflict(draft, latest_inventory(market_evidence.snapshot(run_dir.name)))
+
+    def save_checkpoint() -> None:
+        loaded = ([definition["function"]["name"] for definition in request_definitions(registry)]
+                  if isinstance(registry, DeferredToolRegistry) else [])
+        checkpoint.save(run_dir, task_id, key=key, messages=messages, last_content=last_assistant_content,
+                        data_tool_calls=data_tool_calls, loaded_tools=loaded)
+
+    def current_summary(inline: str) -> str:
+        saved = _resolve_summary(artifact_dir, "")
+        return saved if saved and saved != previous_report else inline
+
     content_filter_count = 0
     consecutive_content_filter_count = 0
     stream_failure_streak = 0
     context_recovery_used = False
+
+    def finish_cancelled(iterations: int) -> WorkerResult:
+        save_checkpoint()
+        summary = _resolve_summary(
+            artifact_dir, last_assistant_content or f"Cancelled after {iterations} iterations"
+        )
+        _emit(event_callback, "worker_cancelled", agent_id, task_id, {"iterations": iterations})
+        _write_summary(artifact_dir, summary)
+        _persist_messages(artifact_dir, messages)
+        return WorkerResult(
+            status="cancelled", summary=summary, artifact_paths=_collect_artifacts(artifact_dir, run_dir),
+            iterations=iterations, input_tokens=total_input_tokens, output_tokens=total_output_tokens,
+            content_filter_warnings=compute_content_filter_warnings(content_filter_count, iteration + 1),
+        )
 
     for iteration in range(max_iterations):
         # Check timeout
@@ -674,7 +759,7 @@ def _run_worker_impl(
             return WorkerResult(
                 status="timeout",
                 summary=summary,
-                artifact_paths=_collect_artifacts(artifact_dir),
+                artifact_paths=_collect_artifacts(artifact_dir, run_dir),
                 iterations=iteration,
                 input_tokens=total_input_tokens,
                 output_tokens=total_output_tokens,
@@ -686,22 +771,7 @@ def _run_worker_impl(
         # Check cancellation — before dispatching this iteration's LLM call,
         # so a cancel signalled between iterations never starts new work.
         if cancel_event is not None and cancel_event.is_set():
-            cancelled_summary = last_assistant_content or f"Cancelled after {iteration} iterations"
-            summary = _resolve_summary(artifact_dir, cancelled_summary)
-            _emit(event_callback, "worker_cancelled", agent_id, task_id, {"iterations": iteration})
-            _write_summary(artifact_dir, summary)
-            _persist_messages(artifact_dir, messages)
-            return WorkerResult(
-                status="cancelled",
-                summary=summary,
-                artifact_paths=_collect_artifacts(artifact_dir),
-                iterations=iteration,
-                input_tokens=total_input_tokens,
-                output_tokens=total_output_tokens,
-                content_filter_warnings=compute_content_filter_warnings(
-                    content_filter_count, iteration + 1,
-                ),
-            )
+            return finish_cancelled(iteration)
 
         # Inject wrap-up nudge when approaching iteration limit
         if iteration == wrap_up_at:
@@ -745,16 +815,21 @@ def _run_worker_impl(
             _persist_messages(artifact_dir, messages)
             return WorkerResult(
                 status="token_limit", summary=summary,
-                artifact_paths=_collect_artifacts(artifact_dir), iterations=iteration,
+                artifact_paths=_collect_artifacts(artifact_dir, run_dir), iterations=iteration,
                 input_tokens=total_input_tokens, output_tokens=total_output_tokens,
                 content_filter_warnings=compute_content_filter_warnings(content_filter_count, iteration + 1),
             )
 
+        if cancel_event is not None and cancel_event.is_set():
+            return finish_cancelled(iteration)
+
         # Stream the LLM — moonshot/kimi non-streaming invoke is unreliable
         # (issue #42), and streaming also feeds dashboard live progress.
         response: LLMResponse | None = None
+        streamed_text: list[str] = []
         try:
             def _on_text_chunk(delta: str) -> None:
+                streamed_text.append(delta)
                 _emit(event_callback, "worker_text", agent_id, task_id,
                       {"content": delta, "iteration": iteration})
 
@@ -789,6 +864,7 @@ def _run_worker_impl(
                     ProviderStreamError: When provider streaming fails.
                 """
                 nonlocal total_input_tokens, total_output_tokens
+                streamed_text.clear()
                 remaining_timeout = max(10, int(timeout - (time.monotonic() - t0)))
                 stream_kwargs: dict[str, Any] = {}
                 if cancel_event is not None:
@@ -827,6 +903,9 @@ def _run_worker_impl(
             try:
                 response = _stream_once()
             except ProviderStreamError as stream_exc:
+                if streamed_text:
+                    last_assistant_content = "".join(streamed_text)
+                    save_checkpoint()
                 if cancel_event is not None and cancel_event.is_set():
                     pass
                 elif is_context_overflow(str(stream_exc)):
@@ -891,23 +970,11 @@ def _run_worker_impl(
                 cancelled_in, cancelled_out = _reported_tokens(getattr(response, "usage_metadata", None))
                 total_input_tokens += cancelled_in
                 total_output_tokens += cancelled_out
-                cancelled_summary = last_assistant_content or f"Cancelled after {iteration} iterations"
-                summary = _resolve_summary(artifact_dir, cancelled_summary)
-                _emit(event_callback, "worker_cancelled", agent_id, task_id, {"iterations": iteration})
-                _write_summary(artifact_dir, summary)
-                _persist_messages(artifact_dir, messages)
-                return WorkerResult(
-                    status="cancelled",
-                    summary=summary,
-                    artifact_paths=_collect_artifacts(artifact_dir),
-                    iterations=iteration,
-                    input_tokens=total_input_tokens,
-                    output_tokens=total_output_tokens,
-                    content_filter_warnings=compute_content_filter_warnings(
-                        content_filter_count, iteration + 1,
-                    ),
-                )
+                last_assistant_content = "".join(streamed_text) or last_assistant_content
+                return finish_cancelled(iteration)
         except Exception as exc:
+            last_assistant_content = "".join(streamed_text) or last_assistant_content
+            save_checkpoint()
             error_msg = f"LLM call failed at iteration {iteration}: {exc}"
             logger.warning(error_msg)
             # Context/time exhaustion is terminal, not an invitation for the
@@ -922,7 +989,7 @@ def _run_worker_impl(
             return WorkerResult(
                 status=failed_status,
                 summary=_resolve_summary(artifact_dir, last_assistant_content or ""),
-                artifact_paths=_collect_artifacts(artifact_dir),
+                artifact_paths=_collect_artifacts(artifact_dir, run_dir),
                 iterations=iteration,
                 error=error_msg,
                 input_tokens=total_input_tokens,
@@ -963,7 +1030,7 @@ def _run_worker_impl(
                 return WorkerResult(
                     status="failed",
                     summary=summary,
-                    artifact_paths=_collect_artifacts(artifact_dir),
+                    artifact_paths=_collect_artifacts(artifact_dir, run_dir),
                     iterations=iteration + 1,
                     error=(
                         f"content_filter_circuit_breaker: "
@@ -990,25 +1057,35 @@ def _run_worker_impl(
             continue
 
         consecutive_content_filter_count = 0
+        if response.content and response.content.strip():
+            new_content = response.content
 
         # If no tool calls, this is the final response
         if not response.has_tool_calls:
-            summary = response.content or last_assistant_content or "(no summary)"
-            summary = _resolve_summary(artifact_dir, summary)
-            _write_summary(artifact_dir, summary)
+            inline = response.content or ("" if resume else last_assistant_content)
+            summary = current_summary(inline or "")
             reason = _classify_deliverable(
                 summary,
                 is_data_agent=_is_data_agent(agent_spec),
-                report_written=_report_written(artifact_dir),
+                report_written=bool(current_summary("")),
                 data_tool_calls=data_tool_calls,
             )
+            if not reason and (conflict := check_coverage(summary)):
+                if iteration + 1 < max_iterations:
+                    messages.append({"role": "user", "content": conflict["message"]})
+                    continue
+                reason = conflict["message"]
+            if reason and not summary:
+                summary = previous_report or last_assistant_content
+            _write_summary(artifact_dir, summary)
             if reason:
+                save_checkpoint()
                 _emit(event_callback, "worker_incomplete", agent_id, task_id,
                       {"iterations": iteration + 1, "reason": reason})
                 return WorkerResult(
                     status="incomplete",
                     summary=summary,
-                    artifact_paths=_collect_artifacts(artifact_dir),
+                    artifact_paths=_collect_artifacts(artifact_dir, run_dir),
                     iterations=iteration + 1,
                     error=f"output contract not met: {reason}",
                     input_tokens=total_input_tokens,
@@ -1021,7 +1098,7 @@ def _run_worker_impl(
             return WorkerResult(
                 status="completed",
                 summary=summary,
-                artifact_paths=_collect_artifacts(artifact_dir),
+                artifact_paths=_collect_artifacts(artifact_dir, run_dir),
                 iterations=iteration + 1,
                 input_tokens=total_input_tokens,
                 output_tokens=total_output_tokens,
@@ -1040,7 +1117,10 @@ def _run_worker_impl(
         )
 
         # Execute each tool call — inject run_dir so tools write inside artifact_dir
+        save_checkpoint()
         for tc in response.tool_calls:
+            if cancel_event is not None and cancel_event.is_set():
+                break
             mcp_meta = _remote_tool_metadata(registry, tc.name)
             _emit(
                 event_callback, "tool_call", agent_id, task_id,
@@ -1070,7 +1150,15 @@ def _run_worker_impl(
                 interval=_HEARTBEAT_INTERVAL_S,
                 emit=_on_heartbeat,
             ):
-                result = registry.execute(tc.name, args)
+                if cancel_event is not None and cancel_event.is_set():
+                    break
+                conflict = None
+                if tc.name == "write_file" and Path(str(args.get("path", ""))).name == "report.md":
+                    conflict = check_coverage(str(args.get("content", "")))
+                if conflict:
+                    result = json.dumps({"status": "error", **conflict}, ensure_ascii=False)
+                else:
+                    result = registry.execute(tc.name, args)
             # Scrub before model history and persisted conversation are built;
             # truncation must not cut away the label identifying a credential.
             result = redact_tool_result(result)
@@ -1078,6 +1166,8 @@ def _run_worker_impl(
             if (market_evidence is not None and tc.name == "get_market_data" and not result_is_error
                     and isinstance(registry.get(tc.name), MarketDataTool)):
                 market_evidence.capture(run_dir.name, agent_id, task_id, tc.id, args, result)
+            if market_evidence is not None and tc.name in PUBLIC_TOOLS and not result_is_error:
+                market_evidence.capture_public(run_dir.name, agent_id, task_id, tc.id, registry.get(tc.name), args, result)
             if tc.name not in {"load_skill", "load_tools"} and not result_is_error:
                 data_tool_calls += 1
             tc_elapsed = time.monotonic() - tc_start
@@ -1102,6 +1192,10 @@ def _run_worker_impl(
                 )
             )
             worker_context.pending.add(tc.id)
+            save_checkpoint()
+
+        if cancel_event is not None and cancel_event.is_set():
+            return finish_cancelled(iteration + 1)
 
     # Content filter ratio tracking
     content_filter_warnings = compute_content_filter_warnings(
@@ -1109,23 +1203,30 @@ def _run_worker_impl(
     )
 
     # Hit iteration limit — use last meaningful content as summary
-    summary = _best_summary(messages, last_assistant_content) or f"Worker hit iteration limit ({max_iterations} iterations)"
-    summary = _resolve_summary(artifact_dir, summary)
-    _write_summary(artifact_dir, summary)
-    _persist_messages(artifact_dir, messages)
+    if previous_report is not None:
+        summary = current_summary(new_content)
+    else:
+        summary = _best_summary(messages, last_assistant_content) or f"Worker hit iteration limit ({max_iterations} iterations)"
+        summary = _resolve_summary(artifact_dir, summary)
     reason = _classify_deliverable(
         summary,
         is_data_agent=_is_data_agent(agent_spec),
-        report_written=_report_written(artifact_dir),
+        report_written=bool(current_summary("")),
         data_tool_calls=data_tool_calls,
     )
+    if not reason and (conflict := check_coverage(summary)):
+        reason = conflict["message"]
+    if reason and not summary:
+        summary = previous_report or last_assistant_content
+    _write_summary(artifact_dir, summary)
+    _persist_messages(artifact_dir, messages)
     if reason:
         _emit(event_callback, "worker_incomplete", agent_id, task_id,
               {"iterations": max_iterations, "reason": f"iteration limit; {reason}"})
         return WorkerResult(
             status="incomplete",
             summary=summary,
-            artifact_paths=_collect_artifacts(artifact_dir),
+            artifact_paths=_collect_artifacts(artifact_dir, run_dir),
             iterations=max_iterations,
             error=f"hit iteration limit without a valid deliverable: {reason}",
             input_tokens=total_input_tokens,
@@ -1136,7 +1237,7 @@ def _run_worker_impl(
     return WorkerResult(
         status="completed",
         summary=summary,
-        artifact_paths=_collect_artifacts(artifact_dir),
+        artifact_paths=_collect_artifacts(artifact_dir, run_dir),
         iterations=max_iterations,
         input_tokens=total_input_tokens,
         output_tokens=total_output_tokens,
@@ -1354,7 +1455,7 @@ def _write_summary(artifact_dir: Path, summary: str) -> None:
         logger.warning("Failed to write summary to %s", artifact_dir, exc_info=True)
 
 
-def _collect_artifacts(artifact_dir: Path) -> list[str]:
+def _collect_artifacts(artifact_dir: Path, run_dir: Path | None = None) -> list[str]:
     """Collect regular artifacts as deterministic run-relative paths.
 
     Args:
@@ -1367,7 +1468,7 @@ def _collect_artifacts(artifact_dir: Path) -> list[str]:
     if not artifact_dir.exists():
         return []
 
-    run_dir = artifact_dir.parent.parent.resolve()
+    run_dir = (run_dir or artifact_dir.parent.parent).resolve()
     artifact_root = artifact_dir.resolve()
     if not artifact_root.is_relative_to(run_dir):
         return []

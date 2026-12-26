@@ -1,9 +1,12 @@
-import { act, render, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { createMemoryRouter, RouterProvider } from "react-router";
 import { Agent } from "../Agent";
 import { useAgentStore } from "@/stores/agent";
 
 const apiMock = vi.hoisted(() => ({
+  cancelSession: vi.fn(),
+  createSession: vi.fn(),
+  sendMessage: vi.fn(),
   getGoal: vi.fn(),
   getLLMSettings: vi.fn(),
   getRun: vi.fn(),
@@ -19,12 +22,18 @@ vi.mock("@/lib/api", async () => ({
 }));
 vi.mock("@/hooks/useSSE", () => ({ useSSE: () => sseMock }));
 
-async function renderSession() {
+async function renderSession(url = "/?session=session-partial") {
   const router = createMemoryRouter([{ path: "/", element: <Agent /> }], {
-    initialEntries: ["/?session=session-partial"],
+    initialEntries: [url],
   });
   render(<RouterProvider router={router} />);
-  await waitFor(() => expect(sseMock.connect).toHaveBeenCalled());
+  if (url.includes("?session=")) await waitFor(() => expect(sseMock.connect).toHaveBeenCalled());
+}
+
+function submitResearch() {
+  const input = document.querySelector("textarea")!;
+  fireEvent.change(input, { target: { value: "Review the portfolio" } });
+  fireEvent.submit(input.closest("form")!);
 }
 
 describe("Degraded session completion", () => {
@@ -58,6 +67,81 @@ describe("Degraded session completion", () => {
         .toBe(degraded ? "partial" : "done");
       expect(messages.find((msg) => msg.type === "answer")?.degraded).toBe(degraded);
     });
+  });
+
+  it("stops locally during session creation, before a worker can be launched", async () => {
+    let finishCreate!: (value: { session_id: string }) => void;
+    apiMock.createSession.mockReturnValueOnce(new Promise(resolve => { finishCreate = resolve; }));
+    await renderSession("/");
+    submitResearch();
+    expect(apiMock.createSession).toHaveBeenCalledTimes(1);
+    fireEvent.click(await screen.findByTitle("Stop generation"));
+    await act(async () => { finishCreate({ session_id: "new-session" }); });
+    expect(apiMock.sendMessage).not.toHaveBeenCalled();
+    expect(apiMock.cancelSession).not.toHaveBeenCalled();
+    expect(useAgentStore.getState().status).toBe("idle");
+  });
+
+  it("binds a stop during message submission to the returned attempt ID", async () => {
+    await renderSession();
+    await waitFor(() => expect(useAgentStore.getState().sessionLoading).toBe(false));
+    let finishSend!: (value: { attempt_id: string }) => void;
+    apiMock.sendMessage.mockReturnValueOnce(new Promise(resolve => { finishSend = resolve; }));
+    apiMock.cancelSession.mockResolvedValueOnce({ status: "cancelled" });
+    submitResearch();
+    expect(apiMock.sendMessage).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByTitle("Stop generation"));
+    expect(apiMock.cancelSession).not.toHaveBeenCalled();
+    const handlers = sseMock.connect.mock.calls.at(-1)?.[1] as Record<string, (data: Record<string, unknown>) => void>;
+    act(() => handlers["attempt.started"]({ attempt_id: "accepted" }));
+    await act(async () => { finishSend({ attempt_id: "accepted" }); });
+    expect(apiMock.cancelSession).toHaveBeenCalledWith("session-partial", "accepted");
+    expect(useAgentStore.getState().status).toBe("idle");
+  });
+
+  it("keeps the active attempt visible if the server acknowledged no cancellation", async () => {
+    await renderSession();
+    const handlers = sseMock.connect.mock.calls.at(-1)?.[1] as Record<string, (data: Record<string, unknown>) => void>;
+    apiMock.cancelSession.mockResolvedValueOnce({ status: "no_active_loop" });
+    act(() => handlers["attempt.started"]({ attempt_id: "active" }));
+    await act(async () => { fireEvent.click(screen.getByTitle("Stop generation")); });
+    expect(useAgentStore.getState().activity?.attemptId).toBe("active");
+    expect(useAgentStore.getState().status).toBe("streaming");
+  });
+
+  it("sends the displayed attempt ID and ignores an old stop acknowledgement", async () => {
+    await renderSession();
+    await waitFor(() => expect(useAgentStore.getState().sessionLoading).toBe(false));
+    const handlers = sseMock.connect.mock.calls.at(-1)?.[1] as Record<string, (data: Record<string, unknown>) => void>;
+    let acknowledge!: (value: { status: string }) => void;
+    apiMock.cancelSession.mockReturnValueOnce(new Promise(resolve => { acknowledge = resolve; }));
+    act(() => handlers["attempt.started"]({ attempt_id: "first" }));
+    fireEvent.click(screen.getByTitle("Stop generation"));
+    expect(apiMock.cancelSession).toHaveBeenCalledWith("session-partial", "first");
+    act(() => handlers["attempt.started"]({ attempt_id: "new" }));
+    await act(async () => { acknowledge({ status: "cancelled" }); });
+    expect(useAgentStore.getState().activity?.attemptId).toBe("new");
+    expect(useAgentStore.getState().status).toBe("streaming");
+  });
+
+  it("updates a stopped committee's card without reviving its turn or stopping the next one", async () => {
+    await renderSession();
+    await waitFor(() => expect(useAgentStore.getState().sessionLoading).toBe(false));
+    const handlers = sseMock.connect.mock.calls.at(-1)?.[1] as Record<string, (data: Record<string, unknown>) => void>;
+    act(() => {
+      handlers["attempt.started"]({ attempt_id: "old" });
+      handlers["swarm.started"]({ attempt_id: "old", run_id: "team", preset: "committee", status: "running" });
+      handlers["attempt.cancelled"]({ attempt_id: "old" });
+      handlers["swarm.event"]({ attempt_id: "old", run_id: "team", event: { type: "run_completed", data: { status: "cancelled" } } });
+    });
+    await waitFor(() => expect(useAgentStore.getState().swarmRuns.team?.status).toBe("cancelled"));
+    expect(useAgentStore.getState().status).toBe("idle");
+    act(() => {
+      handlers["attempt.started"]({ attempt_id: "next" });
+      handlers["attempt.cancelled"]({ attempt_id: "old" });
+    });
+    expect(useAgentStore.getState().activity?.attemptId).toBe("next");
+    expect(useAgentStore.getState().status).toBe("streaming");
   });
 
   it("keeps a local identity preflight distinct from an upstream failure in live steps", async () => {

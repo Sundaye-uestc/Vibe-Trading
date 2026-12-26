@@ -9,10 +9,14 @@ from __future__ import annotations
 import json
 import logging
 import re
+import threading
 import time
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from src.agent.tools import BaseTool
+
+if TYPE_CHECKING:
+    from src.swarm.models import SwarmRun
 
 logger = logging.getLogger(__name__)
 
@@ -669,6 +673,36 @@ def _build_variables(preset_name: str, prompt: str) -> dict[str, str]:
     return builders.get(preset_name, {"market": market, "goal": g})
 
 
+def _session_can_resume(session_id: str | None, source_run: SwarmRun) -> bool:
+    """Check host ownership, including older runs bound to a stored chat tool result."""
+    from src.agent.recovery_evidence import MAX_TRACE_BYTES, _safe_file, load_prior_observations
+    from src.config.paths import get_sessions_dir
+    from src.session.store import SessionStore
+
+    if not session_id or not re.fullmatch(r"[A-Za-z0-9_-]+", session_id):
+        return False
+    if source_run.owner_session_id is not None:
+        return source_run.owner_session_id == session_id
+
+    sessions = get_sessions_dir()
+    history = _safe_file(sessions, f"{session_id}/messages.jsonl")
+    if not history or history.stat().st_size > MAX_TRACE_BYTES:
+        return False
+    store = SessionStore(sessions)
+    observations = load_prior_observations(
+        store, session_id, store.get_messages(session_id, limit=None), allowed_tools=frozenset({"run_swarm"}),
+    )
+    for record in observations:
+        try:
+            result = json.loads(record.result)
+        except ValueError:
+            continue
+        if (isinstance(result, dict) and result.get("run_id") == source_run.id
+                and result.get("preset") == source_run.preset_name and result.get("auto_variables") == source_run.user_vars):
+            return True
+    return False
+
+
 class SwarmTool(BaseTool):
     """Launch a swarm multi-agent team to execute complex tasks.
 
@@ -681,7 +715,8 @@ class SwarmTool(BaseTool):
         "Run a multi-agent swarm team for complex analysis tasks. "
         "Provide a natural language prompt and, when known, an explicit preset_name from agent/src/swarm/presets "
         "(e.g. equity_research_team, quant_strategy_desk, global_allocation_committee, risk_committee) "
-        "so follow-up/continuation prompts do not lose routing context. "
+        "so follow-up prompts keep their routing context. To continue a failed or cancelled run in this chat, "
+        "pass only resume_run_id; the original preset, research variables, and compatible task checkpoints are reused. "
         "Example: run_swarm(prompt='Analyze A-share new energy opportunities for Q2 2026', preset_name='equity_research_team')"
     )
     parameters = {
@@ -695,8 +730,11 @@ class SwarmTool(BaseTool):
                 "type": "string",
                 "description": "Optional explicit swarm preset name when the user named one or this is a continuation.",
             },
+            "resume_run_id": {
+                "type": "string",
+                "description": "Resume a failed or cancelled run from this chat. Use alone, without prompt or preset_name.",
+            },
         },
-        "required": ["prompt"],
     }
     is_readonly = False
     repeatable = True  # loop.py dedups by tool name; each prompt is a distinct run (#42)
@@ -706,6 +744,8 @@ class SwarmTool(BaseTool):
         *,
         include_shell_tools: bool = False,
         event_callback: Any | None = None,
+        default_session_id: str | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> None:
         """Initialize the swarm launcher.
 
@@ -713,9 +753,13 @@ class SwarmTool(BaseTool):
             include_shell_tools: Whether worker registries may include shell
                 execution tools requested by presets.
             event_callback: Optional session event bridge used by the web chat.
+            default_session_id: Current session ID supplied by the host registry.
+            cancel_event: Host-owned signal for this turn (not an argument to execute).
         """
         self.include_shell_tools = include_shell_tools
         self._event_callback = event_callback
+        self._session_id = default_session_id
+        self._cancel_event = cancel_event
 
     def _emit_session_event(self, event_type: str, data: dict[str, Any]) -> None:
         """Forward swarm status to the hosting session SSE channel if present."""
@@ -730,34 +774,26 @@ class SwarmTool(BaseTool):
         """Start a swarm run: auto-match preset, extract variables, wait for completion.
 
         Args:
-            **kwargs: Must include prompt (str).
+            **kwargs: Either a new prompt or the prior run's resume_run_id.
 
         Returns:
             JSON string with status, preset, variables, final_report, tasks, token_usage.
         """
         prompt = kwargs.get("prompt", "")
-
-        if not prompt:
-            return json.dumps(
-                {"status": "error", "error": "Missing 'prompt' parameter"},
-                ensure_ascii=False,
-            )
-
-        preset, preset_error = _resolve_preset(prompt, kwargs.get("preset_name"))
-        if preset_error:
-            return json.dumps(
-                {"status": "error", "error": preset_error},
-                ensure_ascii=False,
-            )
-        assert preset is not None
-        variables = _build_variables(preset, prompt)
-
-        logger.info(
-            "SwarmTool: resolved preset=%s, variables=%s from prompt: %s",
-            preset,
-            variables,
-            prompt[:100],
-        )
+        if self._cancel_event is not None and self._cancel_event.is_set():
+            return json.dumps({"status": "cancelled", "reason": "chat turn stopped before launch"})
+        resume_id = kwargs.get("resume_run_id")
+        if resume_id is None:
+            if not prompt:
+                return json.dumps({"status": "error", "error": "Missing 'prompt' parameter"})
+            preset, preset_error = _resolve_preset(prompt, kwargs.get("preset_name"))
+            if preset_error:
+                return json.dumps({"status": "error", "error": preset_error}, ensure_ascii=False)
+            assert preset is not None
+            variables = _build_variables(preset, prompt)
+        elif (not isinstance(resume_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", resume_id)
+                or prompt or kwargs.get("preset_name") or "variables" in kwargs or "user_vars" in kwargs):
+            return json.dumps({"status": "error", "error": "Supply a valid resume_run_id alone; the prior run owns its preset and variables."})
 
         from src.config import load_swarm_agent_config
         from src.swarm.runtime import SwarmRuntime
@@ -767,6 +803,18 @@ class SwarmTool(BaseTool):
         swarm_base_dir = swarm_runs_root()
         swarm_base_dir.mkdir(parents=True, exist_ok=True)
         store = SwarmStore(base_dir=swarm_base_dir)
+        startup_scope: dict[str, Any] = {"owner_session_id": self._session_id} if self._session_id else {}
+        if self._cancel_event is not None:
+            startup_scope["turn_cancel_event"] = self._cancel_event
+        if resume_id is not None:
+            loaded = store.load_run(resume_id)
+            if loaded is None or loaded.id != resume_id or not _session_can_resume(self._session_id, loaded):
+                return json.dumps({"status": "error", "error": "No prior swarm run with that ID belongs to this chat."})
+            source_run = store.reconcile_run(loaded, write=True)
+            if source_run.status.value not in {"failed", "cancelled"}:
+                return json.dumps({"status": "error", "error": "Only failed or cancelled runs can be resumed."})
+            preset, variables = source_run.preset_name, source_run.user_vars
+            startup_scope["resume_from"] = source_run
         # Boot-time / operator-trusted: even when reached via the in-process
         # agent tool, the config path is resolved from disk / env, never from
         # the calling LLM's prompt (R-06).
@@ -801,6 +849,7 @@ class SwarmTool(BaseTool):
                 variables,
                 live_callback=_live_callback if self._event_callback is not None else None,
                 include_shell_tools=self.include_shell_tools,
+                **startup_scope,
             )
         except FileNotFoundError as exc:
             return json.dumps(
@@ -842,7 +891,14 @@ class SwarmTool(BaseTool):
         t0 = time.monotonic()
         max_wait = _max_wait_seconds()
         while time.monotonic() - t0 < max_wait:
-            time.sleep(_POLL_INTERVAL_SECONDS)
+            stop_requested = False
+            if self._cancel_event is None:
+                time.sleep(_POLL_INTERVAL_SECONDS)
+            elif self._cancel_event.wait(_POLL_INTERVAL_SECONDS):
+                # The runtime owns cooperative shutdown and its terminal write.
+                # Release the stopped chat without waiting on blocked worker I/O.
+                stop_requested = True
+                runtime.cancel_run(run_id)
 
             loaded = store.load_run(run_id)
             if loaded is None:
@@ -854,12 +910,11 @@ class SwarmTool(BaseTool):
             reconciled = store.reconcile_run(loaded, write=True)
             if reconciled.status.value in ("completed", "failed", "cancelled"):
                 return _format_result(reconciled, preset, variables, market_evidence=evidence.snapshot(run_id))
+            if stop_requested:
+                return json.dumps({"status": "cancel_requested", "run_id": run_id})
 
-        # Wait budget elapsed but the run is still in flight. Do NOT cancel —
-        # the daemon thread keeps working and the agent can decide to wait
-        # more (re-invoke with the returned run_id) or hand off partial state
-        # to the user. Cancelling here used to throw away minutes of LLM cost
-        # whenever a preset legitimately ran past the budget.
+        # The daemon keeps working past the tool's wait budget. The run ID
+        # lets the caller inspect its final result without starting it again.
         loaded = store.load_run(run_id)
         if loaded is not None:
             return _format_result(
@@ -913,7 +968,10 @@ def _format_result(
         },
     }
     if run.status.value == "completed" and market_evidence:
+        from src.swarm.observation_inventory import latest_inventory
+
         result["market_evidence"] = market_evidence
+        result["observation_inventory"] = latest_inventory(market_evidence)
     return json.dumps(result, ensure_ascii=False, indent=2)
 
 

@@ -3386,6 +3386,20 @@ class AgentLoop:
             ):
                 outcome = "no_data"
         truncated = deliver_tool_result(result, self.memory.run_dir, self.registry)
+        if success and tc.name == "run_swarm" and self._grounding is not None:
+            inventory = self._grounding.team_inventory_for_model()
+            if inventory:
+                from src.swarm.observation_inventory import INVENTORY_INSTRUCTION
+
+                try:
+                    view = json.loads(truncated)
+                except (ValueError, TypeError):
+                    view = {"result_preview": truncated}
+                if not isinstance(view, dict):
+                    view = {"result_preview": truncated}
+                view["observation_inventory"] = inventory
+                view["inventory_usage"] = INVENTORY_INSTRUCTION
+                truncated = json.dumps(view, ensure_ascii=False, separators=(",", ":"))
         if success and tc.name == "get_market_data" and self._grounding is not None:
             summary = self._grounding.daily_move_summary(call_id=tc.id)
             if summary:

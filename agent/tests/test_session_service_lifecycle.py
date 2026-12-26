@@ -641,7 +641,8 @@ def test_claim_is_released_when_pre_run_bookkeeping_fails(tmp_path, monkeypatch)
     asyncio.run(scenario())
 
 
-def test_cancel_before_the_agent_loop_exists_releases_the_claim(tmp_path, monkeypatch):
+@pytest.mark.parametrize("before_first_step", [False, True])
+def test_cancel_before_the_agent_loop_exists_releases_the_claim(tmp_path, monkeypatch, before_first_step):
     """cancel_current must work while the registry is still being built.
 
     _active_loops is only populated once construction finishes, so a run that
@@ -655,7 +656,8 @@ def test_cancel_before_the_agent_loop_exists_releases_the_claim(tmp_path, monkey
         _stub_agent(service, monkeypatch, {"status": "success"}, gate=never)
 
         await service.send_message(session.session_id, "one")
-        await asyncio.sleep(0.02)
+        if not before_first_step:
+            await asyncio.sleep(0.02)
         assert session.session_id in service._inflight
         assert service.cancel_current(session.session_id) is True
 

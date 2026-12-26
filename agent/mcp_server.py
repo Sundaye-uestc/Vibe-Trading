@@ -2906,8 +2906,8 @@ def retry_run(run_id: str, resume: bool = False) -> str:
     run cannot be retried — cancel or reap it first.
 
     With ``resume=True`` (replay), completed upstream tasks and their artifacts
-    are carried into the new run as-is and only the failed/cancelled subgraph
-    re-executes — completed independent branches are not re-run. ``resume``
+    are carried into the new run as-is. Unfinished tasks can continue using
+    compatible checkpoints. Tasks without one start again. ``resume``
     only applies to a ``failed`` or ``cancelled`` run; ``resume=True`` for any
     other status is refused with an error (a plain retry without ``resume``
     remains available for any non-running run).

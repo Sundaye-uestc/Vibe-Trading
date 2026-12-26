@@ -107,6 +107,7 @@ def test_run_with_agent_consolidates_tool_events_by_call_id(
             event_callback,
             max_iterations,
             persistent_memory,
+            cancel_event,
         ) -> None:
             del registry, llm, max_iterations, persistent_memory
             self._event_callback = event_callback

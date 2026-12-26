@@ -13,6 +13,7 @@ from __future__ import annotations
 import importlib
 import logging
 import pkgutil
+import threading
 from collections.abc import Mapping
 from collections import deque
 from pathlib import Path
@@ -79,6 +80,7 @@ def build_registry(
     include_shell_tools: bool = False,
     agent_config: "AgentConfig | None" = None,
     session_id: str | None = None,
+    cancel_event: threading.Event | None = None,
     event_callback: Callable[[str, dict], None] | None = None,
     warn_callback: Callable[[str], None] | None = None,
     interactive: bool | None = None,
@@ -106,6 +108,7 @@ def build_registry(
             behavior with no MCP integration.
         session_id: Optional current session id injected into local tools that
             persist per-session state.
+        cancel_event: Stop signal shared by the hosting chat attempt and its swarm launcher.
         event_callback: Optional event callback injected into local tools that
             mutate session-scoped state.
         warn_callback: Optional callable invoked with operator-facing warning
@@ -164,7 +167,8 @@ def build_registry(
             elif cls in session_injected_classes:
                 registry.register(cls(default_session_id=session_id, event_callback=event_callback))
             elif cls is SwarmTool:
-                registry.register(cls(include_shell_tools=include_shell_tools, event_callback=event_callback))
+                registry.register(cls(include_shell_tools=include_shell_tools, event_callback=event_callback,
+                                      default_session_id=session_id, cancel_event=cancel_event))
             else:
                 registry.register(cls())
         except Exception as exc:

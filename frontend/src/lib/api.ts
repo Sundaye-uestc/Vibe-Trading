@@ -461,7 +461,10 @@ export const api = {
       `/sessions/${sid}/compact`,
       { method: "POST" },
     ),
-  cancelSession: (sid: string) => request<{ status: string }>(`/sessions/${sid}/cancel`, { method: "POST" }),
+  cancelSession: (sid: string, attemptId?: string) => {
+    const query = attemptId ? `?expected_attempt_id=${encodeURIComponent(attemptId)}` : "";
+    return request<{ status: string }>(`/sessions/${sid}/cancel${query}`, { method: "POST" });
+  },
   getSessionMessages: (sid: string) => request<MessageItem[]>(`/sessions/${sid}/messages`),
   createGoal: (sid: string, body: CreateGoalRequest) =>
     request<GoalSnapshot>(`/sessions/${sid}/goal`, {

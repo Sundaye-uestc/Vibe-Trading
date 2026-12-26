@@ -1217,6 +1217,13 @@ vibe-trading --swarm-run macro_rates_fx_desk '{"focus": "Fed pivot impact on EM 
 vibe-trading --swarm-retry <run_id> --swarm-resume
 ```
 
+In the original chat, ask to continue a failed or cancelled team and include
+its run ID. The agent calls `run_swarm(resume_run_id="<run_id>")`, reusing the
+original preset and inputs. Completed tasks carry forward. Unfinished workers
+continue from compatible checkpoints. The new run has its own ID.
+The HTTP equivalent is `POST /swarm/runs/<run_id>/retry?resume=true`; MCP
+clients can call `retry_run(run_id, resume=true)`.
+
 ### Cross-Session Memory
 
 ```bash

@@ -25,7 +25,7 @@ from typing import Callable
 from src.config.accessor import get_env_config
 from src.config.schema import AgentConfig
 from src.providers.llm import _ensure_dotenv, uses_responses_api
-from src.swarm import grounding
+from src.swarm import checkpoint, grounding
 from src.swarm.market_evidence import SwarmMarketEvidence
 from src.swarm.models import (
     RunStatus,
@@ -50,9 +50,32 @@ from src.swarm.task_store import (
 )
 from src.tools.mcp import invalidate_mcp_specs_cache
 from src.tools.redaction import redact_internal_paths
-from src.swarm.worker import agent_artifact_dir, clear_agent_artifacts, run_worker
+from src.swarm.worker import _CancellationSignal, _collect_artifacts, agent_artifact_dir, clear_agent_artifacts, run_worker
 
 logger = logging.getLogger(__name__)
+
+# Chat tools start separate runtimes, and a tool may return before its run
+# finishes. Keep just the live stop handles here, keyed by their host-supplied
+# owner. Standalone runs never enter the session index.
+_SESSION_RUNS: dict[str, set[threading.Event]] = {}
+_SESSION_RUNS_LOCK = threading.Lock()
+
+
+def cancel_session_runs(session_id: str) -> int:
+    """Signal the swarms owned by this chat, across launcher instances."""
+    with _SESSION_RUNS_LOCK:
+        pending = [event for event in _SESSION_RUNS.get(session_id, ()) if not event.is_set()]
+        for event in pending:
+            event.set()
+        return len(pending)
+
+
+def _forget_session_run(owner: str | None, event: threading.Event) -> None:
+    with _SESSION_RUNS_LOCK:
+        if owner and (events := _SESSION_RUNS.get(owner)):
+            events.discard(event)
+            if not events:
+                del _SESSION_RUNS[owner]
 
 
 def _worker_retry_delay_ceiling_s(retry_number: int) -> float:
@@ -85,9 +108,39 @@ def _worker_retry_budget_s(max_retries: int) -> float:
     )
 
 
+class _LayerStop:
+    """Workers stop on run cancellation or expiry of this one layer's budget."""
+
+    def __init__(self, run_cancel: threading.Event) -> None:
+        self._run_cancel = run_cancel
+        self._expired = threading.Event()
+
+    def expire(self) -> None:
+        self._expired.set()
+
+    def accepts_events(self) -> bool:
+        return not self._expired.is_set()
+
+    def is_set(self) -> bool:
+        return self._run_cancel.is_set() or self._expired.is_set()
+
+    def wait(self, timeout: float | None = None) -> bool:
+        deadline = None if timeout is None else time.monotonic() + timeout
+        while not self.is_set():
+            interval = 0.05
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return self.is_set()
+                interval = min(interval, remaining)
+            if self._run_cancel.wait(interval):
+                return True
+        return True
+
+
 def _wait_for_worker_retry(
     delay_s: float,
-    cancel_event: threading.Event | None,
+    cancel_event: _CancellationSignal | None,
 ) -> bool:
     """Wait before a retry and return whether cancellation interrupted it."""
     if cancel_event is not None:
@@ -230,7 +283,8 @@ def _task_definition_changed(
     otherwise the kept result is stale with respect to the current run.
     """
     if (
-        prev.agent_id != new.agent_id
+        prev_run.user_vars != new_run.user_vars
+        or prev.agent_id != new.agent_id
         or prev.prompt_template != new.prompt_template
         or prev.depends_on != new.depends_on
         or prev.input_from != new.input_from
@@ -281,6 +335,7 @@ class SwarmRuntime:
         """
         self._store = store
         self.market_evidence: SwarmMarketEvidence | None = None
+        self._run_evidence: dict[str, SwarmMarketEvidence] = {}
         self._max_workers = max_workers
         self._agent_config = agent_config
         self._cancel_events: dict[str, threading.Event] = {}
@@ -294,6 +349,8 @@ class SwarmRuntime:
         live_callback: Callable | None = None,
         include_shell_tools: bool = False,
         resume_from: SwarmRun | None = None,
+        owner_session_id: str | None = None,
+        turn_cancel_event: threading.Event | None = None,
     ) -> SwarmRun:
         """Start a swarm run. Returns immediately, execution happens in background.
 
@@ -304,8 +361,11 @@ class SwarmRuntime:
             include_shell_tools: Whether workers may register shell tools.
             resume_from: Optional prior ``failed`` / ``cancelled`` run to resume.
                 Its completed tasks (and their artifacts) are carried into the
-                new run as-is; every other task re-executes. ``None`` (default)
-                starts a fully fresh run.
+                new run as-is. Compatible unfinished tasks use their saved
+                context and files. Without a checkpoint they start fresh.
+            owner_session_id: Session bound by the host for a chat-originated run.
+            turn_cancel_event: Stop signal for the specific launching attempt,
+                including cancellation accepted before the run ID became available.
 
         Returns:
             The created SwarmRun instance (status=pending initially).
@@ -345,6 +405,8 @@ class SwarmRuntime:
             _cfg.llm.vibe_trading_deepseek_adapter,
         )
 
+        if owner_session_id is not None:
+            run.owner_session_id = owner_session_id
         self._store.create_run(run)
 
         cancel_event = threading.Event()
@@ -353,13 +415,33 @@ class SwarmRuntime:
             if live_callback is not None:
                 self._live_callbacks[run.id] = live_callback
 
-        thread = threading.Thread(
-            target=self._execute_run,
-            args=(run, cancel_event, include_shell_tools, resume_from),
-            name=f"swarm-{run.id}",
-            daemon=True,
-        )
-        thread.start()
+        with _SESSION_RUNS_LOCK:
+            if owner_session_id:
+                _SESSION_RUNS.setdefault(owner_session_id, set()).add(cancel_event)
+            if turn_cancel_event is not None and turn_cancel_event.is_set():
+                cancel_event.set()
+
+        def release_handles() -> None:
+            _forget_session_run(owner_session_id, cancel_event)
+            with self._lock:
+                self._cancel_events.pop(run.id, None)
+                self._live_callbacks.pop(run.id, None)
+                self._run_evidence.pop(run.id, None)
+
+        def execute() -> None:
+            try:
+                self._execute_run(run, cancel_event, include_shell_tools, resume_from)
+            finally:
+                release_handles()
+
+        try:
+            threading.Thread(target=execute, name=f"swarm-{run.id}", daemon=True).start()
+        except RuntimeError:
+            release_handles()
+            run.status = RunStatus.failed
+            run.completed_at = datetime.now(timezone.utc).isoformat()
+            self._store.update_run(run)
+            raise
 
         return run
 
@@ -374,25 +456,27 @@ class SwarmRuntime:
         """
         with self._lock:
             cancel_event = self._cancel_events.get(run_id)
-        if cancel_event is None:
-            return False
-        cancel_event.set()
-        return True
+            if cancel_event is None:
+                return False
+            cancel_event.set()
+            return True
 
-    def _emit_event(self, run_id: str, event: SwarmEvent) -> None:
-        """Persist an event and forward to live callback if registered.
-
-        Args:
-            run_id: Run identifier.
-            event: Event to persist.
-        """
+    def _emit_event(
+        self, run_id: str, event: SwarmEvent, *, accept: Callable[[], bool] | None = None,
+    ) -> None:
+        """Persist and forward an event while its source is still active."""
+        if accept is not None and not accept():
+            return
         try:
-            self._store.append_event(run_id, event)
+            if accept is None:
+                self._store.append_event(run_id, event)
+            elif not self._store.append_event_if(run_id, event, accept):
+                return
         except Exception:
             logger.warning("Failed to persist event for run %s", run_id, exc_info=True)
         with self._lock:
             cb = self._live_callbacks.get(run_id)
-        if cb is not None:
+        if cb is not None and (accept is None or accept()):
             try:
                 cb(event)
             except Exception:
@@ -462,7 +546,10 @@ class SwarmRuntime:
         self._store.update_run(run)
         self._emit_event(run_id, self._make_event("run_started"))
 
-        self._prefetch_grounding_data(run)
+        if resume_from is not None and run.user_vars == resume_from.user_vars:
+            run.grounding_data = resume_from.grounding_data
+        elif not cancel_event.is_set():
+            self._prefetch_grounding_data(run)
 
         # Initialize task store
         task_store = TaskStore(run_dir)
@@ -479,6 +566,7 @@ class SwarmRuntime:
 
         # Compute execution layers
         layers = topological_layers(run.tasks)
+        self._run_evidence[run_id] = self.market_evidence or SwarmMarketEvidence()
         task_summaries: dict[str, str] = {}
         all_succeeded = True
 
@@ -594,6 +682,8 @@ class SwarmRuntime:
                             or f"worker did not complete (status={result.status})",
                             completed_at=datetime.now(timezone.utc).isoformat(),
                             worker_iterations=result.iterations,
+                            summary=result.summary,
+                            artifacts=result.artifact_paths,
                         )
                         self._emit_event(
                             run_id,
@@ -636,6 +726,11 @@ class SwarmRuntime:
             )
 
         # Finalize run
+        # Once a terminal outcome is chosen it must no longer accept a new
+        # session stop, even while a final SSE callback is still being sent.
+        _forget_session_run(run.owner_session_id, cancel_event)
+        with self._lock:
+            self._cancel_events.pop(run_id, None)
         final_status = (
             RunStatus.cancelled if cancel_event.is_set() else RunStatus.completed if all_succeeded else RunStatus.failed
         )
@@ -655,11 +750,6 @@ class SwarmRuntime:
 
         self._store.update_run(run)
         self._emit_event(run_id, self._make_event("run_completed", data={"status": final_status.value}))
-
-        # Cleanup cancel event and live callback
-        with self._lock:
-            self._cancel_events.pop(run_id, None)
-            self._live_callbacks.pop(run_id, None)
 
     def _sync_run_tasks_snapshot(self, run: SwarmRun, task_store: TaskStore) -> None:
         """Mirror live ``tasks/*.json`` back into ``run.json`` at a safe point.
@@ -804,6 +894,25 @@ class SwarmRuntime:
                     },
                 ),
             )
+        # Continue unfinished roles only with matching definitions and retained inputs.
+        for task in run.tasks:
+            prev = prev_by_id.get(task.id)
+            if not prev or prev.status == TaskStatus.completed or not set(task.depends_on).issubset(to_keep):
+                continue
+            if _task_definition_changed(prev, task, prev_agents, new_agents, resume_from, run):
+                continue
+            if not checkpoint.exists(prev_run_dir, task.id):
+                continue
+            shared_role = sum(t.agent_id == task.agent_id for t in run.tasks) > 1
+            if shared_role != (sum(t.agent_id == task.agent_id for t in resume_from.tasks) > 1):
+                continue
+            old_dir = agent_artifact_dir(prev_run_dir, task.agent_id, task.id if shared_role else None)
+            paths = _collect_artifacts(old_dir, prev_run_dir)
+            copied = _rehome_artifact_paths(paths, prev_run_dir, run_dir)
+            if len(copied) == len(paths) and checkpoint.transfer(prev_run_dir, run_dir, task.id):
+                task_store.update_status(task.id, TaskStatus.pending, summary=prev.summary, artifacts=copied)
+            else:
+                clear_agent_artifacts(agent_artifact_dir(run_dir, task.agent_id, task.id if shared_role else None))
         if kept:
             logger.info(
                 "Run %s resumed from %s: kept %d completed task(s)",
@@ -897,9 +1006,10 @@ class SwarmRuntime:
             Mapping of task_id -> WorkerResult for all tasks in this layer.
         """
         results: dict[str, WorkerResult] = {}
+        layer_stop = _LayerStop(cancel_event)
 
         def _event_callback(event: SwarmEvent) -> None:
-            self._emit_event(run.id, event)
+            self._emit_event(run.id, event, accept=layer_stop.accepts_events)
 
         # Manual executor lifecycle (not `with`) so KeyboardInterrupt and
         # the layer deadline don't block main on `shutdown(wait=True)` —
@@ -996,7 +1106,8 @@ class SwarmRuntime:
                     run_id=run.id,
                     include_shell_tools=include_shell_tools,
                     grounding_block=grounding_block,
-                    cancel_event=cancel_event,
+                    cancel_event=layer_stop,
+                    **({"shared_role": True} if sum(t.agent_id == task.agent_id for t in run.tasks) > 1 else {}),
                 )
                 futures[future] = tid
                 per_task_budget = (
@@ -1024,6 +1135,7 @@ class SwarmRuntime:
                             error=str(exc),
                         )
             except FuturesTimeoutError:
+                layer_stop.expire()
                 for pending, tid in futures.items():
                     if tid in results:
                         continue
@@ -1058,7 +1170,8 @@ class SwarmRuntime:
         run_id: str,
         include_shell_tools: bool = False,
         grounding_block: str = "",
-        cancel_event: threading.Event | None = None,
+        cancel_event: _CancellationSignal | None = None,
+        shared_role: bool = False,
     ) -> WorkerResult:
         """Run a worker with automatic retry on failure.
 
@@ -1091,23 +1204,36 @@ class SwarmRuntime:
         cumulative_output_tokens = 0
         result: WorkerResult | None = None
 
+        def cancelled_result() -> WorkerResult:
+            if result is None:
+                return WorkerResult(status="cancelled", summary="")
+            return result.model_copy(update={
+                "status": WorkerStatus.cancelled,
+                "error": None,
+                "input_tokens": cumulative_input_tokens,
+                "output_tokens": cumulative_output_tokens,
+            })
+
         for attempt in range(max_retries + 1):
+            if cancel_event is not None and cancel_event.is_set():
+                return cancelled_result()
             if attempt > 0:
                 retry_delay_s = _worker_retry_delay_s(attempt)
-                self._emit_event(
-                    run_id,
-                    self._make_event(
-                        "task_retry",
-                        agent_id=agent_spec.id,
-                        task_id=task.id,
-                        data={
-                            "attempt": attempt + 1,
-                            "max_retries": max_retries,
-                            "previous_error": result.error if result else None,
-                            "retry_delay_s": retry_delay_s,
-                        },
-                    ),
+                retry_event = self._make_event(
+                    "task_retry",
+                    agent_id=agent_spec.id,
+                    task_id=task.id,
+                    data={
+                        "attempt": attempt + 1,
+                        "max_retries": max_retries,
+                        "previous_error": result.error if result else None,
+                        "retry_delay_s": retry_delay_s,
+                    },
                 )
+                if event_callback is None:
+                    self._emit_event(run_id, retry_event)
+                else:
+                    event_callback(retry_event)
                 logger.info(
                     "Retrying task %s in %.2fs (attempt %d/%d)",
                     task.id,
@@ -1116,23 +1242,20 @@ class SwarmRuntime:
                     max_retries + 1,
                 )
                 if _wait_for_worker_retry(retry_delay_s, cancel_event):
-                    return result.model_copy(
-                        update={
-                            "status": WorkerStatus.cancelled,
-                            "summary": f"Cancelled before retrying task {task.id}",
-                            "error": None,
-                            "input_tokens": cumulative_input_tokens,
-                            "output_tokens": cumulative_output_tokens,
-                        }
-                    )
+                    return cancelled_result()
+                if cancel_event is not None and cancel_event.is_set():
+                    return cancelled_result()
                 # A retry re-invokes run_worker against the same artifact
                 # directory. Without clearing it first, a failed attempt's
                 # report.md (or any other tool-written file) would still be
                 # there when the retried attempt reads the directory back,
                 # silently substituting stale content for the new attempt's
                 # real result.
-                clear_agent_artifacts(agent_artifact_dir(run_dir, agent_spec.id))
+                if not checkpoint.exists(run_dir, task.id):
+                    clear_agent_artifacts(agent_artifact_dir(run_dir, agent_spec.id, task.id if shared_role else None))
 
+            if cancel_event is not None and cancel_event.is_set():
+                return cancelled_result()
             result = run_worker(
                 agent_spec=agent_spec,
                 task=task,
@@ -1144,7 +1267,9 @@ class SwarmRuntime:
                 grounding_block=grounding_block,
                 agent_config=self._agent_config,
                 cancel_event=cancel_event,
-                **({"market_evidence": self.market_evidence} if self.market_evidence is not None else {}),
+                market_evidence=self._run_evidence.get(run_id, self.market_evidence),
+                **({"resume": True} if checkpoint.exists(run_dir, task.id) else {}),
+                **({"shared_role": True} if shared_role else {}),
             )
 
             cumulative_input_tokens += result.input_tokens

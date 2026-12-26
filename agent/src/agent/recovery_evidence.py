@@ -78,7 +78,8 @@ def _result_text(root: Path, row: dict) -> str | None:
     return redact_tool_result(text)
 
 
-def load_prior_observations(store: Any, session_id: str, messages: Sequence[Any]) -> tuple[PriorToolObservation, ...]:
+def load_prior_observations(store: Any, session_id: str, messages: Sequence[Any],
+                            *, allowed_tools: frozenset[str] = _TOOLS) -> tuple[PriorToolObservation, ...]:
     """Read a bounded trace tail, never search runs or follow a prose path."""
     if not re.fullmatch(r"[A-Za-z0-9_-]+", session_id):
         return ()
@@ -124,7 +125,7 @@ def load_prior_observations(store: Any, session_id: str, messages: Sequence[Any]
             if not isinstance(entry, dict):
                 continue
             call_id, tool, status = entry.get("call_id"), entry.get("tool"), entry.get("status")
-            if isinstance(call_id, str) and tool in _TOOLS and status in {"ok", "error"}:
+            if isinstance(call_id, str) and tool in allowed_tools and status in {"ok", "error"}:
                 selected.setdefault(call_id, (tool, aid, started, ended, status))
             if len(selected) >= MAX_OBSERVATIONS:
                 break

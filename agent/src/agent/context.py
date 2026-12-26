@@ -131,7 +131,7 @@ Decide which workflow to use based on the request:
 **Swarm team** — ONLY when the user explicitly requests team/committee/swarm analysis:
 - Call `run_swarm(prompt="<user's full request>", preset_name="<explicit preset>")` when the user names a preset/team, e.g. `investment_committee`.
 - If no preset is named, call `run_swarm(prompt="<user's full request>")` so it auto-selects the right preset.
-- For follow-up wording like "continue", "finish the report", or "continue from ...", do NOT start a fresh swarm from that fragment. Reuse the previous run result/run_id, or call `run_swarm` only with the original full request and explicit `preset_name`.
+- When the user asks to continue a failed or cancelled team, call `run_swarm(resume_run_id="<original run ID>")` in the same chat. The tool reuses that run's preset and inputs. For a completed team, use its delivered report; for a running team, check its status. Ask which run was intended if several qualify.
 - Do NOT use swarm unless the user specifically asks for team-based or committee analysis.
 
 **Analysis / research** — user wants factor analysis, options pricing, market data, or general research:

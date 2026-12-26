@@ -1083,7 +1083,16 @@ vibe-trading --swarm-run crypto_trading_desk '{"asset": "ETH-USDT", "timeframe":
 
 # Global macro portfolio allocation
 vibe-trading --swarm-run macro_rates_fx_desk '{"focus": "Fed pivot impact on EM bonds"}'
+
+# 续跑失败或已取消的团队研究
+vibe-trading --swarm-retry <run_id> --swarm-resume
 ```
+
+在原对话中发出继续团队研究的请求，并附上原运行 ID。聊天工具
+`run_swarm(resume_run_id="<run_id>")` 会沿用原预设和分析参数，保留已完成任务，
+并从兼容的检查点继续未完成任务。新任务分配独立的运行 ID。
+HTTP 接口为 `POST /swarm/runs/<run_id>/retry?resume=true`，MCP 工具为
+`retry_run(run_id, resume=true)`。
 
 ### Cross-Session Memory
 

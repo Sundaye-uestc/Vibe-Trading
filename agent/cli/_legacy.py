@@ -5233,7 +5233,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--swarm-show", metavar="RUN_ID", help="Show a swarm run")
     parser.add_argument("--swarm-cancel", metavar="RUN_ID", help="Cancel a swarm run")
     parser.add_argument("--swarm-retry", metavar="RUN_ID", help="Retry a prior swarm run")
-    parser.add_argument("--swarm-resume", action="store_true", help="Keep completed tasks when retrying a swarm run")
+    parser.add_argument("--swarm-resume", action="store_true", help="Keep completed tasks and continue unfinished workers from compatible checkpoints")
 
     parser.add_argument("--sessions", action="store_true", help="List sessions")
     parser.add_argument("--session-chat", metavar="SESSION_ID", help="Continue a session chat")

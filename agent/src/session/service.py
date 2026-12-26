@@ -431,26 +431,33 @@ class SessionService:
             self._release_session(session_id)
 
     def cancel_current(self, session_id: str) -> bool:
-        """Cancel the currently running AgentLoop for a session.
+        """Stop this session's active turn and any swarms its turns left running.
 
         Args:
             session_id: Session ID.
 
         Returns:
-            Whether cancellation succeeded. True means an active loop existed and received a cancel signal.
+            True when a turn or an owned swarm was signalled.
         """
+        from src.swarm.runtime import cancel_session_runs
+
         loop = self._active_loops.get(session_id)
         if loop is not None:
             loop.cancel()
+        swarms_stopped = cancel_session_runs(session_id)
+        if loop is not None:
             return True
         # No loop yet: the run is still building its registry. Cancel the task
         # itself so the claim is released instead of stranding the session.
         task = self._active_tasks.get(session_id)
         if task is not None and not task.done():
             self._user_cancel_requests.add(session_id)
-            task.cancel()
+            # A task cancelled before its first step never enters its finally,
+            # leaving the session permanently busy. Its first step checks the
+            # request too, before beginning any research.
+            task.get_loop().call_soon(task.cancel)
             return True
-        return False
+        return bool(swarms_stopped)
 
     async def compact_session(self, session_id: str) -> Dict[str, Any]:
         """Compress stored history into a handoff summary (non-destructive).
@@ -639,6 +646,8 @@ class SessionService:
         """
         started_at = time.perf_counter()
         try:
+            if session.session_id in self._user_cancel_requests:
+                raise asyncio.CancelledError()
             attempt.mark_running()
             # Wall-clock start (epoch seconds) is the one timing fact clients
             # cannot reconstruct on their own: a client that (re)connects
@@ -856,6 +865,7 @@ class SessionService:
             """Forward MCP server-name collision warnings to the operator event channel."""
             self.event_bus.emit(session_id, "mcp.warning", {"attempt_id": attempt_id, "message": msg})
 
+        turn_stop = threading.Event()
         registry = await loop.run_in_executor(
             _AGENT_EXECUTOR,
             lambda: build_registry(
@@ -865,8 +875,11 @@ class SessionService:
                 session_id=session_id,
                 event_callback=event_callback,
                 warn_callback=_mcp_collision_warn,
+                cancel_event=turn_stop,
             ),
         )
+        if session_id in self._user_cancel_requests:
+            raise asyncio.CancelledError()
 
         agent = AgentLoop(
             registry=registry,
@@ -874,6 +887,7 @@ class SessionService:
             event_callback=event_callback,
             max_iterations=_default_max_iterations(),
             persistent_memory=pm,
+            cancel_event=turn_stop,
         )
         self._active_loops[session_id] = agent
 

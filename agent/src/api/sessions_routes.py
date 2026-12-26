@@ -773,12 +773,17 @@ def register_sessions_routes(app: FastAPI) -> None:
             raise HTTPException(status_code=404, detail=str(exc))
 
     @app.post("/sessions/{session_id}/cancel", dependencies=[Depends(require_auth)])
-    async def cancel_session(session_id: str):
-        """Cancel the in-flight agent loop for this session."""
+    async def cancel_session(session_id: str, expected_attempt_id: Optional[str] = None):
+        """Stop the chat and its swarms; ignore a stale click for an earlier turn."""
         _host_validate_path_param(session_id, "session_id")
         svc = _host_get_session_service()
         if not svc:
             raise HTTPException(status_code=501, detail="Session runtime not enabled")
+        if expected_attempt_id is not None:
+            _host_validate_path_param(expected_attempt_id, "attempt_id")
+            session = svc.get_session(session_id)
+            if not session or session.last_attempt_id != expected_attempt_id:
+                return {"status": "attempt_changed"}
         cancelled = svc.cancel_current(session_id)
         if not cancelled:
             return {"status": "no_active_loop"}

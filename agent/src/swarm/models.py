@@ -293,6 +293,7 @@ class SwarmRun(BaseModel):
 
     id: str
     preset_name: str
+    owner_session_id: str | None = None
     status: RunStatus = RunStatus.pending
     user_vars: dict[str, str] = Field(default_factory=dict)
     agents: list[SwarmAgentSpec] = Field(default_factory=list)

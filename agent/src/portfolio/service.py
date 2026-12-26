@@ -36,9 +36,8 @@ from src.portfolio.store import PortfolioStore
 from src.trading.profiles import profile_by_id
 from src.trading.types import TradingProfile
 
-# ``portfolio_risk_xray`` caps a basket at 50 symbols, and its loaders route on
-# the market suffix: ``AAPL`` alone is read as an A-share code, ``AAPL.US`` is
-# not (see ``src.market_data._SOURCE_PATTERNS``).
+# ``portfolio_risk_xray`` caps a basket at 50 symbols. Include the known
+# exchange on positions so a ticker shared by multiple venues stays unambiguous.
 _RISK_XRAY_MAX_SYMBOLS = 50
 PORTFOLIO_VALUATION_VERSION = 2
 _LOADER_MARKET_SUFFIXES = frozenset({"US", "HK", "SZ", "SH", "BJ", "KS", "KQ", "NS", "BO", "TO", "V"})

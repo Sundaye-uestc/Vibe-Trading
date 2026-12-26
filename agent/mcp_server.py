@@ -1852,12 +1852,12 @@ async def run_swarm(
 # ---------------------------------------------------------------------------
 
 
-def _detect_source(code: str) -> str:
+def _detect_source(code: str) -> str | None:
     return detect_source(code)
 
 
 def _get_loader(source: str):
-    """Get loader class via registry with fallback support."""
+    """Resolve one candidate in the shared per-symbol fallback chain."""
     return get_loader(source)
 
 

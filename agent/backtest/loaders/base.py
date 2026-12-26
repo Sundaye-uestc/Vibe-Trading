@@ -127,6 +127,11 @@ def validate_date_range(start_date: str, end_date: str) -> None:
         raise ValueError(f"start_date ({start_date}) > end_date ({end_date})")
 
 
+def infinite_price_mask(frame: pd.DataFrame) -> pd.Series:
+    """Identify infinite OHLC, independently of a market's positivity policy."""
+    return frame.loc[:, list(_PRICE_COLUMNS)].isin([float("inf"), float("-inf")]).any(axis=1)
+
+
 def validate_ohlc(
     frame: pd.DataFrame,
     *,
@@ -185,7 +190,7 @@ def validate_ohlc(
         nonpositive = (open_ == 0) | (high == 0) | (low == 0) | (close == 0)
     else:
         nonpositive = (open_ <= 0) | (high <= 0) | (low <= 0) | (close <= 0)
-    invalid = structural | nonpositive
+    invalid = structural | nonpositive | infinite_price_mask(frame)
     n_invalid = int(invalid.sum())
     if n_invalid == 0:
         return frame
@@ -219,6 +224,16 @@ _SUMMED_COLUMNS = frozenset({"volume", "amount"})
 def source_interval(interval: str) -> str:
     """Return the interval requested from a loader for a caller interval."""
     return "1D" if interval in RESAMPLED_INTERVALS else interval
+
+
+def resample_four_hour_bars(frame: pd.DataFrame) -> pd.DataFrame:
+    """Aggregate hourly OHLCV in four-hour bins labelled by their start."""
+    result = frame.resample("4h").agg(
+        {"open": "first", "high": "max", "low": "min", "close": "last", "volume": "sum"}
+    ).dropna(subset=list(_PRICE_COLUMNS))
+    result.index.name = "trade_date"
+    result.attrs = dict(frame.attrs)
+    return result
 
 
 def resample_bars(frame: pd.DataFrame, interval: str) -> pd.DataFrame:

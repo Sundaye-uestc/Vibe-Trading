@@ -55,6 +55,22 @@ class _MovingAverageCross:
         return out
 
 
+def test_equity_artifact_initial_return_includes_first_evaluated_fill(tmp_path):
+    dates = pd.bdate_range("2025-01-06", periods=4)
+    frame = pd.DataFrame(
+        {"open": [100.0, 110.0, 100.0, 95.0], "close": [100.0, 110.0, 90.0, 95.0]},
+        index=dates,
+    )
+    metrics = _Engine({"initial_cash": 100_000.0}).run_backtest(
+        {"codes": ["AAA"], "start_date": str(dates[0].date()),
+         "end_date": str(dates[-1].date()), "warmup_bars": 2},
+        _Loader({"AAA": frame}), _MovingAverageCross(2), tmp_path,
+    )
+    equity = pd.read_csv(tmp_path / "artifacts" / "equity.csv")
+    assert equity["ret"].iloc[0] == pytest.approx(-0.10)
+    assert (1.0 + equity["ret"]).prod() - 1.0 == pytest.approx(metrics["total_return"])
+
+
 def _prices(n: int, start: str = "2015-01-01") -> pd.DataFrame:
     """A rising series with a dip, so the MA rule both enters and exits."""
     idx = pd.bdate_range(start, periods=n)

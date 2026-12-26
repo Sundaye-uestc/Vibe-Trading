@@ -11,73 +11,59 @@ from typing import Any
 
 import pandas as pd
 
+from backtest.loaders.yahoo_client import is_native_listing
+
 logger = logging.getLogger(__name__)
 
 DEFAULT_MAX_ROWS = 250
 
-# Symbol -> preferred source. The matched source is a member of its market's
-# fallback chain (registry.FALLBACK_CHAINS), so an unavailable preferred source
-# still degrades gracefully to the rest of the chain. US equities route to the
-# throttle-tolerant Yahoo public endpoint first (lower IP-ban risk than the
-# yfinance SDK), A-shares and HK equities to the never-banned Tencent endpoint.
-_SOURCE_PATTERNS = [
-    (re.compile(r"^local:", re.I), "local"),
-    (re.compile(r"^\d{6}\.(SZ|SH|BJ)$", re.I), "tencent"),
-    (re.compile(r"^[A-Z]+\.US$", re.I), "yahoo"),
-    (re.compile(r"^\d{3,5}\.HK$", re.I), "tencent"),
-    # India: NSE (RELIANCE.NS) / BSE (500325.BO). Tickers may carry '&' and '-'
-    # (e.g. M&M.NS, BAJAJ-AUTO.NS). Served by Yahoo's public chart endpoint.
-    (re.compile(r"^[A-Z0-9&.\-]+\.(NS|BO)$", re.I), "yahoo"),
-    # Canada: Toronto Stock Exchange (TD.TO) / TSX Venture (PNG.V).
-    (re.compile(r"^[A-Z0-9&.\-]+\.(TO|V)$", re.I), "yahoo"),
-    # UK: London Stock Exchange (VOD.L, SHEL.L). Yahoo serves the suffix
-    # verbatim; without this they fell through to the tushare default and were
-    # routed to China-market loaders that cannot resolve them.
-    (re.compile(r"^[A-Z0-9&.\-]+\.L$", re.I), "yahoo"),
-    # Yahoo futures (GC=F, CL=F) and forex (EURUSD=X) suffix conventions —
-    # served verbatim by Yahoo's public chart endpoint (#718). Without these,
-    # such symbols fell through to the ``tushare`` default and were routed to
-    # China-market loaders that cannot resolve them.
-    (re.compile(r"^[A-Z0-9]+=F$", re.I), "yahoo"),
-    (re.compile(r"^[A-Z]+=X$", re.I), "yahoo"),
-    # Yahoo index symbols (^SPX, ^GSPC, ^FTSE, ^VIX, ...) — served verbatim,
-    # same convention as =F/=X. Without this they fell to the tushare default.
-    (re.compile(r"^\^[A-Za-z0-9.\-]+$", re.I), "yahoo"),
-    # Korea: KOSPI (005930.KS) / KOSDAQ (247540.KQ), 6-digit codes. Served by
-    # pykrx (KRX public data, no auth); registry falls back to Yahoo/yfinance.
-    (re.compile(r"^\d{6}\.(KS|KQ)$", re.I), "pykrx"),
-    (re.compile(r"^[A-Z]+-USDT$", re.I), "okx"),
-    (re.compile(r"^[A-Z]+/USDT$", re.I), "ccxt"),
-    # Iran: Nobitex IRT-quoted crypto pairs (BTCIRT / BTC-IRT). Toman-
-    # denominated public UDF endpoint, no auth; explicit-source only (not in
-    # the crypto fallback chain — non-IRT pairs would never resolve there).
-    (re.compile(r"^[A-Z]+[-/]?IRT$", re.I), "nobitex"),
-    # Iran: Wallex TMN-quoted crypto pairs (USDTTMN / USDT-TMN). Public UDF
-    # endpoint, no auth; explicit-source only like nobitex.
-    (re.compile(r"^[A-Z]+[-/]?TMN$", re.I), "wallex"),
-    # Forex pairs and metals (EUR/USD, XAU/USD, EURUSD.FX). mt5 is the head of
-    # the forex chain and degrades to akshare/yfinance via the registry when no
-    # local MT5 terminal is attached. The 3-letter quote cannot collide with
-    # the 4-letter /USDT crypto rule above.
-    (re.compile(r"^[A-Z]{3}/[A-Z]{3}$", re.I), "mt5"),
-    (re.compile(r"^[A-Z]{6}\.FX$", re.I), "mt5"),
-]
+# Use the backtest market classifier for established venues. Provider-native
+# spellings (e.g. a Yahoo continuous future or an IRT crypto pair) can
+# select a more specific source than the broad asset class.
+_MARKET_QUOTE_SOURCES = {
+    "us_equity": "yahoo", "ca_equity": "yahoo", "uk_equity": "yahoo",
+    "india_equity": "yahoo", "vietnam_equity": "yahoo", "index": "yahoo",
+    "hk_equity": "tencent", "kr_equity": "pykrx", "forex": "mt5",
+    "futures": "akshare", "crypto": "okx",
+}
 
 
-def detect_source(code: str) -> str:
-    """Infer the best loader source for a normalized symbol."""
-    for pattern, source in _SOURCE_PATTERNS:
-        if pattern.match(code):
-            return source
-    return "tushare"
+def detect_source(code: str) -> str | None:
+    """Infer the preferred quote source without translating an unknown venue."""
+    from backtest.engines._market_hooks import _detect_market
 
+    upper = code.strip().upper()
+    if upper.startswith("LOCAL:"):
+        return "local"
+    if re.fullmatch(r"[A-Z]+[-/]?IRT", upper):
+        return "nobitex"
+    if re.fullmatch(r"[A-Z]+[-/]?TMN", upper):
+        return "wallex"
+    if upper.endswith("/USDT"):
+        return "ccxt"
+    if re.fullmatch(r"[A-Z0-9]+=[FX](?:\.US)?", upper) or upper.startswith("^"):
+        return "yahoo"
+    if re.fullmatch(r"[A-Z]+-USD", upper):
+        return "yfinance"
+    market = _detect_market(upper)
+    if market in _MARKET_QUOTE_SOURCES:
+        return _MARKET_QUOTE_SOURCES[market]
+    if re.fullmatch(r"\d{6}\.(?:SZ|SH|BJ)", upper):
+        return "tencent"
+    if is_native_listing(upper):
+        return "yahoo"
+    if re.fullmatch(r"(?:SH|SZ|BJ)?\d{6}(?:\.(?:OF|IB))?", upper):
+        return "tushare"
+    # Free text / opaque identifiers require a symbol lookup. They are not
+    # evidence of a mainland listing merely because every pattern missed.
+    return None
 
 
 def get_loader(source: str):
-    """Get loader class via registry with fallback support."""
+    """Resolve one candidate exactly; the caller owns the per-symbol fallback order."""
     from backtest.loaders.registry import get_loader_cls_with_fallback
 
-    return get_loader_cls_with_fallback(source)
+    return get_loader_cls_with_fallback(source, exact_only=True)
 
 
 #: ISO-4217-style fiat codes. A pair whose BOTH legs are fiat is an FX pair,
@@ -232,7 +218,14 @@ def fetch_market_data(
     groups: dict[tuple[str, str], list[str]] = {}
     for code in codes:
         src = detect_source(code) if source == "auto" else source
-        groups.setdefault((src, _detect_market(code)), []).append(code)
+        if src is None:
+            continue
+        market = _detect_market(code.upper())
+        if market == "a_share" and is_native_listing(code):
+            # The engine dispatcher's legacy default is A-shares. A previously
+            # unseen venue is a quote lookup, not evidence of CNY settlement.
+            market = "global_listing"
+        groups.setdefault((src, market), []).append(code)
 
     def _chain_for(src: str, market: str) -> list[str]:
         """Return the ordered fallback chain for ``src``.
@@ -248,6 +241,10 @@ def fetch_market_data(
         """
         if fallback_chain_provider is not None:
             return fallback_chain_provider(src)
+        if src in {"yahoo", "yfinance"} and market in {"global_listing", "futures", "forex"}:
+            # Both adapters preserve the requested spelling. US equity loaders
+            # in unrelated chains may strip the suffix and serve a namesake.
+            return ["yahoo", "yfinance"]
         market_chain = FALLBACK_CHAINS.get(market, [])
         if src in market_chain:
             return market_chain
@@ -328,12 +325,13 @@ def fetch_market_data(
                     end_date,
                     interval=source_interval(interval),
                 )
+                expected = set(remaining) | {result_aliases.get(code, code) for code in remaining}
                 partial = {
                     code: resample_bars(frame, interval)
                     if isinstance(frame, pd.DataFrame)
                     else frame
                     for code, frame in (partial or {}).items()
-                    if frame is not None and not getattr(frame, "empty", False)
+                    if code in expected and frame is not None and not getattr(frame, "empty", False)
                 }
             except Exception as exc:  # noqa: BLE001 — contained per-symbol fallback
                 provider_failure = True
@@ -350,7 +348,8 @@ def fetch_market_data(
             for symbol, df in partial.items():
                 data_map[symbol] = df
                 symbol_sources[symbol] = (attempt_src, loader_cls)
-            remaining = [symbol for symbol in remaining if symbol not in partial]
+            remaining = [symbol for symbol in remaining
+                         if symbol not in partial and result_aliases.get(symbol, symbol) not in partial]
 
         if used_source and used_source != src:
             logger.info(
@@ -440,11 +439,11 @@ def fetch_market_data(
             if sibling is None:
                 continue
             src = detect_source(code) if source == "auto" else source
-            if src in _NO_NETWORK_FALLBACK_SOURCES:
+            if src is None or src in _NO_NETWORK_FALLBACK_SOURCES:
                 # Explicit local/tickerall/qveris requests must not silently
                 # fall through to a network loader (registry contract).
                 continue
-            market = _detect_market(code)
+            market = _detect_market(code.upper())
             if sibling in results:
                 # The sibling was already requested and resolved in this run —
                 # alias its bars under the requested code (no extra fetch).

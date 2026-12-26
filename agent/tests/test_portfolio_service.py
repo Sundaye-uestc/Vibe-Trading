@@ -421,8 +421,7 @@ def test_analysis_context_supplies_risk_xray_arguments(tmp_path):
     service.refresh()
     args = service.analysis_context()["risk_xray_args"]
 
-    # Symbols carry the market suffix the risk x-ray's loaders route on: a bare
-    # "AAPL" is read as an A-share code by src.market_data.detect_source.
+    # Preserve the original listing venue when handing positions to the risk tool.
     assert args["symbols"] == ["700.HK", "AAPL.US"]
     assert set(args["weights"]) == set(args["symbols"])
     assert args["weights"]["700.HK"] == pytest.approx(0.625)

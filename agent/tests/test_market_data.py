@@ -64,10 +64,17 @@ from src.market_data import (
         ("^SPX", "yahoo"),  # index (S&P 500)
         ("^FTSE", "yahoo"),  # index (FTSE 100)
         ("^VIX", "yahoo"),
-        ("something_weird", "tushare"),  # documented fallback
+        ("DX-Y.NYB", "yahoo"),
+        ("SAP.DE", "yahoo"),
+        ("7203.T", "yahoo"),
+        ("VIC.VN", "yahoo"),
+        ("BRK.B.US", "yahoo"),
+        ("AAPL", "yahoo"),
+        ("600519", "tushare"),
+        ("something_weird", None),  # no evidence of a venue
     ],
 )
-def test_detect_source(code: str, expected: str) -> None:
+def test_detect_source(code: str, expected: str | None) -> None:
     assert detect_source(code) == expected
 
 
@@ -865,3 +872,42 @@ def test_fetch_auto_full_batch_never_touches_the_next_source() -> None:
     )
     assert stooq_calls == []
     assert "AAPL.US" in out and "NVDA.US" in out
+
+def test_unrecognized_venue_fallback_is_verbatim_and_isolated_from_china_settings(monkeypatch):
+    from backtest.loaders import registry
+
+    monkeypatch.setattr(registry, "get_source_order_override",
+                        lambda market: ["tencent", "yahoo"] if market == "a_share" else None)
+    calls = []
+    class Missing:
+        def fetch(self, codes, *args, **kwargs):
+            # An alternate ticker with the same base must never be emitted.
+            return _StubLoader().fetch(["FOO.US"], *args, **kwargs)
+    def resolve(source):
+        calls.append(source)
+        return {"yahoo": Missing, "yfinance": _StubLoader}[source]
+    result = fetch_market_data(codes=["FOO.ZZ", "DX-Y.NYB"], start_date="2026-01-01",
+                               end_date="2026-01-02", loader_resolver=resolve, include_provenance=True)
+    assert calls == ["yahoo", "yfinance"]
+    assert set(result) == {"FOO.ZZ", "DX-Y.NYB", "_provenance"}
+    assert all(value["source"] == "yfinance" for value in result["_provenance"].values())
+
+
+def test_native_venue_all_public_sources_empty_remains_unresolved():
+    class Empty:
+        def fetch(self, codes, *args, **kwargs):
+            return {}
+    calls = []
+    def resolve(source):
+        calls.append(source)
+        return Empty
+    result = fetch_market_data(codes=["FOO.ZZ"], start_date="2026-01-01", end_date="2026-01-02",
+                               loader_resolver=resolve, include_provenance=True)
+    assert calls == ["yahoo", "yfinance"]
+    assert result == {"_unresolved": ["FOO.ZZ"]}
+
+
+def test_unidentified_code_does_not_query_an_unrelated_market():
+    result = fetch_market_data(codes=["ambiguous name"], start_date="2026-01-01", end_date="2026-01-02",
+                               loader_resolver=lambda src: pytest.fail(f"unexpected {src} lookup"))
+    assert result == {"_unresolved": ["ambiguous name"]}

@@ -231,6 +231,12 @@ class TestGetChart:
         with pytest.raises(ValueError, match="No data found"):
             yahoo_client.get_chart("BOGUS.US", range_="1d")
 
+    def test_chart_for_another_venue_cannot_supply_the_requested_quote(self, monkeypatch):
+        payload = {"chart": {"result": [{"meta": {"symbol": "ACME.DE"}}]}}
+        monkeypatch.setattr(yahoo_client, "throttled_get_json", lambda *a, **kw: payload)
+        with pytest.raises(ValueError, match="requested ACME.PA"):
+            yahoo_client.get_chart("ACME.PA", range_="1d")
+
 
 # ---------------------------------------------------------------------------
 # get_quote_summary crumb handshake + 401 retry

@@ -29,6 +29,7 @@ dicts/lists so a downstream loader can map them into the project's OHLCV frame.
 from __future__ import annotations
 
 import logging
+import re
 import threading
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -62,6 +63,21 @@ _DEFAULT_MIN_INTERVAL_S = 0.6
 
 # The columns Yahoo packs into indicators.quote[0], in our output field order.
 _QUOTE_FIELDS = ("open", "high", "low", "close", "volume")
+
+# An exchange-qualified provider ticker can be queried verbatim, including
+# venues that have no dedicated backtest engine (DX-Y.NYB, SAP.DE, 7203.T).
+# Exclude project/China-specific spellings that require a different adapter.
+_DOTTED_LISTING = re.compile(r"[A-Z0-9][A-Z0-9&.-]{0,24}\.[A-Z]{1,3}", re.ASCII | re.I)
+_PROJECT_SUFFIXES = frozenset({
+    "SH", "SZ", "BJ", "FX", "OF", "IB", "WI", "DCE", "ZCE", "INE", "SHF",
+    "CZC", "CFX", "GFE", "CME", "ICE",
+})
+
+
+def is_native_listing(symbol: str) -> bool:
+    """Whether a dotted symbol is eligible for an exact Yahoo chart lookup."""
+    return (bool(_DOTTED_LISTING.fullmatch(symbol)) and ".." not in symbol
+            and symbol.rsplit(".", 1)[1].upper() not in _PROJECT_SUFFIXES)
 
 
 def _min_interval() -> float:
@@ -234,7 +250,11 @@ def _parse_chart(payload: Any, yahoo_symbol: str) -> Tuple[List[Dict[str, Any]],
     if not results:
         return [], ""
     result = results[0] or {}
-    currency = (result.get("meta") or {}).get("currency") or ""
+    meta = result.get("meta") or {}
+    returned_symbol = meta.get("symbol")
+    if returned_symbol and str(returned_symbol).upper() != yahoo_symbol.upper():
+        raise ValueError(f"Yahoo returned chart for {returned_symbol}, requested {yahoo_symbol}")
+    currency = meta.get("currency") or ""
 
     timestamps = result.get("timestamp") or []
     quotes = (((result.get("indicators") or {}).get("quote")) or [{}])[0] or {}

@@ -26,14 +26,7 @@ def _equity(returns):
 
 
 def _metrics(port_returns, bench_returns):
-    # calc_metrics derives portfolio returns with pct_change().fillna(0), so the
-    # first bar is always zero. Zero the benchmark's first bar too, or the two
-    # series are off by one observation and every comparison is contaminated.
-    port = np.asarray(port_returns, dtype=float).copy()
-    bench = np.asarray(bench_returns, dtype=float).copy()
-    port[0] = 0.0
-    bench[0] = 0.0
-    return calc_metrics(_equity(port), [], 100_000.0, bench_ret=_series(bench))
+    return calc_metrics(_equity(port_returns), [], 100_000.0, bench_ret=_series(bench_returns))
 
 
 class TestTrackingError:

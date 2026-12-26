@@ -482,11 +482,13 @@ def resolve_loader(market: str) -> Any:
     )
 
 
-def get_loader_cls_with_fallback(source: str) -> Type[Any]:
+def get_loader_cls_with_fallback(source: str, *, exact_only: bool = False) -> Type[Any]:
     """Return a loader *class* for *source*, falling back if unavailable.
 
     Args:
         source: Requested data source name.
+        exact_only: Let a per-symbol caller perform its own fallback. This
+            keeps the actual source and market attached to its result.
 
     Returns:
         A DataLoader class (not instance).
@@ -531,6 +533,8 @@ def get_loader_cls_with_fallback(source: str) -> Type[Any]:
             f"network source. {hint}".rstrip()
         )
 
+    if exact_only:
+        raise NoAvailableSourceError(f"Data source '{source}' is unavailable")
     # Source unavailable — try same-market fallback
     for market in loader_cls.markets:
         try:

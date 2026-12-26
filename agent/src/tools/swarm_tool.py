@@ -342,9 +342,12 @@ _PRESET_KEYWORDS: list[tuple[str, list[str], float]] = [
 # Market labels used in YAML templates (English, compatible with {market} placeholders).
 _MARKET_PATTERNS: list[tuple[str, list[str]]] = [
     ("A-shares", [r"A股", r"a股", "沪深", "上证", "深证", "创业板", "科创板", "中证", r"\bCSI\b"]),
-    ("crypto", ["加密", r"\bcrypto\b", r"\bBTC\b", r"\bETH\b", "币", "USDT", "数字货币"]),
+    ("crypto", ["加密", r"\bcrypto\b", r"\bBTC\b", r"\bETH\b", "比特币", "以太币", "数字货币", "稳定币", "币圈", "USDT"]),
     ("Hong Kong", ["港股", "恒生", r"H股", "港交所", r"\.HK\b"]),
     ("US", ["美股", "纳斯达克", "标普", "道琼斯", r"S&P", r"\.US\b"]),
+    ("commodities", [r"\bcommodit(?:y|ies)\b", r"\b(?:gold|silver|copper|crude oil|natural gas)\b",
+                     "大宗商品", "商品期货", "贵金属", "黄金", "原油"]),
+    ("forex", [r"\bforex\b", "外汇"]),
 ]
 
 # Risk tolerance for global_allocation_committee (English).
@@ -501,13 +504,16 @@ def _extract_market(prompt: str) -> str:
         prompt: User's natural language prompt.
 
     Returns:
-        Market label for template variables, default A-shares.
+        Market labels actually mentioned in the request.
     """
-    for market, patterns in _MARKET_PATTERNS:
-        for pat in patterns:
-            if re.search(pat, prompt, re.IGNORECASE):
-                return market
-    return "A-shares"
+    markets = [name for name, patterns in _MARKET_PATTERNS
+               if any(re.search(pattern, prompt, re.IGNORECASE) for pattern in patterns)]
+    if markets:
+        return " / ".join(markets)
+    if re.search(r"[A-Za-z0-9]+=F(?![A-Za-z0-9])|\bfutures?\b|期货", prompt, re.I):
+        return "futures"
+    return "unspecified"
+
 
 
 def _extract_risk_tolerance(prompt: str) -> str:
@@ -636,7 +642,7 @@ def _build_variables(preset_name: str, prompt: str) -> dict[str, str]:
         "event_driven_task_force": {"market": market, "event_type": "all types"},
         "etf_allocation_desk": {"risk_profile": _risk_to_etf_profile(risk), "market": market},
         "derivatives_strategy_desk": {"target": g, "view": "neutral"},
-        "crypto_research_lab": {"target": "BTC, ETH, SOL", "timeframe": "medium-term 1-3 months"},
+        "crypto_research_lab": {"target": g, "timeframe": "medium-term 1-3 months"},
         "credit_research_team": {"target": g, "market": "China credit bonds"},
         "convertible_bond_team": {
             "market": "A-share convertible bonds",
@@ -644,7 +650,7 @@ def _build_variables(preset_name: str, prompt: str) -> dict[str, str]:
             "strategy_type": _extract_strategy_type(prompt),
         },
         "fundamental_research_team": {"target": g, "market": market},
-        "commodity_research_team": {"commodity": "gold", "horizon": "3 months"},
+        "commodity_research_team": {"commodity": g, "horizon": "3 months"},
         "fund_selection_panel": {"fund_type": "equity", "goal": g},
         "social_alpha_team": {"target": g, "timeframe": "daily"},
         "geopolitical_war_room": {"crisis": g, "market": market},

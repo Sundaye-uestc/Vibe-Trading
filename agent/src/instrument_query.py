@@ -3,8 +3,14 @@
 import re
 from typing import Any, Mapping
 
+from backtest.loaders.yahoo_client import is_native_listing
 from src.market_data import canonical_fx_pair
 from src.us_indices import exact_us_index_symbol
+
+
+# Published Treasury yield indices and the maturity each index represents.
+TREASURY_TENORS = {"^TNX": {(10, "year")}, "^FVX": {(5, "year")},
+                   "^TYX": {(30, "year")}, "^IRX": {(13, "week"), (3, "month")}}
 
 
 def qualified_symbol(query: str) -> str | None:
@@ -20,7 +26,7 @@ def qualified_symbol(query: str) -> str | None:
         return symbol[:-3].zfill(5) + ".HK"
     if re.fullmatch(r"\^[A-Z0-9.&-]+|[A-Z0-9]+=[FX]", symbol):
         return symbol
-    if re.fullmatch(r"[A-Z0-9][A-Z0-9.&-]*\.(?:SH|SS|SZ|BJ|HK|US|NS|BO|KS|KQ|VN|TO|V|L|DE|PA|T|AX)", symbol):
+    if is_native_listing(symbol) or re.fullmatch(r"[A-Z0-9][A-Z0-9.&-]*\.(?:SH|SS|SZ|BJ|HK)", symbol):
         return symbol
     return None
 

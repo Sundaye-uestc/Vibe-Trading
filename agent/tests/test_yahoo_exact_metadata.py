@@ -41,6 +41,8 @@ def run(monkeypatch):
 
 @pytest.mark.parametrize("query,native,kind,exchange,returned", [
     ("GC=F", "GC=F", "FUTURE", "CMX", "GC=F"),
+    ("DX-Y.NYB", "DX-Y.NYB", "INDEX", "NYB", "DX-Y.NYB"),
+    ("ACME.NZ", "ACME.NZ", "EQUITY", "NZE", "ACME.NZ"),
     ("^FTSE", "^FTSE", "INDEX", "FGI", "^FTSE"),
     ("BRK.B.US", "BRK-B", "EQUITY", "NYQ", "BRK.B.US"),
     ("0700.HK", "0700.HK", "EQUITY", "HKG", "00700.HK"),

@@ -898,6 +898,10 @@ def _search_yahoo(query: str, *, qualified: str | None = None) -> tuple[List[Dic
         elif qualified and (venues := _YAHOO_LISTING_EXCHANGES.get(qualified.rsplit(".", 1)[-1])):
             quotes = yahoo_client.search(query, exact_types=frozenset({"EQUITY", "ETF", "MUTUALFUND", "INDEX"}),
                                          exact_exchanges=frozenset(venues))
+        elif qualified and yahoo_client.is_native_listing(qualified):
+            quotes = yahoo_client.search(query, exact_types=frozenset({
+                "EQUITY", "ETF", "MUTUALFUND", "INDEX", "FUTURE", "CURRENCY",
+            }))
         else:
             quotes = yahoo_client.search(query)
     except Exception as exc:  # noqa: BLE001 - one source failing is non-fatal

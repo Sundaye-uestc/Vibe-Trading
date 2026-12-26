@@ -32,7 +32,7 @@ from decimal import Decimal, ROUND_HALF_UP, localcontext
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 from src.market_data import FIAT_CODES, canonical_fx_pair
-from src.instrument_query import exact_candidate_match, matches_instrument_kind, qualified_symbol
+from src.instrument_query import TREASURY_TENORS as _TREASURY_TENORS, exact_candidate_match, matches_instrument_kind, qualified_symbol
 from src.agent.daily_move import named_indices, render_daily_moves, requested_daily_move
 from src.agent.team_excerpt import team_decision_excerpt
 
@@ -440,9 +440,7 @@ _BOND_YIELD_RE = re.compile(
     r"|(?:长端|短端|长期|短期)\s*(?:名义|实际)?(?:收益率|利率))",
     re.IGNORECASE,
 )
-_TREASURY_YIELD_SYMBOLS = frozenset({"^TNX", "^FVX", "^TYX", "^IRX"})
-_TREASURY_TENORS = {"^TNX": {(10, "year")}, "^FVX": {(5, "year")},
-                    "^TYX": {(30, "year")}, "^IRX": {(13, "week"), (3, "month")}}
+_TREASURY_YIELD_SYMBOLS = frozenset(_TREASURY_TENORS)
 _BOND_NOUN = r"(?:美债|(?:美国)?国债|债券|(?:U\.?S\.?\s+|United\s+States\s+)?Treasur(?:y|ies)|government\s+bonds?|bonds?)"
 _TENOR_TOKEN = r"(?<!\d)(\d+)\s*[-–]?\s*(年(?:期)?|周(?:期)?|个?月(?:期)?|years?|yrs?|y(?![A-Za-z])|weeks?|wks?|months?)"
 _BOND_TENOR_BEFORE_RE = re.compile(_TENOR_TOKEN + r"\s*" + _BOND_NOUN, re.IGNORECASE)
@@ -1595,10 +1593,9 @@ def _infer_venue(symbol: str) -> str | None:
             return "crypto_or_fx"
         if quote == "USD" and base in _CRYPTO_USD_BASES:
             return "crypto_or_fx"
-        # Any other dashed / slashed pair is forex-shaped (e.g. ``XAU-USD``,
-        # ``EUR-USD``, ``GBP-USD``); the per-pair engine classifier decides
-        # ``forex`` vs ``crypto`` vs ``futures`` downstream.
-        return "forex"
+        # A hyphen in an exchange-qualified listing is not a currency pair.
+        if quote in FIAT_CODES:
+            return "forex"
     return None
 
 
@@ -1681,7 +1678,8 @@ def _infer_instrument_type(symbol: str, candidate_type: Any = None) -> str:
             return "crypto"
         if quote == "USD" and base in _CRYPTO_USD_BASES:
             return "crypto"
-        return "forex"
+        if quote in FIAT_CODES:
+            return "forex"
     if upper.startswith("^"):
         return "index"
     return "listed_security"

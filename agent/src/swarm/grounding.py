@@ -1,68 +1,26 @@
 """Pre-fetch market data for symbols mentioned in a swarm's user_vars.
 
-Why this exists
----------------
-Swarm workers are LLMs. Without explicit grounding they cheerfully quote
-prices from their training data — which is wrong by definition for any
-asset that has traded since the model's cutoff. The fix can only be
-structural: feed the worker the real recent prices before it starts
-reasoning, and tell it those are the only prices it may cite.
-
-What this module does
----------------------
-* Scans every value in ``user_vars`` for tokens that match one of the
-  data-source-suffixed symbol shapes the loaders already understand
-  (``NVDA.US``, ``700.HK``, ``TD.TO``, ``PNG.V``, ``600519.SH``,
-  ``BTC-USDT``, etc.).
-* Pulls the last ``DEFAULT_WINDOW_DAYS`` of OHLCV for each detected
-  symbol via ``backtest.loaders.registry.resolve_loader`` with
-  ``source="auto"``. Failures (delisted ticker, network blip) are
-  swallowed per-symbol so they do not poison the whole run.
-* Renders a compact markdown block the worker prompt can splice in.
-
-Bare US tickers
----------------
-Suffixed symbols are matched verbatim. Bare all-caps tokens (``NVDA``
-without ``.US``) are *promoted* to ``<TOKEN>.US`` under guards, because
-auto-built swarm variables routinely carry the user's raw prompt and
-real prompts say "long or short on NVDA", not "NVDA.US" (#198):
-
-* only 2–5 uppercase letters on word boundaries (never lowercase,
-  never single letters — too collision-prone);
-* a stopword list drops common finance/English acronyms (``ETF``,
-  ``CEO``, ``GDP``, ``USD``, bare crypto symbols, …);
-* text already matched by a suffixed pattern is blanked first, so
-  ``BTC-USDT`` never leaks a bogus ``BTC.US``;
-* promotions sort *after* explicit symbols, so explicit symbols win
-  the ``DEFAULT_MAX_SYMBOLS`` cap;
-* the per-symbol fetch remains the final validator — a promoted token
-  that is not a real Yahoo ticker returns no data and is dropped.
-
-A residual risk stays by design: an all-caps non-ticker word that
-collides with a real listed product (e.g. ``MOAT``) grounds an
-irrelevant table. That costs prompt budget, not correctness — workers
-are told to cite only symbols they analyze.
-* It does not refresh data mid-run. The block is a snapshot taken once
-  when the background run starts; long-running swarms will see stale data after
-  many minutes, but that is still strictly better than training-data
-  prices from a year ago.
+Recognize explicit listings, contracts and pairs in the task, and bare equity
+tickers only in a target/ticker context. Fetch a frozen recent OHLCV window
+through the same per-symbol fallback chain as the agent's market-data tool.
+Ambiguous prose and missing data do not establish a tradable instrument.
 """
 
 from __future__ import annotations
 
 import logging
 import math
-import os
 import re
 from datetime import date, timedelta
 from typing import Iterable
 
 from src.config.accessor import get_env_config
+from src.swarm.market_evidence import verified_source
 
 logger = logging.getLogger(__name__)
 
 
-def _is_finite(value: float) -> bool:
+def _is_finite(value: object) -> bool:
     """Return True when *value* is a finite number (not NaN, not inf)."""
     return isinstance(value, (int, float)) and math.isfinite(value)
 
@@ -81,19 +39,21 @@ PROMPT_TABLE_TAIL = 5
 
 # Symbol patterns understood by the bundled loaders. Anchored on word
 # boundaries so substrings of longer text don't trigger.
-_SYMBOL_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"\b[A-Z]{1,5}\.US\b"),
-    re.compile(r"\b\d{3,5}\.HK\b"),
-    re.compile(r"\b\d{6}\.(?:SZ|SH|BJ)\b"),
-    re.compile(r"\b[A-Z0-9&.-]+\.(?:TO|V)\b"),
-    re.compile(r"\b[A-Z]{2,6}-USDT\b"),
+_EXPLICIT_SYMBOL = re.compile(
+    r"(?<![a-zA-Z0-9_./=-])(?:"
+    r"\^[A-Z0-9][A-Z0-9.-]*[A-Z0-9]|[A-Z0-9]+=[FX]|"
+    r"[A-Z0-9&-]+(?:\.[A-Z0-9&-]+)*\.[A-Z]{1,3}|"
+    r"[A-Z0-9]{2,15}[-/](?:USDT|USDC|USD|BTC|ETH)|[A-Z]{3}/[A-Z]{3}"
+    r")(?![a-zA-Z0-9_]|\.[a-zA-Z0-9])"
 )
 
-# Bare-ticker promotion: 2–5 uppercase letters. Single letters (A, F, T …)
-# collide with ordinary prose far too often to be worth grounding. The
-# lookarounds reject dotted compounds on either side (FOO.USDA promotes
-# neither FOO nor USDA) while still matching a sentence-ending "NVDA.".
-_BARE_US_TICKER_PATTERN = re.compile(r"(?<![\w.])[A-Z]{2,5}(?!\w)(?!\.\w)")
+_BARE_US_TICKER_PATTERN = re.compile(r"(?<![a-zA-Z0-9_./=-])[A-Z]{2,5}(?![a-zA-Z0-9_=/-]|\.[a-zA-Z0-9])")
+_TICKER_CONTEXT = re.compile(
+    r"(?:\$|\b(?:ticker|symbol|stock|shares of|long(?: on)?|short(?: on)?|"
+    r"analy[sz]e|research|evaluate|versus|vs\.?)\s*[:=]?\s*|"
+    r"(?:股票代码|美股|个股|做多|做空)\s*)$", re.I,
+)
+
 
 # All-caps tokens that show up in finance prompts but must never be promoted
 # to a .US symbol — either not tickers at all, or colliding with unrelated
@@ -114,7 +74,8 @@ _BARE_TICKER_STOPWORDS = frozenset({
     # currencies / crypto traded under other loaders
     "USD", "EUR", "JPY", "GBP", "CNY", "CNH", "RMB", "KRW", "INR", "AUD",
     "CAD", "CHF", "FX", "BTC", "ETH", "SOL", "XRP", "BNB", "ADA", "DOGE",
-    "USDT", "USDC", "DEFI", "NFT", "DAO",
+    "USDT", "USDC", "DEFI", "NFT", "DAO", "XAU", "XAG", "XPT", "XPD",
+    "TIPS", "DXY", "COT", "COMEX", "CME", "CFTC", "WGC", "FRED", "CBOT", "NYMEX",
     # trading verbs / order words
     "BUY", "SELL", "HOLD", "LONG", "SHORT", "CALL", "PUT", "STOP", "LIMIT",
     "TP", "SL", "DCA",
@@ -138,15 +99,17 @@ def extract_symbols_from_user_vars(user_vars: dict[str, str]) -> list[str]:
     for value in user_vars.values():
         if not isinstance(value, str):
             continue
-        remainder = value
-        for pattern in _SYMBOL_PATTERNS:
-            for match in pattern.findall(remainder):
-                explicit.setdefault(match, None)
-            # Blank matched spans so the bare scan can't split a suffixed
-            # symbol into bogus fragments (BTC-USDT -> BTC.US).
-            remainder = pattern.sub(" ", remainder)
-        for token in _BARE_US_TICKER_PATTERN.findall(remainder):
-            if token not in _BARE_TICKER_STOPWORDS:
+        for match in _EXPLICIT_SYMBOL.finditer(value):
+            explicit.setdefault(match.group(), None)
+        # Preserve offsets when masking: the prefix is evidence of how the
+        # token was introduced in the original prompt.
+        remainder = _EXPLICIT_SYMBOL.sub(lambda m: " " * len(m.group()), value)
+        for match in _BARE_US_TICKER_PATTERN.finditer(remainder):
+            token = match.group()
+            if token in _BARE_TICKER_STOPWORDS:
+                continue
+            prefix = value[:match.start()]
+            if not prefix.strip() or _TICKER_CONTEXT.search(prefix):
                 promoted.setdefault(f"{token}.US", None)
     return list(explicit) + [s for s in promoted if s not in explicit]
 
@@ -189,40 +152,26 @@ def fetch_grounding_data(
     start_str = start.isoformat()
     end_str = end.isoformat()
 
-    # Imported lazily so unit tests of the extraction / formatting layer
-    # don't have to drag in pandas + the loader graph just to import.
-    # ``resolve_loader`` expects a *market* key (``"us_equity"`` etc.), not a
-    # raw code; ``_detect_market`` is the function ``runner.py`` already uses
-    # to dispatch the same shapes we extract here, so reusing it keeps the
-    # routing identical to the rest of the codebase.
-    from backtest.loaders.registry import resolve_loader
-    from backtest.runner import _detect_market
+    from src.market_data import fetch_market_data
 
     out: dict[str, list[dict]] = {}
+    try:
+        data = fetch_market_data(
+            codes=symbols_list, start_date=start_str, end_date=end_str,
+            source="auto", max_rows=0, include_provenance=True,
+        )
+    except Exception as exc:  # A prefetch failure must not prevent research.
+        logger.warning("grounding: market data unavailable: %s", exc)
+        return out
     for code in symbols_list:
-        try:
-            market = _detect_market(code)
-            loader = resolve_loader(market)  # already a ready-to-use instance
-            df_map = loader.fetch([code], start_str, end_str, interval="1D")
-        except Exception as exc:  # pragma: no cover — depends on network
-            logger.warning(
-                "grounding: failed to fetch %s — %s", code, exc, exc_info=False
-            )
+        provenance = data.get("_provenance", {}).get(code)
+        if not verified_source(provenance, code):
             continue
-        df = df_map.get(code)
-        if df is None or df.empty:
-            logger.info("grounding: no data returned for %s", code)
-            continue
-        rows: list[dict] = []
-        for ts, row in df.iterrows():
-            rows.append({
-                "trade_date": getattr(ts, "isoformat", lambda: str(ts))(),
-                "open": float(row.get("open", 0.0)),
-                "high": float(row.get("high", 0.0)),
-                "low": float(row.get("low", 0.0)),
-                "close": float(row.get("close", 0.0)),
-                "volume": float(row.get("volume", 0.0)),
-            })
+        rows = []
+        for row in data.get(code, []):
+            stamp = row.get("trade_date") or row.get("index")
+            if isinstance(stamp, str) and _is_finite(row.get("close")):
+                rows.append({**row, "trade_date": stamp})
         if rows:
             out[code] = rows
     return out
@@ -265,7 +214,7 @@ def format_grounding_block(grounding: dict[str, list[dict]]) -> str:
             "| --- | ---: | ---: |",
         ]
         for row in rows[-PROMPT_TABLE_TAIL:]:
-            vol = row["volume"]
+            vol = row.get("volume")
             vol_str = f"{int(vol):,}" if _is_finite(vol) else "—"
             close_str = f"{row['close']:.2f}" if _is_finite(row["close"]) else "—"
             lines.append(f"| {row['trade_date'][:10]} | {close_str} | {vol_str} |")

@@ -20,7 +20,7 @@ from typing import Any, Dict, List
 import numpy as np
 import pandas as pd
 
-from backtest.metrics import effective_bars_per_year
+from backtest.metrics import _DEGENERATE_DISPERSION_ATOL, effective_bars_per_year, period_returns
 from backtest.models import TradeRecord
 
 
@@ -32,6 +32,7 @@ def monte_carlo_test(
     initial_capital: float,
     n_simulations: int = 1000,
     seed: int = 42,
+    bars_per_year: int = 252,
 ) -> Dict[str, Any]:
     """Shuffle trade PnL order to test path significance.
 
@@ -43,6 +44,7 @@ def monte_carlo_test(
         initial_capital: Starting capital.
         n_simulations: Number of random permutations.
         seed: Random seed for reproducibility.
+        bars_per_year: Annualisation factor for the observed and shuffled paths.
 
     Returns:
         Dict with actual_sharpe, p_value_sharpe, actual_max_dd,
@@ -59,7 +61,7 @@ def monte_carlo_test(
         return {"error": "need at least 3 trades", "p_value_sharpe": 1.0}
 
     pnls = np.array([t.pnl for t in trades])
-    actual = _path_metrics(pnls, initial_capital)
+    actual = _path_metrics(pnls, initial_capital, bars_per_year)
 
     rng = np.random.default_rng(seed)
     sharpe_count = 0
@@ -74,7 +76,7 @@ def monte_carlo_test(
         shuffled = rng.permutation(pnls)
         if sim_equities is not None:
             sim_equities[i] = initial_capital + np.cumsum(shuffled)
-        sim = _path_metrics(shuffled, initial_capital)
+        sim = _path_metrics(shuffled, initial_capital, bars_per_year)
         sim_sharpes.append(sim["sharpe"])
         if sim["sharpe"] >= actual["sharpe"]:
             sharpe_count += 1
@@ -114,17 +116,16 @@ def monte_carlo_test(
     return result
 
 
-def _path_metrics(pnls: np.ndarray, initial_capital: float) -> Dict[str, float]:
+def _path_metrics(pnls: np.ndarray, initial_capital: float, bars_per_year: int = 252) -> Dict[str, float]:
     """Compute Sharpe and max drawdown from a PnL sequence."""
-    equity = initial_capital + np.cumsum(pnls)
+    equity = np.r_[initial_capital, initial_capital + np.cumsum(pnls)]
     if len(equity) > 1:
         prev = equity[:-1]
         diff = np.diff(equity)
         returns = np.where(prev != 0, diff / np.where(prev != 0, prev, 1.0), 0.0)
     else:
         returns = np.array([0.0])
-    std = returns.std()
-    sharpe = float(returns.mean() / (std + 1e-10) * np.sqrt(252))
+    sharpe = _sharpe(returns, bars_per_year)
     peak = np.maximum.accumulate(equity)
     dd = (equity - peak) / np.where(peak > 0, peak, 1.0)
     max_dd = float(dd.min())
@@ -140,6 +141,7 @@ def bootstrap_sharpe_ci(
     confidence: float = 0.95,
     bars_per_year: int = 252,
     seed: int = 42,
+    initial_capital: float | None = None,
 ) -> Dict[str, Any]:
     """Resample daily returns to estimate Sharpe confidence interval.
 
@@ -149,6 +151,7 @@ def bootstrap_sharpe_ci(
         confidence: Confidence level (e.g. 0.95 for 95% CI).
         bars_per_year: Annualisation factor.
         seed: Random seed.
+        initial_capital: When supplied, include the return on the first equity bar.
 
     Returns:
         Dict with observed_sharpe, ci_lower, ci_upper, median_sharpe,
@@ -166,7 +169,11 @@ def bootstrap_sharpe_ci(
     if isinstance(seed, bool) or not isinstance(seed, Integral) or seed < 0:
         return {"error": f"seed must be >= 0, got {seed}"}
 
-    returns = equity_curve.pct_change().replace([np.inf, -np.inf], 0.0).dropna().values
+    series = (
+        equity_curve.pct_change(fill_method=None) if initial_capital is None
+        else period_returns(equity_curve, initial_capital)
+    )
+    returns = series.replace([np.inf, -np.inf], 0.0).dropna().values
     if len(returns) < 5:
         return {"error": "need at least 5 return observations"}
 
@@ -200,7 +207,9 @@ def bootstrap_sharpe_ci(
 
 def _sharpe(returns: np.ndarray, bars_per_year: int = 252) -> float:
     std = returns.std()
-    return float(returns.mean() / (std + 1e-10) * np.sqrt(bars_per_year))
+    if std <= _DEGENERATE_DISPERSION_ATOL:
+        return 0.0
+    return float(returns.mean() / std * np.sqrt(bars_per_year))
 
 
 # ─── Walk-Forward Analysis ───
@@ -330,6 +339,7 @@ def run_validation(
             initial_capital,
             n_simulations=mc_cfg.get("n_simulations", 1000),
             seed=mc_cfg.get("seed", 42),
+            bars_per_year=bars_per_year,
         )
 
     if "bootstrap" in v_cfg:
@@ -340,6 +350,7 @@ def run_validation(
             n_bootstrap=bs_cfg.get("n_bootstrap", 1000),
             confidence=bs_cfg.get("confidence", 0.95),
             seed=bs_cfg.get("seed", 42),
+            initial_capital=initial_capital,
         )
 
     if "walk_forward" in v_cfg:
@@ -488,7 +499,7 @@ def main(run_dir: Path) -> Dict[str, Any]:
 
     results = {
         "monte_carlo": monte_carlo_test(trades, initial_capital),
-        "bootstrap": bootstrap_sharpe_ci(equity),
+        "bootstrap": bootstrap_sharpe_ci(equity, initial_capital=initial_capital),
         "walk_forward": walk_forward_analysis(equity, trades),
     }
 

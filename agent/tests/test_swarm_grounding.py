@@ -124,16 +124,6 @@ def test_extract_does_not_match_substrings_inside_words() -> None:
 # fetch_grounding_data — monkeypatched loader
 # --------------------------------------------------------------------------- #
 
-class _StubLoader:
-    """Mimics enough of the loader contract for grounding.fetch."""
-
-    def __init__(self, frame: pd.DataFrame) -> None:
-        self._frame = frame
-
-    def fetch(self, codes, start_date, end_date, *, interval="1D"):
-        return {code: self._frame for code in codes}
-
-
 def _three_bar_frame() -> pd.DataFrame:
     idx = pd.to_datetime(["2026-05-06", "2026-05-07", "2026-05-08"])
     return pd.DataFrame(
@@ -149,25 +139,27 @@ def _three_bar_frame() -> pd.DataFrame:
 
 
 def test_fetch_returns_normalized_bars(monkeypatch) -> None:
-    """Real call path: ``_detect_market(code)`` → ``resolve_loader(market)``
-    returns a ready loader instance. The stub mirrors that contract so a
-    regression that drops or rewrites the dispatch shows up here.
-    """
-    frame = _three_bar_frame()
-    import backtest.loaders.registry as reg
-    captured_markets: list[str] = []
+    """Prefetches use the same per-symbol routing and provenance as direct reads."""
+    import src.market_data as market_data
 
-    def _fake_resolve(market: str):
-        captured_markets.append(market)
-        return _StubLoader(frame)
+    calls = []
 
-    monkeypatch.setattr(reg, "resolve_loader", _fake_resolve)
+    def fetch(**kwargs):
+        calls.append(kwargs)
+        records = [
+            {"trade_date": idx.isoformat(), **row.to_dict()}
+            for idx, row in _three_bar_frame().iterrows()
+        ]
+        return {
+            "NVDA.US": records,
+            "_provenance": {"NVDA.US": {"source": "yahoo"}},
+        }
 
+    monkeypatch.setattr(market_data, "fetch_market_data", fetch)
     bars = grounding.fetch_grounding_data(["NVDA.US"], today=date(2026, 5, 9))
-
-    # ``NVDA.US`` must dispatch through the us_equity branch — guards
-    # against a regression where the code is passed as the market key.
-    assert captured_markets == ["us_equity"]
+    assert calls == [{"codes": ["NVDA.US"], "start_date": "2026-04-09",
+                      "end_date": "2026-05-09", "source": "auto",
+                      "max_rows": 0, "include_provenance": True}]
     assert "NVDA.US" in bars
     rows = bars["NVDA.US"]
     assert len(rows) == 3
@@ -176,11 +168,8 @@ def test_fetch_returns_normalized_bars(monkeypatch) -> None:
 
 
 def test_fetch_skips_symbols_with_no_data(monkeypatch) -> None:
-    import backtest.loaders.registry as reg
-    monkeypatch.setattr(
-        reg, "resolve_loader",
-        lambda market: _StubLoader(pd.DataFrame()),  # empty frame
-    )
+    import src.market_data as market_data
+    monkeypatch.setattr(market_data, "fetch_market_data", lambda **kwargs: {"_unresolved": ["NOPE.US"]})
 
     bars = grounding.fetch_grounding_data(["NOPE.US"])
     assert bars == {}
@@ -330,3 +319,30 @@ def test_runtime_threads_grounding_block_into_layer_workers(tmp_path, monkeypatc
 
     assert results[task.id].summary == "done"
     assert seen == ["GROUNDING"]
+
+def test_prefetch_reads_explicit_native_identifiers_without_guessing_macro_acronyms():
+    prompt = "评估人民币计价与国际市场。COMEX 黄金 GC=F、原油 CL=F，与 ^TNX、DX-Y.NYB、SAP.DE、XAU/USD 比较；检查 TIPS、FRED、COT 和其他指标 XYZ。"
+    symbols = grounding.extract_symbols_from_user_vars({"target": prompt})
+    assert symbols == ["GC=F", "CL=F", "^TNX", "DX-Y.NYB", "SAP.DE", "XAU/USD"]
+
+
+@pytest.mark.parametrize(("prompt", "expected"), [
+    ("黄金、白银期货、人民币计价", "commodities"),
+    ("比较以人民币计价的原油和铜", "commodities"),
+    ("评估现有组合对未上市基础设施的敞口", "unspecified"),
+    ("比特币市场", "crypto"),
+    ("港股以人民币结算", "Hong Kong"),
+    ("A股与比特币", "A-shares / crypto"),
+    ("Evaluate ES=F", "futures"),
+])
+def test_market_variables_distinguish_currency_from_asset_class(prompt, expected):
+    from src.tools.swarm_tool import _extract_market
+
+    assert _extract_market(prompt) == expected
+
+
+def test_specialist_presets_retain_the_requested_asset():
+    from src.tools.swarm_tool import _build_variables
+
+    assert _build_variables("commodity_research_team", "研究铁矿石")["commodity"] == "研究铁矿石"
+    assert _build_variables("crypto_research_lab", "研究 ADA")["target"] == "研究 ADA"

@@ -85,7 +85,9 @@ class MarketDataTool(BaseTool):
                 "items": {"type": "string"},
                 "description": (
                     'Symbols such as ["AAPL.US"], ["700.HK"], ["TD.TO"], '
-                    '["PNG.V"], or ["BTC-USDT"].'
+                    '["PNG.V"], ["BTC-USDT"], or provider-native symbols such '
+                    'as "^GSPC", "DX-Y.NYB", and "CL=F". Keep explicit '
+                    'provider identifiers intact; do not append ".US" to them.'
                 ),
             },
             "start_date": {

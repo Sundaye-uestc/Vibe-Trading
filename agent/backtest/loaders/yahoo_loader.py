@@ -26,8 +26,10 @@ import pandas as pd
 from backtest.loaders import yahoo_client
 from backtest.loaders.base import (
     cached_loader_fetch,
+    infinite_price_mask,
     is_lse_symbol,
     normalize_lse_quote_currency,
+    resample_four_hour_bars,
     validate_date_range,
 )
 from backtest.loaders.registry import register
@@ -36,13 +38,12 @@ logger = logging.getLogger(__name__)
 
 _OHLCV_COLUMNS = ("open", "high", "low", "close", "volume")
 
-# Project interval -> Yahoo chart interval. Daily is the only granularity this
-# loader exposes for equities; anything else falls back to lowercasing so an
-# explicit ``5m``/``1h`` still reaches Yahoo unchanged.
+# Project interval -> Yahoo chart interval. Unmapped spellings such as 5m
+# reach the provider unchanged apart from case.
 _INTERVAL_MAP = {
     "1D": "1d",
     "1H": "1h",
-    # Yahoo chart has no 4h bar; match yfinance's 4H → 1h approximation.
+    # Yahoo offers hourly bars; aggregate them after cache retrieval.
     "4H": "1h",
     "1W": "1wk",
     "1M": "1mo",
@@ -60,14 +61,9 @@ def _is_supported(code: str) -> bool:
     (#1206).
     """
     upper = code.strip().upper()
-    if upper.startswith("^"):
+    if upper.startswith("^") or yahoo_client.is_native_listing(upper):
         return True
-    return upper.endswith(
-        (
-            ".US", ".HK", ".NS", ".BO", ".KS", ".KQ", ".TO", ".V", ".VN",
-            ".L", "=F", "=X",
-        )
-    )
+    return upper.removesuffix(".US").endswith(("=F", "=X")) or (upper.isascii() and upper.isalpha() and len(upper) <= 5)
 
 
 def _to_yahoo_interval(interval: str) -> str:
@@ -251,7 +247,16 @@ class DataLoader:
                         code, start_date, end_date, interval
                     ),
                 )
-                if df is not None and not df.empty:
+                if df is None or df.empty:
+                    continue
+                invalid = infinite_price_mask(df)
+                if invalid.any():
+                    logger.warning("yahoo: dropping %d infinite price bar(s) for %s", invalid.sum(), code)
+                    df = df.loc[~invalid]
+                # Older 4H cache entries also contain provider-native hourly bars.
+                if str(interval).strip().upper() == "4H" and not df.empty:
+                    df = resample_four_hour_bars(df)
+                if not df.empty:
                     result[code] = df
             except Exception as exc:
                 logger.warning("yahoo failed for %s: %s", code, exc)

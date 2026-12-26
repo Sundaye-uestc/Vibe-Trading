@@ -14,6 +14,7 @@ from backtest.loaders.base import (
     loader_cache_get,
     loader_cache_put,
     normalize_lse_quote_currency,
+    resample_four_hour_bars,
     validate_date_range,
     validate_ohlc,
 )
@@ -233,17 +234,7 @@ def _normalize_frame(frame: pd.DataFrame, requested_interval: str) -> pd.DataFra
     # ``_to_yfinance_interval`` but skip this resample, silently returning
     # native 1h bars mislabeled as 4H.
     if str(requested_interval).strip().upper() == "4H" and not normalized.empty:
-        normalized = normalized.resample("4h").agg(
-            {
-                "open": "first",
-                "high": "max",
-                "low": "min",
-                "close": "last",
-                "volume": "sum",
-            }
-        )
-        normalized = normalized.dropna(subset=["open", "high", "low", "close"])
-        normalized.index.name = "trade_date"
+        normalized = resample_four_hour_bars(normalized)
 
     return normalized
 

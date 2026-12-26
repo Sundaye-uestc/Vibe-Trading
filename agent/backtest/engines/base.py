@@ -43,6 +43,7 @@ from backtest.metrics import (
     by_symbol_stats,
     calc_fill_turnover_series,
     calc_metrics,
+    period_returns,
 )
 from backtest.models import EquitySnapshot, FillRecord, Position, TradeRecord
 from backtest.rebalance_mask import (
@@ -2192,7 +2193,7 @@ class BaseEngine(ABC):
             df.to_csv(out / f"ohlcv_{code}.csv")
 
         # Equity curve
-        port_ret = equity_series.pct_change().fillna(0.0)
+        port_ret = period_returns(equity_series, self.initial_capital).fillna(0.0)
         peak = equity_series.cummax()
         dd = (equity_series - peak) / peak.replace(0, 1)
         eq_df = pd.DataFrame({

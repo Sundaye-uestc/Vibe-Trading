@@ -13,6 +13,9 @@ import pandas as pd
 
 from backtest.models import FillRecord, TradeRecord
 
+# Constant compounded returns can still differ at floating-point precision.
+_DEGENERATE_DISPERSION_ATOL = 1e-12
+
 # ─── Annualisation factor mapping ───
 
 # mootdx (A-share) and futu (HK + A-share) are equity sources, so they mirror
@@ -512,6 +515,14 @@ def calc_fill_turnover_series(
     return (traded_margin / denominator).replace([np.inf, -np.inf], np.nan).fillna(0.0)
 
 
+def period_returns(equity_curve: pd.Series, initial_cash: float) -> pd.Series:
+    """Per-bar returns, including P&L from initial cash to the first equity mark."""
+    returns = equity_curve.pct_change(fill_method=None)
+    if len(returns) and np.isfinite(initial_cash) and initial_cash > 0:
+        returns.iloc[0] = equity_curve.iloc[0] / float(initial_cash) - 1.0
+    return returns
+
+
 def calc_metrics(
     equity_curve: pd.Series,
     trades: List[TradeRecord],
@@ -549,7 +560,7 @@ def calc_metrics(
     else:
         bpy = bars_per_year
 
-    port_ret = equity_curve.pct_change().fillna(0.0)
+    port_ret = period_returns(equity_curve, initial_cash).fillna(0.0)
     # Equity that touches zero then recovers (100 → 0 → 50) yields non-finite
     # pct_change values; options metrics already skip risk ratios in that case.
     returns_finite = bool(np.isfinite(port_ret.to_numpy(dtype=float, copy=False)).all())
@@ -576,8 +587,8 @@ def calc_metrics(
     # Guard the small sample the same way ``downside_std`` is guarded below.
     vol = float(port_ret.std()) if len(port_ret) > 1 and returns_finite else 0.0
     sharpe = (
-        float(port_ret.mean() / (vol + 1e-10) * np.sqrt(bpy))
-        if returns_finite
+        float(port_ret.mean() / vol * np.sqrt(bpy))
+        if vol > _DEGENERATE_DISPERSION_ATOL
         else 0.0
     )
     if not np.isfinite(sharpe):
@@ -633,8 +644,8 @@ def calc_metrics(
         # information ratio stays finite for a single-observation series.
         active_std = float(active_ret.std()) if len(active_ret) > 1 and returns_finite else 0.0
         ir = (
-            float(active_ret.mean() / (active_std + 1e-10) * np.sqrt(bpy))
-            if returns_finite
+            float(active_ret.mean() / active_std * np.sqrt(bpy))
+            if active_std > _DEGENERATE_DISPERSION_ATOL
             else 0.0
         )
         if not np.isfinite(ir):

@@ -1,32 +1,30 @@
 """Read-only tool: FRED macroeconomic time series (St. Louis Fed).
 
-The Federal Reserve Bank of St. Louis publishes hundreds of thousands of
-economic time series — CPI, unemployment, GDP, federal funds rate, Treasury
-yields, money supply and the like — through its FRED REST API. Each series is
-addressed by a short uppercase ``series_id`` (e.g. ``CPIAUCSL`` for headline
-CPI, ``UNRATE`` for the unemployment rate, ``DGS10`` for the 10-year Treasury
-yield).
-
-This tool fetches the observations of a single series over an optional date
-window and returns them as a normalized envelope. The FRED API requires a free
-``api_key``; the tool reads it from the ``FRED_API_KEY`` environment variable
-and is silently excluded from the registry when that key is absent, so the
-agent never sees a tool it cannot call. Every outbound GET routes through the
-project's IP-throttled HTTP layer under the ``fred`` host bucket so the API is
-never hit un-throttled.
+Uses the official public graph CSV for keyless calls and the existing FRED
+REST API when an operator has configured a key. Observation dates and
+publication timestamps have different meanings in macroeconomic data.
 """
 
 from __future__ import annotations
 
+import csv
+from datetime import date, datetime, timezone
+from html import unescape
+from io import StringIO
 import json
-import logging
+import math
+import re
 from typing import Any
 
-from backtest.loaders._http import resolve_min_interval, throttled_get_json
+from requests import HTTPError
+from requests.utils import default_user_agent
+
+from backtest.loaders._http import resolve_min_interval, throttled_get, throttled_get_json
 from src.agent.tools import BaseTool
 from src.config.accessor import get_env_config
 
-logger = logging.getLogger(__name__)
+_CSV_URL = "https://fred.stlouisfed.org/graph/fredgraph.csv"
+_SERIES_PAGE = "https://fred.stlouisfed.org/series/"
 
 # FRED series-observations endpoint. The response carries an ``observations``
 # array of ``{date, value}`` records (value is a string; "." marks a gap).
@@ -54,8 +52,10 @@ class FredMacroTool(BaseTool):
         "Fetch a FRED macroeconomic time series from the St. Louis Fed: dated "
         "observations of indicators such as CPI (CPIAUCSL), unemployment "
         "(UNRATE), real GDP (GDPC1), the federal funds rate (FEDFUNDS), or the "
-        "10-year Treasury yield (DGS10). Markets: US / global macroeconomic "
-        "data. Requires a free FRED API key (FRED_API_KEY). "
+        "10-year nominal Treasury yield (DGS10), 10-year real yield (DFII10), "
+        "10-year breakeven inflation (T10YIE), and the Fed broad trade-weighted dollar index "
+        "(DTWEXBGS, distinct from ICE DXY). Public observations, no API key needed. "
+        "Dates refer to the observation period; the data are the current published vintage. "
         'Example: {"series_id": "CPIAUCSL", "start_date": "2020-01-01", '
         '"end_date": "2024-12-31"}.'
     )
@@ -95,86 +95,122 @@ class FredMacroTool(BaseTool):
         "required": ["series_id"],
     }
 
-    @classmethod
-    def check_available(cls) -> bool:
-        """Available only when a FRED API key is configured.
-
-        Returns:
-            ``True`` when ``FRED_API_KEY`` is set in the environment, otherwise
-            ``False`` so the tool is silently excluded from the registry.
-        """
-        return bool(get_env_config().data.fred_api_key)
-
     def execute(self, **kwargs: Any) -> str:
-        """Fetch one FRED series and return a JSON envelope.
+        raw_id = kwargs.get("series_id")
+        series_id = raw_id.strip().upper() if isinstance(raw_id, str) else ""
+        if not re.fullmatch(r"[A-Z0-9][A-Z0-9_.-]{0,79}", series_id):
+            return _error("A valid FRED series_id is required (one series per call).")
+        start = _clean_date(kwargs.get("start_date"))
+        end = _clean_date(kwargs.get("end_date"))
+        if ((kwargs.get("start_date") and not start) or (kwargs.get("end_date") and not end)
+                or (start and end and start > end)):
+            return _error("Invalid observation window: use ISO dates with start_date <= end_date.")
 
-        Args:
-            **kwargs: ``series_id`` (required FRED code), optional ``start_date``
-                / ``end_date`` (inclusive YYYY-MM-DD bounds) and optional
-                ``limit`` (observation count cap).
-
-        Returns:
-            A JSON string envelope. On success:
-            ``{"ok": true, "market": "US", "source": "fred",
-            "data": {"series_id", "observations": [{"date", "value"}, ...],
-            "count"}}``. On failure: ``{"ok": false, "error": str}``.
-        """
-        api_key = get_env_config().data.fred_api_key or None
-        if not api_key:
-            return _error("FRED_API_KEY is not configured")
-
-        series_id = kwargs.get("series_id")
-        if not isinstance(series_id, str) or not series_id.strip():
-            return _error("'series_id' is required and must be a non-empty string")
-        series_id = series_id.strip().upper()
-
-        params: dict[str, str] = {
-            "series_id": series_id,
-            "api_key": api_key,
-            "file_type": "json",
+        api_key = get_env_config().data.fred_api_key
+        http_options = {
+            "host_key": _FRED_HOST_KEY,
+            "headers": {"User-Agent": default_user_agent()},
+            "min_interval": resolve_min_interval(_FRED_MIN_INTERVAL_ENV, _FRED_DEFAULT_MIN_INTERVAL),
+            "timeout": _FRED_TIMEOUT_S,
         }
-        start_date = _clean_date(kwargs.get("start_date"))
-        if start_date is not None:
-            params["observation_start"] = start_date
-        end_date = _clean_date(kwargs.get("end_date"))
-        if end_date is not None:
-            params["observation_end"] = end_date
-
+        transport = "rest" if api_key else "graph_csv"
+        rejected_status = None
         try:
-            payload = throttled_get_json(
-                _OBSERVATIONS_URL,
-                host_key=_FRED_HOST_KEY,
-                min_interval=resolve_min_interval(
-                    _FRED_MIN_INTERVAL_ENV, _FRED_DEFAULT_MIN_INTERVAL
-                ),
-                params=params,
-                timeout=_FRED_TIMEOUT_S,
-            )
-        except Exception as exc:  # noqa: BLE001 - surface any fetch failure as envelope
-            return _error(f"fred observations request failed: {exc}")
+            if api_key:
+                params = {"series_id": series_id, "api_key": api_key, "file_type": "json"}
+                if start:
+                    params["observation_start"] = start
+                if end:
+                    params["observation_end"] = end
+                try:
+                    payload = throttled_get_json(_OBSERVATIONS_URL, params=params, **http_options)
+                    observations = _parse_observations(payload)
+                except HTTPError as exc:
+                    rejected_status = getattr(exc.response, "status_code", None)
+                    # FRED returns 400 for invalid API keys. Use the same
+                    # public series/window and never forward the rejected key.
+                    if rejected_status not in {400, 401, 403}:
+                        raise
+                    transport = "graph_csv"
+            if transport == "graph_csv":
+                observations = _csv_observations(series_id, start, end, http_options)
+                if observations is None:
+                    return _error(f"FRED CSV did not identify the requested series '{series_id}'.")
+        except Exception as exc:
+            # Library exceptions can contain credential-bearing URLs.
+            status = getattr(getattr(exc, "response", None), "status_code", None)
+            detail = f"HTTP {status}" if status else type(exc).__name__
+            if rejected_status in {400, 401, 403}:
+                detail = f"REST returned HTTP {rejected_status}; public CSV: {detail}"
+            return _error(f"fred observations request failed for {series_id}: {detail}")
 
-        observations = _parse_observations(payload)
-        if not observations:
-            return _error(f"no observations found for series '{series_id}'")
+        observations = sorted((row for row in observations
+                               if (not start or row["date"] >= start) and (not end or row["date"] <= end)),
+                              key=lambda row: row["date"])
+        # A trailing holiday or pending release must not displace the latest
+        # measured value when a caller asks for limit=1.
+        latest_missing_date = observations[-1]["date"] if observations and observations[-1]["value"] is None else None
+        while observations and observations[-1]["value"] is None:
+            observations.pop()
+        capped = observations[-_clamp_limit(kwargs.get("limit", _DEFAULT_LIMIT)):]
+        if not capped:
+            return _error(f"no observations found for series '{series_id}' in this window")
 
-        limit = _clamp_limit(kwargs.get("limit", _DEFAULT_LIMIT))
-        # Keep the most recent observations when the cap is exceeded; FRED serves
-        # oldest-first, so the tail holds the newest records.
-        capped = observations[-limit:]
+        page_url = _SERIES_PAGE + series_id
+        metadata = _series_metadata(page_url, http_options)
+        return json.dumps({
+            "ok": True, "market": "US", "source": "fred", "source_url": page_url,
+            "transport": transport, "retrieved_at": datetime.now(timezone.utc).isoformat(),
+            **({"fallback_from": f"rest_http_{rejected_status}"} if rejected_status else {}),
+            "data": {"series_id": series_id, **metadata, "count": len(capped), "observations": capped,
+                     "latest_missing_date": latest_missing_date,
+                     "scope": "Current published vintage; dates denote observation periods.",
+                     "date_basis": "Observation period; current published vintage, subject to revisions. "
+                                   "Historical release dates are not supplied."},
+        }, ensure_ascii=False)
 
-        return json.dumps(
-            {
-                "ok": True,
-                "market": "US",
-                "source": "fred",
-                "data": {
-                    "series_id": series_id,
-                    "observations": capped,
-                    "count": len(capped),
-                },
-            },
-            ensure_ascii=False,
-        )
+
+def _csv_observations(series_id: str, start: str | None, end: str | None, http_options: dict) -> list[dict] | None:
+    params = {"id": series_id}
+    if start:
+        params["cosd"] = start
+    if end:
+        params["coed"] = end
+    response = throttled_get(_CSV_URL, params=params, **http_options)
+    response.raise_for_status()
+    rows = csv.DictReader(StringIO(response.text.lstrip("\ufeff")))
+    if rows.fieldnames not in (["observation_date", series_id], ["DATE", series_id]):
+        return None
+    date_key = rows.fieldnames[0]
+    return [
+        record for row in rows
+        if (record := _normalize_observation({"date": row.get(date_key), "value": row.get(series_id)}))
+    ]
+
+
+def _series_metadata(page_url: str, http_options: dict) -> dict:
+    """The public series page identifies units and frequency absent from graph CSV."""
+    metadata = dict.fromkeys(("title", "unit", "frequency", "series_updated_at"))
+    try:
+        response = throttled_get(page_url, **http_options)
+        response.raise_for_status()
+        page = response.text
+    except Exception:
+        return metadata
+    canonical = re.search(r'<meta property="og:url" content="([^"]+)"', page)
+    if not canonical or unescape(canonical[1]) != page_url:
+        return metadata
+    patterns = {
+        "title": r'<meta property="og:title" content="([^"]+)"',
+        "unit": r'class="series-meta-value-units">\s*([^<]+?)\s*</span>',
+        "frequency": r'class="series-meta-value-frequency">\s*([^<]+?)\s*</span>',
+        "series_updated_at": r'Updated:\s*<span title="([^"]+)"',
+    }
+    for field, pattern in patterns.items():
+        match = re.search(pattern, page)
+        if match:
+            metadata[field] = unescape(match[1].strip())
+    return metadata
 
 
 def _parse_observations(payload: Any) -> list[dict]:
@@ -235,9 +271,12 @@ def _clamp_limit(value: Any) -> int:
 
 def _clean_date(value: Any) -> str | None:
     """Trim a date cell to its ``YYYY-MM-DD`` form, or ``None`` when absent/blank."""
-    if not isinstance(value, str) or not value.strip():
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value.strip()):
         return None
-    return value.strip().split(" ", 1)[0]
+    try:
+        return date.fromisoformat(value.strip()).isoformat()
+    except ValueError:
+        return None
 
 
 def _to_number(value: Any) -> float | None:
@@ -246,11 +285,12 @@ def _to_number(value: Any) -> float | None:
     FRED encodes a missing reading as the string ``"."``; that and any other
     non-numeric cell map to ``None`` so downstream consumers see an explicit gap.
     """
-    if value is None or value == "" or value == _MISSING_VALUE:
+    if value is None or isinstance(value, bool) or value == "" or value == _MISSING_VALUE:
         return None
     try:
-        return float(value)
-    except (TypeError, ValueError):
+        number = float(value)
+        return number if math.isfinite(number) else None
+    except (TypeError, ValueError, OverflowError):
         return None
 
 

@@ -388,8 +388,7 @@ class TestPlaybookData:
     def test_key_gated_tools_are_covered_by_the_unavailable_tool_clause(self) -> None:
         """Some preferred tools are absent unless a key is configured.
 
-        ``get_macro_series`` needs ``FRED_API_KEY`` and ``iwencai_search`` needs
-        ``VIBE_TRADING_IWENCAI_KEY``; ``build_registry`` drops them via
+        The iwencai_search tool needs VIBE_TRADING_IWENCAI_KEY. It is hidden by
         ``check_available()`` otherwise. The prompt must therefore tell the agent
         what to do when a preferred tool is missing, or the gap-filling ban has a
         hole exactly where the data is hardest to get.

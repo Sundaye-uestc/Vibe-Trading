@@ -157,3 +157,71 @@ def test_repair_feedback_identifies_both_a_measurement_and_its_quantified_effect
     assert issue["rejected_phrases"] == ["一个百分点", "双位数百分比"]
     prompt = book.correction_prompt(result, interpretation_only=True)
     assert '["一个百分点", "双位数百分比"]' in prompt
+
+
+def test_offloaded_team_result_keeps_public_coverage_in_model_view_and_rendered_answer(tmp_path):
+    from src.tools.fred_macro_tool import FredMacroTool
+    from src.swarm.market_evidence import SwarmMarketEvidence
+
+    c = SwarmMarketEvidence()
+    payload = {"ok": True, "source": "fred", "source_url": "https://fred.stlouisfed.org/series/INDPRO",
+               "data": {"series_id": "INDPRO", "title": "Industrial production", "unit": "Index",
+                        "frequency": "monthly", "observations": [{"date": "2025-07-01", "value": 109}]}}
+    c.capture_public("swarm-fixture", "economist", "survey", "read1", FredMacroTool(),
+                     {"series_id": "INDPRO"}, json.dumps(payload))
+    result = {**REPORT, "market_evidence": c.snapshot("swarm-fixture"),
+              "final_report": REPORT["final_report"] + " Long tail of full report." * 1000,
+              "tasks": [{"id": "survey", "agent_id": "economist", "status": "completed"}]}
+    registry = ToolRegistry()
+    registry.register(ResultTool("run_swarm", result))
+    registry.register(ResultTool("get_market_data", BARS))
+    model = CommitteeLLM()
+    agent = AgentLoop(registry=registry, llm=model, memory=WorkspaceMemory(run_dir=str(tmp_path)), max_iterations=6)
+    final = agent.run(QUESTION)
+    report_message = next(m for m in model.requests[1] if m.get("role") == "tool")
+    row, = json.loads(report_message["content"])["observation_inventory"]
+    assert (row["series_id"], row["date"], row["value"]) == ("INDPRO", "2025-07-01", 109)
+    assert final["status"] == "success"
+    assert "INDPRO" in final["content"] and payload["source_url"] in final["content"]
+
+
+@pytest.mark.parametrize("sentence", [
+    "美元继续走强，或者购金需求明显下降；任一成立即论点降级。",
+    "这几项退出条件中，只要其一成立，团队便重新评估。",
+    "若先前列出的风险之一成立，委员会将重新评估需求。",
+    "只有这些前提逐一成立，委员会才会提高置信度。",
+])
+def test_chinese_conditions_do_not_assert_a_tenths_fraction(tmp_path, sentence):
+    book = GroundingLedger(run_dir=tmp_path, user_message=QUESTION)
+    ingest(book)
+    checked = book.validate_final_answer(sentence, interpretation_only=True)
+    assert checked.valid, checked.issues
+    assert checked.rendered_answer.endswith(sentence)
+
+
+@pytest.mark.parametrize("sentence", [
+    "若任一成立，团队将一成仓位留给黄金，继续观察。",
+    "退出条件之一成立时，团队仍然预测一成收益率。",
+    "风险预算降一成立即平仓，委员会将重新评估。",
+])
+def test_conditional_language_does_not_exempt_a_real_fraction(tmp_path, sentence):
+    book = GroundingLedger(run_dir=tmp_path, user_message=QUESTION)
+    ingest(book)
+    checked = book.validate_final_answer(sentence, interpretation_only=True)
+    assert not checked.valid
+    issue = next(i for i in checked.issues if i.get("detail") == "quantitative_phrase")
+    assert issue["value"] == "一成"
+
+
+def test_only_observed_macro_names_and_maturities_are_qualitative_labels(tmp_path):
+    book = GroundingLedger(run_dir=tmp_path, user_message=QUESTION)
+    ingest(book)
+    book._team_inventory = [{"tool": "get_macro_series", "source": "fred", "series_id": "DFII5",
+                             "title": "Five-year real yield", "source_url": "https://fred.stlouisfed.org/series/DFII5",
+                             "date": "2026-11-24", "unit": "Percent", "value": 1.2, "field": "value"}]
+    statement = "团队已取到 DFII5，即 5 年期实际收益率，用来评估持有成本。"
+    assert book.validate_final_answer(statement, interpretation_only=True).valid
+    for invalid in ["团队已取到 7 年期实际收益率，用来评估持有成本。", "团队观察到 5 年期实际收益率为 9.9%。"]:
+        result = book.validate_final_answer(invalid, interpretation_only=True)
+        assert not result.valid
+        assert any(i["detail"] == "quantitative_phrase" for i in result.issues if i.get("detail"))

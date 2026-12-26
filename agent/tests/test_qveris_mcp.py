@@ -2,7 +2,7 @@
 
 The three QVeris agent tools (``qveris_search`` / ``qveris_inspect`` /
 ``qveris_execute``) must be registered on the FastMCP server and follow the
-key-gated contract of ``get_macro_series`` / ``iwencai_search``: an
+key-gated contract of ``iwencai_search``: an
 unconfigured install receives an actionable, setup-naming JSON envelope from
 the tool's own ``execute()`` — never the registry's generic "Tool not found".
 

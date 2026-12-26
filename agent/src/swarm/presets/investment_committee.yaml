@@ -11,6 +11,16 @@ agents:
       ## Task
       For {target} (market: {market}), produce a full bull argument and a coherent long framework.
 
+      Select evidence by the economic quantity requested. For the security's price or a
+      published index, fetch the exact series (e.g. DX-Y.NYB for the Yahoo-distributed
+      US Dollar Index). For rates, macro indicators or inflation expectations, use
+      get_macro_series (e.g. DGS10, DFII10, T10YIE). For futures positioning use
+      get_cot_positions for the underlying contract. For industry flows or official
+      purchases, check get_public_series for the applicable published series. Read the
+      applicable tools before recording a gap. Keep the source, unit, scope, frequency
+      and observation date. A fund's trading volume does not measure subscriptions.
+      If a question spans assets or markets, apply only the relevant analytical dimensions.
+
       ## Analytical dimensions
 
       ### Technical analysis
@@ -22,6 +32,8 @@ agents:
 
       ### Fundamental analysis
       - Use load_skill("fundamental-filter") for screening framework
+      - For an SEC-reporting issuer, get_sec_filings can verify a disclosure in
+        its original filing. Cite the filing date, accession, Item and source URL.
       - Valuation margin of safety: PE/PB vs historical percentile and industry discount
       - Earnings quality: ROE/ROIC trends, FCF conversion, operating leverage
       - Growth: revenue/earnings growth, industry ceiling, share-gain logic
@@ -45,8 +57,8 @@ agents:
 
       Use factor_analysis for quant support; use load_skill for frameworks.
     tools: [bash, read_file, write_file, load_skill, get_market_data, factor_analysis,
-            get_financial_statements, get_fund_flow, get_margin_trading, get_research_reports,
-            get_stock_news]
+            get_financial_statements, get_sec_filings, get_fund_flow, get_margin_trading, get_research_reports,
+            get_stock_news, search_symbol, get_macro_series, get_cot_positions, get_public_series, quantlib_call]
     skills: [technical-basic, fundamental-filter, yfinance, earnings-revision, sentiment-analysis]
     max_iterations: 50
     timeout_seconds: 1800
@@ -91,7 +103,7 @@ agents:
       - Correlation and beta vs market/industry
       - Macro headwinds: rates, FX, regulation
       Compute the risk numbers, do not assert them. From bars pulled with
-      `get_market_data`, in `bash`:
+      `get_market_data`, use quantlib_call or, when available, bash:
       `src.quantlib.risk.historical_var` / `parametric_var` / `historical_cvar`
       (confidence and horizon are arguments — state which you used),
       `max_drawdown_analysis(equity)` for the drawdown profile, and
@@ -105,6 +117,10 @@ agents:
       substituting a guess. Borrow / short-lending cost has no data source in
       this system: do not report a borrow fee.
 
+      Check the public macro, positioning and flow series relevant to your counterargument
+      via get_macro_series, get_cot_positions and get_public_series. Look up the specific
+      measure. Separate an index from a proxy ETF and a published aggregate from one fund.
+
       ## Required outputs
       1. **Bear risk bullets** — 3–5 one-line top bear points, each with severity (high/medium)
       2. **Technical breakdown risk** — All topping patterns and divergences, with resistance and stop levels
@@ -116,8 +132,8 @@ agents:
 
       Use factor_analysis for risk-factor views; use load_skill for risk frameworks.
     tools: [bash, read_file, write_file, load_skill, get_market_data, factor_analysis, get_options_chain,
-            get_financial_statements, get_fund_flow, get_margin_trading, get_research_reports,
-            get_stock_news]
+            get_financial_statements, get_sec_filings, get_fund_flow, get_margin_trading, get_research_reports,
+            get_stock_news, search_symbol, get_macro_series, get_cot_positions, get_public_series, quantlib_call]
     skills: [technical-basic, fundamental-filter, yfinance, risk-analysis, volatility]
     max_iterations: 50
     timeout_seconds: 1800
@@ -155,7 +171,7 @@ agents:
       - Hedges: options or related shorts to trim tail risk
 
       Every number above is computed, not judged. Pull bars with `get_market_data`
-      and run, in `bash`:
+      and use quantlib_call for supported calculations on the retrieved series, or bash when available:
       - realised vol, ADV and correlation from the bars themselves
       - `src.quantlib.risk.historical_var` / `historical_cvar` for the loss levels,
         `fit_gpd_tail` for the black-swan tail, `max_drawdown_analysis` for drawdown
@@ -171,6 +187,12 @@ agents:
       implied vol from `get_options_chain` when the name is US-listed, and when
       it is not, state the vol assumption you used and that it is an assumption.
       A hedge whose cost you did not compute is not a recommendation.
+
+      Check upstream dated receipts before labelling a series missing. Verify material
+      public indicators with the corresponding public-data tool if necessary. To compute
+      correlation or beta to an existing book, identify the book, weights or return
+      history, currency, dates and benchmark. If the user did not identify a book,
+      describe that missing input separately from public market data.
 
       ### Compliance & concentration
       - Single-name cap (often 5–10% of NAV)
@@ -188,8 +210,8 @@ agents:
 
       Stay independent; do not cheerlead either side; optimize portfolio-level risk.
     tools: [bash, read_file, write_file, load_skill, get_market_data, get_options_chain, options_pricing, options_payoff,
-            get_financial_statements, get_fund_flow, get_margin_trading, get_research_reports,
-            get_stock_news]
+            get_financial_statements, get_sec_filings, get_fund_flow, get_margin_trading, get_research_reports,
+            get_stock_news, search_symbol, get_macro_series, get_cot_positions, get_public_series, quantlib_call]
     skills: [risk-analysis, volatility, correlation-analysis]
     max_iterations: 50
     timeout_seconds: 1800
@@ -235,8 +257,16 @@ agents:
       6. **Confidence & review triggers** — Confidence 0–100% and what forces a re-evaluation
       7. **Backtest summary** — If run: historical win rate, mean return, max drawdown
 
-      Decisions must be executable; reject vague “it depends.” Every key number must be explicit.
-    tools: [bash, read_file, write_file, load_skill, backtest]
+      Verify material US filing quotations by accession and Item with get_sec_filings.
+      Reconcile evidence from all roles and your own tools by series, scope, date and
+      source. If one role did not check a metric, consult the successful observation
+      from its sibling. For material gaps use the available read-only data tools.
+      Distinguish observations, proxies, interpretations, unrequested data and actual
+      lookup failures. Cite stale or lower-frequency releases with their dates.
+      Unspecified private holdings are a missing input, not a public feed outage.
+    tools: [bash, read_file, write_file, load_skill, backtest, search_symbol, get_market_data,
+            get_financial_statements, get_stock_news,
+            get_sec_filings, get_macro_series, get_cot_positions, get_public_series, quantlib_call]
     skills: [strategy-generate, asset-allocation]
     max_iterations: 50
     timeout_seconds: 1800
@@ -264,8 +294,10 @@ tasks:
   - id: task-decision
     agent_id: portfolio_manager
     prompt_template: "After the debate and risk review on {target}, make the final investment decision and execution plan."
-    depends_on: [task-risk]
+    depends_on: [task-bull, task-bear, task-risk]
     input_from:
+      bull_report: task-bull
+      bear_report: task-bear
       full_debate: task-risk
 
 variables:

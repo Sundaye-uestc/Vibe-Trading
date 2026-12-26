@@ -6,14 +6,14 @@ Zero API key required for HK/US/crypto research markets (yfinance, OKX,
 AKShare are free). Trading connector tools are profile-scoped and require the
 selected connector's own local app or OAuth setup.
 
-Surfaces 83 tools: skills, research goals, strategy discovery, paper trading,
+Surfaces 85 tools: skills, research goals, strategy discovery, paper trading,
 backtest/factor/options/pattern
 analysis, market data, fundamentals & capital-flow & news & discovery
 (get_fund_flow / get_dragon_tiger / get_northbound_flow / get_southbound_flow / get_margin_trading /
 get_block_trades / get_shareholder_count / get_lockup_expiry / get_sector_info /
 get_research_reports / get_stock_news / get_sec_filings /
 get_financial_statements / get_options_chain / get_stock_profile /
-screen_market / search_symbol / get_macro_series / iwencai_search /
+screen_market / search_symbol / get_macro_series / get_cot_positions / get_public_series / iwencai_search /
 qveris_search / qveris_inspect / qveris_execute),
 institutional-research and alternative data (get_institutional_holdings /
 etf_holdings / prediction_market / research_papers), read-only finance math and
@@ -1967,8 +1967,7 @@ def get_market_data(
 #
 # Each wrapper delegates to the auto-discovered local registry, exactly like
 # factor_analysis / pattern_recognition above. The registry returns a clean
-# JSON error envelope when a key-gated tool (get_macro_series needs
-# FRED_API_KEY, iwencai_search needs VIBE_TRADING_IWENCAI_KEY, the qveris_*
+# JSON error envelope when a key-gated tool (iwencai_search needs VIBE_TRADING_IWENCAI_KEY, the qveris_*
 # tools need QVeris paid routing: QVERIS_API_KEY + paid mode) is absent — see
 # ``_execute_key_gated`` below, which honours that contract even though the
 # tool is excluded from the registry by ``check_available()``. Every tool below
@@ -1983,7 +1982,7 @@ def get_market_data(
 # answer with a generic "Tool not found". That contradicts the documented
 # contract above (a clean, env-var-named error). For these tools we therefore
 # fall through to the tool's own ``execute()`` — whose missing-key envelope
-# names the exact env var (``FRED_API_KEY`` / ``VIBE_TRADING_IWENCAI_KEY``),
+# names the exact env var (``VIBE_TRADING_IWENCAI_KEY``),
 # or the missing QVeris paid-routing setup (``QVERIS_API_KEY`` + paid mode).
 def _key_gated_tool_classes() -> dict[str, Any]:
     """Return the {tool_name: tool_class} map for key-gated MCP tools.
@@ -1994,7 +1993,6 @@ def _key_gated_tool_classes() -> dict[str, Any]:
     Returns:
         Mapping of MCP tool name to its ``BaseTool`` subclass.
     """
-    from src.tools.fred_macro_tool import FredMacroTool
     from src.tools.iwencai_tool import IWenCaiSearchTool
     from src.tools.qveris_tool import (
         QVerisExecuteTool,
@@ -2003,7 +2001,6 @@ def _key_gated_tool_classes() -> dict[str, Any]:
     )
 
     return {
-        "get_macro_series": FredMacroTool,
         "iwencai_search": IWenCaiSearchTool,
         "qveris_search": QVerisSearchTool,
         "qveris_inspect": QVerisInspectTool,
@@ -2022,7 +2019,7 @@ def _execute_key_gated(name: str, params: dict[str, Any]) -> str:
     found".
 
     Args:
-        name: MCP tool name (``get_macro_series``, ``iwencai_search``,
+        name: MCP tool name (``iwencai_search``,
             ``qveris_search``, ``qveris_inspect`` or ``qveris_execute``).
         params: Keyword arguments forwarded to the tool.
 
@@ -2260,6 +2257,8 @@ def get_sec_filings(
     metric: str | None = None,
     limit: int = 20,
     offset: int = 0,
+    accession_number: str | None = None,
+    item: str | None = None,
 ) -> str:
     """Fetch U.S. SEC EDGAR filings or reported XBRL financials for a company.
 
@@ -2272,17 +2271,21 @@ def get_sec_filings(
         ticker: U.S. equity ticker, case-insensitive (e.g. "AAPL").
         form: Optional SEC form type filter (e.g. "10-K", "10-Q", "8-K").
         metric: Optional XBRL us-gaap concept name (e.g. "Revenues").
-        limit: Maximum number of most-recent filings and metric points to return.
-        offset: Index of the first filing to return, newest first; defaults
-            to 0. Results are returned whole and only as many as fit one
-            response — read paging.total and paging.next_offset and call
-            again with that offset to continue.
+        limit: Maximum filings or metric points, or up to four passages per document page.
+        offset: Zero-based index in the filing list or in the selected document's
+            passages. Follow paging.next_offset with the same accession and item.
+        accession_number: Select one recent filing and read citable HTML excerpts.
+        item: Within the selected filing, read a specific SEC item such as "1A".
     """
     params: dict[str, Any] = {"ticker": ticker, "limit": limit, "offset": offset}
     if form:
         params["form"] = form
     if metric:
         params["metric"] = metric
+    if accession_number is not None:
+        params["accession_number"] = accession_number
+    if item is not None:
+        params["item"] = item
     registry = _get_registry()
     return registry.execute("get_sec_filings", params)
 
@@ -2403,8 +2406,7 @@ def get_macro_series(
     Returns dated observations of indicators such as CPI (CPIAUCSL),
     unemployment (UNRATE), real GDP (GDPC1), the federal funds rate (FEDFUNDS),
     or the 10-year Treasury yield (DGS10). Markets: US / global macro data.
-    Requires a free FRED API key (FRED_API_KEY); without it the tool returns a
-    not-available error.
+    Reads public FRED CSV without credentials, or FRED REST with FRED_API_KEY.
 
     Args:
         series_id: FRED series identifier (e.g. "CPIAUCSL", "UNRATE").
@@ -2417,7 +2419,33 @@ def get_macro_series(
         params["start_date"] = start_date
     if end_date:
         params["end_date"] = end_date
-    return _execute_key_gated("get_macro_series", params)
+    return _get_registry().execute("get_macro_series", params)
+
+
+@mcp.tool
+def get_cot_positions(
+    contract_code: str | None = None, market: str | None = None,
+    end_date: str | None = None, limit: int = 12,
+) -> str:
+    """CFTC weekly managed-money long, short and net positions, futures only.
+
+    Pass the six-character CFTC contract market code or discover matches by
+    commodity/market name. end_date is a position date, not a release date.
+    """
+    return _get_registry().execute("get_cot_positions", {
+        "contract_code": contract_code, "market": market, "end_date": end_date, "limit": limit,
+    })
+
+
+@mcp.tool
+def get_public_series(series_id: str) -> str:
+    """Read a dated official public research series.
+
+    WGC_CENTRAL_BANK_NET_PURCHASES covers global monthly reported central-bank
+    gold purchases in tonnes. WGC_GOLD_ETF_NET_FLOWS covers global monthly
+    net flows into physically backed gold ETFs in USD.
+    """
+    return _get_registry().execute("get_public_series", {"series_id": series_id})
 
 
 @mcp.tool

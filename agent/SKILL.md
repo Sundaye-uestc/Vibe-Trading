@@ -133,7 +133,7 @@ Comprehensive knowledge base covering:
 
 Use `load_skill(name)` to access full methodology docs with code templates.
 
-## Available MCP Tools (83)
+## Available MCP Tools (85)
 
 `paper_trade_step` is a deterministic research-only simulator, never a broker order path. Persistent paper accounts are available through Web, REST and `vibe-trading paper`; raw prices and complete A-share calendars are required. See `src/tools/paper_trade/README.md`.
 
@@ -172,7 +172,9 @@ Use `load_skill(name)` to access full methodology docs with code templates.
 | `get_stock_profile` | Valuation, analyst estimates & institutional holdings (US/HK) | None |
 | `screen_market` | Market screener with fundamental/technical filters | None* |
 | `search_symbol` | Symbol / ticker search across markets | None |
-| `get_macro_series` | FRED macroeconomic series | FRED_API_KEY |
+| `get_macro_series` | FRED published macro observations and series metadata | None |
+| `get_cot_positions` | CFTC disaggregated futures-only managed-money positions by contract | None |
+| `get_public_series` | WGC reported central-bank gold purchases and global physically backed gold ETF net flows | None |
 | `iwencai_search` | A-share natural-language research search | IWENCAI_KEY |
 | `qveris_search` | Search QVeris premium data/tool marketplace (free discovery) | QVERIS_API_KEY + paid mode |
 | `qveris_inspect` | Inspect QVeris tool schemas before executing (free) | QVERIS_API_KEY + paid mode |

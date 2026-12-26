@@ -78,7 +78,9 @@ is required only where listed (no key listed = free / no auth).
 | Stock profile / fundamentals | `get_stock_profile` | US | — |
 | Market screen | `screen_market` | A-share | — |
 | Symbol search | `search_symbol` | A-share, US, HK, Canada, crypto/index/FX | — |
-| Macro / FRED series | `get_macro_series` | Macro (US/global) | `FRED_API_KEY` |
+| Macro / FRED series | `get_macro_series` | Macro (US/global): nominal yields DGS10, real yields DFII10, breakeven T10YIE, CPI, output | Public CSV; optional REST key |
+| Futures positions / crowding | `get_cot_positions` | CFTC disaggregated futures-only: managed money by physical commodity contract | Public weekly report |
+| Central-bank purchases / ETF flows | `get_public_series` | WGC reported central-bank gold purchases and global physically backed gold ETF net flows | Published monthly data |
 | Real-time quotes / valuation (实时行情) | `tencent_quote` | A-share | — |
 | Hot stocks / sector attribution (热点/题材) | `ths_hot_reason` | A-share | — |
 | Northbound minute flow (北向分钟) | `hsgt_realtime` | A-share | — |

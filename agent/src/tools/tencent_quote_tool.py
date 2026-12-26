@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import urllib.request
+from datetime import datetime
+from zoneinfo import ZoneInfo
 from typing import Any
 
 from src.agent.tools import BaseTool
@@ -20,7 +23,10 @@ def _tencent_quote(codes: list[str]) -> dict[str, dict]:
     prefixed = []
     for c in codes:
         c = c.strip()
-        if c.startswith(("6", "9")):
+        listing = re.fullmatch(r"([0-9]{6})\.(SZ|SH|BJ)", c, re.I)
+        if listing:
+            prefixed.append(listing[2].lower() + listing[1])
+        elif c.startswith(("6", "9")):
             prefixed.append(f"sh{c}")
         elif c.startswith("8"):
             prefixed.append(f"bj{c}")
@@ -41,9 +47,16 @@ def _tencent_quote(codes: list[str]) -> dict[str, dict]:
         vals = line.split('"')[1].split("~")
         if len(vals) < 53:
             continue
+        if key not in prefixed or vals[2] != key[2:]:
+            continue
         code = key[2:]
+        try:
+            stamp = datetime.strptime(vals[30], "%Y%m%d%H%M%S").replace(tzinfo=ZoneInfo("Asia/Shanghai"))
+        except ValueError:
+            stamp = None
         result[code] = {
             "name": vals[1],
+            "as_of": stamp.isoformat() if stamp else None,
             "price": float(vals[3]) if vals[3] else 0,
             "last_close": float(vals[4]) if vals[4] else 0,
             "open": float(vals[5]) if vals[5] else 0,

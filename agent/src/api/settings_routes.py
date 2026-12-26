@@ -16,8 +16,9 @@ from urllib.parse import urlsplit
 
 import httpx
 from fastapi import Depends, FastAPI, HTTPException, status
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, SecretStr, field_validator
 
+from src.api.security import _reject_cross_site_browser_request
 from src.config.accessor import get_env_value, reset_env_config
 
 # Agent root (agent/) — resolved from this file's location (agent/src/api/).
@@ -172,6 +173,7 @@ class DataSourceSettingsResponse(BaseModel):
 
     tushare_token_configured: bool
     tushare_token_hint: Optional[str] = None
+    hithink_api_key_configured: bool = False
     baostock_supported: bool
     baostock_installed: bool
     baostock_message: str
@@ -180,11 +182,31 @@ class DataSourceSettingsResponse(BaseModel):
     skill_data_sources: List[SkillDataSourceInfo] = Field(default_factory=list)
 
 
-class UpdateDataSourceSettingsRequest(BaseModel):
+class HithinkKeyRequest(BaseModel):
+    """Optional key shared by the connection check and the settings form."""
+
+    hithink_api_key: Optional[SecretStr] = None
+
+    @field_validator("hithink_api_key", mode="before")
+    @classmethod
+    def _validate_hithink_key(cls, value: Any) -> Optional[str]:
+        if value is None:
+            return None
+        # FastAPI validation errors normally echo the failing input field.
+        if not isinstance(value, str) or not value.isascii() or not value.isprintable() or " " in value.strip():
+            raise HTTPException(status_code=400, detail="Invalid HiThink API key format")
+        return value.strip()
+
+    def key_value(self) -> str:
+        return self.hithink_api_key.get_secret_value() if self.hithink_api_key else ""
+
+
+class UpdateDataSourceSettingsRequest(HithinkKeyRequest):
     """Update project-local data source credentials."""
 
     tushare_token: Optional[str] = None
     clear_tushare_token: bool = False
+    clear_hithink_api_key: bool = False
     source_orders: Optional[List[SourceOrderUpdate]] = None
 
 
@@ -224,7 +246,7 @@ TUSHARE_TOKEN_PLACEHOLDERS = {"", "your-tushare-token"}
 
 def _desktop_secure_credential_names() -> set[str]:
     """Return secrets owned by the desktop host when secure storage is active."""
-    names = {"TUSHARE_TOKEN", "QVERIS_API_KEY"}
+    names = {"TUSHARE_TOKEN", "QVERIS_API_KEY", "HITHINK_FINANCE_API_KEY"}
     names.update(
         provider.api_key_env for provider in LLM_PROVIDERS if provider.api_key_env
     )
@@ -547,6 +569,7 @@ def _build_data_source_settings_response(
     env_values = values if values is not None else _read_settings_env_values()
     token = env_values.get("TUSHARE_TOKEN", "")
     token_configured = host._is_configured_secret(token, TUSHARE_TOKEN_PLACEHOLDERS)
+    hithink_key = get_env_value("HITHINK_FINANCE_API_KEY", env_values.get("HITHINK_FINANCE_API_KEY", ""))
     # Late-access baostock helpers for monkeypatch compat.
     baostock_sup = getattr(host, "_baostock_supported", _baostock_supported)
     baostock_ins = getattr(host, "_baostock_installed", _baostock_installed)
@@ -561,6 +584,7 @@ def _build_data_source_settings_response(
     return DataSourceSettingsResponse(
         tushare_token_configured=token_configured,
         tushare_token_hint=None,
+        hithink_api_key_configured=bool(hithink_key.strip()),
         baostock_supported=supported,
         baostock_installed=installed,
         baostock_message=baostock_message,
@@ -1125,6 +1149,20 @@ def register_settings_routes(
         """Return project-local data source credentials for the Web UI."""
         return _build_data_source_settings_response()
 
+    @app.post(
+        "/settings/data-sources/hithink/test",
+        dependencies=[Depends(require_settings_write_auth), Depends(_reject_cross_site_browser_request)],
+    )
+    def test_hithink_connection(payload: HithinkKeyRequest):
+        """Check one A-share quote using the proposed or saved credential without persisting it."""
+        from backtest.loaders.hithink_client import HithinkError, snapshot
+
+        try:
+            snapshot("600519.SH", api_key=payload.key_value() or None)
+        except HithinkError as exc:
+            return {"ok": False, "error_code": exc.code}
+        return {"ok": True}
+
     @app.put(
         "/settings/data-sources",
         response_model=DataSourceSettingsResponse,
@@ -1140,8 +1178,13 @@ def register_settings_routes(
             updates["TUSHARE_TOKEN"] = ""
         elif payload.tushare_token is not None and payload.tushare_token.strip():
             updates["TUSHARE_TOKEN"] = payload.tushare_token.strip()
-        elif "TUSHARE_TOKEN" in current_values:
+        elif _desktop_secure_credentials_enabled() and "TUSHARE_TOKEN" in current_values:
             updates["TUSHARE_TOKEN"] = current_values["TUSHARE_TOKEN"]
+
+        if payload.clear_hithink_api_key or payload.key_value():
+            if _desktop_secure_credentials_enabled():
+                raise HTTPException(status_code=400, detail="Use desktop secure storage to update this key")
+            updates["HITHINK_FINANCE_API_KEY"] = "" if payload.clear_hithink_api_key else payload.key_value()
 
         # Per-market source-order overrides: validate first (400 on a bad
         # permutation *before* anything is persisted), then merge only the
@@ -1158,11 +1201,17 @@ def register_settings_routes(
 
         if updates:
             saved_values = _persist_settings_updates(updates)
-            token = updates.get("TUSHARE_TOKEN", "").strip()
-            if host_ref._is_configured_secret(token, TUSHARE_TOKEN_PLACEHOLDERS):
-                os.environ["TUSHARE_TOKEN"] = token
-            else:
-                os.environ.pop("TUSHARE_TOKEN", None)
+            if "TUSHARE_TOKEN" in updates:
+                token = updates["TUSHARE_TOKEN"].strip()
+                if host_ref._is_configured_secret(token, TUSHARE_TOKEN_PLACEHOLDERS):
+                    os.environ["TUSHARE_TOKEN"] = token
+                else:
+                    os.environ.pop("TUSHARE_TOKEN", None)
+            if "HITHINK_FINANCE_API_KEY" in updates:
+                if updates["HITHINK_FINANCE_API_KEY"]:
+                    os.environ["HITHINK_FINANCE_API_KEY"] = updates["HITHINK_FINANCE_API_KEY"]
+                else:
+                    os.environ.pop("HITHINK_FINANCE_API_KEY", None)
             # Hot-apply source-order overrides in this process.
             for env_var, value in order_updates.items():
                 if value:

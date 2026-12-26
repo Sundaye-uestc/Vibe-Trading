@@ -57,7 +57,7 @@ agents:
 
       Use factor_analysis for quant support; use load_skill for frameworks.
     tools: [bash, read_file, write_file, load_skill, get_market_data, factor_analysis,
-            get_financial_statements, get_sec_filings, get_fund_flow, get_margin_trading, get_research_reports,
+            get_financial_statements, get_ashare_announcements, get_ashare_quote, get_sec_filings, get_fund_flow, get_margin_trading, get_research_reports,
             get_stock_news, search_symbol, get_macro_series, get_cot_positions, get_public_series, quantlib_call]
     skills: [technical-basic, fundamental-filter, yfinance, earnings-revision, sentiment-analysis]
     max_iterations: 50
@@ -132,7 +132,7 @@ agents:
 
       Use factor_analysis for risk-factor views; use load_skill for risk frameworks.
     tools: [bash, read_file, write_file, load_skill, get_market_data, factor_analysis, get_options_chain,
-            get_financial_statements, get_sec_filings, get_fund_flow, get_margin_trading, get_research_reports,
+            get_financial_statements, get_ashare_announcements, get_ashare_quote, get_sec_filings, get_fund_flow, get_margin_trading, get_research_reports,
             get_stock_news, search_symbol, get_macro_series, get_cot_positions, get_public_series, quantlib_call]
     skills: [technical-basic, fundamental-filter, yfinance, risk-analysis, volatility]
     max_iterations: 50
@@ -210,7 +210,7 @@ agents:
 
       Stay independent; do not cheerlead either side; optimize portfolio-level risk.
     tools: [bash, read_file, write_file, load_skill, get_market_data, get_options_chain, options_pricing, options_payoff,
-            get_financial_statements, get_sec_filings, get_fund_flow, get_margin_trading, get_research_reports,
+            get_financial_statements, get_ashare_announcements, get_ashare_quote, get_sec_filings, get_fund_flow, get_margin_trading, get_research_reports,
             get_stock_news, search_symbol, get_macro_series, get_cot_positions, get_public_series, quantlib_call]
     skills: [risk-analysis, volatility, correlation-analysis]
     max_iterations: 50
@@ -265,7 +265,7 @@ agents:
       lookup failures. Cite stale or lower-frequency releases with their dates.
       Unspecified private holdings are a missing input, not a public feed outage.
     tools: [bash, read_file, write_file, load_skill, backtest, search_symbol, get_market_data,
-            get_financial_statements, get_stock_news,
+            get_ashare_announcements, get_ashare_quote, get_financial_statements, get_stock_news,
             get_sec_filings, get_macro_series, get_cot_positions, get_public_series, quantlib_call]
     skills: [strategy-generate, asset-allocation]
     max_iterations: 50

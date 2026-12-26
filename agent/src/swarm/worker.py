@@ -24,6 +24,7 @@ from src.agent.result_artifacts import deliver_tool_result
 from src.swarm.market_evidence import SwarmMarketEvidence
 from src.swarm.observation_inventory import PUBLIC_TOOLS, coverage_conflict, latest_inventory, prompt_inventory
 from src.swarm import checkpoint
+from src.tools.ashare_quote_tool import AShareQuoteTool
 from src.tools.market_data_tool import MarketDataTool
 from src.config.schema import AgentConfig
 from src.providers.chat import ChatLLM, LLMResponse, ProviderStreamError
@@ -1166,6 +1167,9 @@ def _run_worker_impl(
             if (market_evidence is not None and tc.name == "get_market_data" and not result_is_error
                     and isinstance(registry.get(tc.name), MarketDataTool)):
                 market_evidence.capture(run_dir.name, agent_id, task_id, tc.id, args, result)
+            if (market_evidence is not None and tc.name == "get_ashare_quote" and not result_is_error
+                    and isinstance(registry.get(tc.name), AShareQuoteTool)):
+                market_evidence.capture_snapshot(run_dir.name, agent_id, task_id, tc.id, args, result)
             if market_evidence is not None and tc.name in PUBLIC_TOOLS and not result_is_error:
                 market_evidence.capture_public(run_dir.name, agent_id, task_id, tc.id, registry.get(tc.name), args, result)
             if tc.name not in {"load_skill", "load_tools"} and not result_is_error:

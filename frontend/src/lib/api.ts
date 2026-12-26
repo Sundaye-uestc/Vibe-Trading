@@ -542,6 +542,11 @@ export const api = {
       method: "POST",
     }),
   getDataSourceSettings: () => request<DataSourceSettings>("/settings/data-sources"),
+  testHithinkConnection: (apiKey?: string) =>
+    request<HithinkConnectionResult>("/settings/data-sources/hithink/test", {
+      method: "POST",
+      body: JSON.stringify({ hithink_api_key: apiKey }),
+    }),
   updateDataSourceSettings: (settings: UpdateDataSourceSettingsRequest) =>
     request<DataSourceSettings>("/settings/data-sources", {
       method: "PUT",
@@ -883,6 +888,7 @@ export interface LLMProfileUpsertRequest {
 export interface DataSourceSettings {
   tushare_token_configured: boolean;
   tushare_token_hint?: string | null;
+  hithink_api_key_configured?: boolean;
   baostock_supported: boolean;
   baostock_installed: boolean;
   baostock_message: string;
@@ -894,8 +900,14 @@ export interface DataSourceSettings {
 export interface UpdateDataSourceSettingsRequest {
   tushare_token?: string;
   clear_tushare_token?: boolean;
+  hithink_api_key?: string;
+  clear_hithink_api_key?: boolean;
   source_orders?: SourceOrderUpdate[];
 }
+
+export type HithinkConnectionResult =
+  | { ok: true }
+  | { ok: false; error_code: string };
 
 export interface ChannelAdapterStatus {
   name: string;

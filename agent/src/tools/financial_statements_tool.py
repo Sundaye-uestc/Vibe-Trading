@@ -3,11 +3,8 @@
 Pulls a single stock's balance sheet, income statement, cash-flow statement, or
 key per-period indicators from a market-appropriate public source:
 
-* **A-share** (``.SH`` / ``.SZ`` / ``.BJ``) — Eastmoney's A-share F10 report
-  datasets (``RPT_F10_FINANCE_*``), filtered on the dotted ``SECUCODE`` (e.g.
-  ``600519.SH``). The legacy Sina ``quotes.sina.cn`` company-finance openapi
-  returned a graceful-empty masking an upstream failure, so the A-share path now
-  shares the Eastmoney transport with HK.
+* **A-share** (``.SH`` / ``.SZ`` / ``.BJ``) — HiThink when configured, with
+  Eastmoney's A-share F10 datasets as the default keyless source.
 * **US** (``.US``) — SEC EDGAR companyfacts XBRL, resolved by ticker->CIK.
 * **Hong Kong** (``.HK``) — Eastmoney's HK F10 financial-report datasets,
   filtered on the bare ``SECURITY_CODE``; ``indicators`` reads the
@@ -28,11 +25,12 @@ import json
 import logging
 from typing import Any
 
-from backtest.loaders import sec_frames
+from backtest.loaders import hithink_client, sec_frames
 from backtest.loaders import yahoo_client
 from backtest.loaders.eastmoney_client import get_json, resolve_secid
 from backtest.loaders.sec_edgar_client import cik_for, get_company_facts
 from src.agent.tools import BaseTool
+from src.tools import _hithink_financials
 from src.tools._result_paging import fit_records
 
 logger = logging.getLogger(__name__)
@@ -106,6 +104,7 @@ _SEC_CONCEPTS: dict[str, tuple[str, ...]] = {
 
 _VALID_STATEMENTS = ("balance", "income", "cashflow", "indicators")
 _VALID_PERIODS = ("annual", "quarter")
+_NATIVE_SOURCE = {"us": "sec_edgar", "uk": "yahoo", "a_share": "eastmoney", "hk": "eastmoney"}
 
 # Defensive caps so a payload can never blow up the LLM context.
 _MAX_PERIODS = 40
@@ -691,8 +690,9 @@ class FinancialStatementsTool(BaseTool):
         "statement, cash-flow statement, or key per-period indicators (margins, "
         "ROE, EPS, etc.). Markets: A-share (.SH/.SZ/.BJ), US (.US), "
         "Hong Kong (.HK) and UK LSE (.L). US uses SEC EDGAR companyfacts; "
-        "A-share and HK use Eastmoney; UK uses Yahoo quoteSummary (annual "
-        "history). Reports come back newest-first as flat per-period rows. Use "
+        "A-shares use HiThink when configured, falling back to Eastmoney. "
+        "HK uses Eastmoney; UK uses Yahoo quoteSummary. Reports come back "
+        "newest-first as flat per-period rows. Use "
         'this to read fundamentals before building a valuation or screen. Example: '
         '{"code": "600519.SH", "statement": "income", "period": "annual"}.'
     )
@@ -725,6 +725,16 @@ class FinancialStatementsTool(BaseTool):
                 ),
                 "default": "annual",
             },
+            "source": {
+                "type": "string",
+                "enum": ["auto", "hithink", "eastmoney", "sec_edgar", "yahoo"],
+                "default": "auto",
+                "description": (
+                    "Pin the reported source on subsequent pages. HiThink provides up to 20 recent "
+                    "consolidated reports and one disclosed indicator period per page. Use _units "
+                    "for each measure; percent values are already in percentage points."
+                ),
+            },
             "offset": {
                 "type": "integer",
                 "description": (
@@ -744,7 +754,7 @@ class FinancialStatementsTool(BaseTool):
         Args:
             **kwargs: ``code`` (str, required), ``statement`` (one of balance|
                 income|cashflow|indicators, default 'indicators'), ``period``
-                (annual|quarter, default 'annual').
+                (annual|quarter, default 'annual'), ``source`` (default 'auto').
 
         Returns:
             A JSON string ``{"ok": true, "market": str, "source": str,
@@ -773,17 +783,38 @@ class FinancialStatementsTool(BaseTool):
                 "code must carry a supported suffix: .SH/.SZ/.BJ, .US, .HK, or .L"
             )
 
-        if market == "us":
+        try:
+            offset = max(int(kwargs.get("offset") or 0), 0)
+        except (TypeError, ValueError, OverflowError):
+            return _error("offset must be an integer")
+        requested = str(kwargs.get("source") or "auto").strip().lower()
+        source = _NATIVE_SOURCE[market]
+        if requested not in ("auto", source) and not (requested == "hithink" and market == "a_share"):
+            return _error(f"Unsupported financial statement source for {market}")
+
+        fallback = {}
+        if requested == "hithink" or (
+            market == "a_share" and requested == "auto" and hithink_client.is_configured()
+        ):
+            source = "hithink"
+            try:
+                result = _hithink_financials.fetch_statement(
+                    code, statement=statement, period=period, offset=offset,
+                )
+            except hithink_client.HithinkError as exc:
+                result = {"error": str(exc), "error_code": exc.code}
+            except (TypeError, ValueError, OverflowError):
+                result = {"error": "Invalid HiThink financial statement data or A-share code.", "error_code": "invalid_data"}
+            if "error" in result and requested == "auto":
+                fallback = {"fallback_from": "hithink", "fallback_reason": result["error_code"]}
+                source = "eastmoney"
+                result = _fetch_eastmoney_statement(code, statement=statement, period=period)
+        elif source == "sec_edgar":
             result = _fetch_sec_statement(code, statement=statement, period=period)
-            source = "sec_edgar"
-        elif market == "uk":
+        elif source == "yahoo":
             result = _fetch_yahoo_statement(code, statement=statement, period=period)
-            source = "yahoo"
         else:
-            result = _fetch_eastmoney_statement(
-                code, statement=statement, period=period
-            )
-            source = "eastmoney"
+            result = _fetch_eastmoney_statement(code, statement=statement, period=period)
 
         # The fetch failed for every requested code (here, the single ``code``)
         # iff its result carries an ``error``. Surface that as a top-level
@@ -798,14 +829,11 @@ class FinancialStatementsTool(BaseTool):
                     "period": period,
                     "data": {code: result},
                     "error": result["error"],
+                    **({"error_code": result["error_code"]} if "error_code" in result else {}),
+                    **fallback,
                 },
                 ensure_ascii=False,
             )
-
-        try:
-            offset = max(int(kwargs.get("offset") or 0), 0)
-        except (TypeError, ValueError):
-            return _error("offset must be an integer")
 
         # Page whole periods. A raw character cut lands mid-record, and the
         # model reads the periods that survived as the issuer's full history.
@@ -820,6 +848,8 @@ class FinancialStatementsTool(BaseTool):
                 "period": period,
                 "paging": paging,
                 "data": {code: dict(result, periods=page)},
+                **fallback,
             }
 
-        return fit_records(periods, offset, _build, max_records=_MAX_PERIODS)
+        page_size = 1 if source == "hithink" and statement == "indicators" else _MAX_PERIODS
+        return fit_records(periods, offset, _build, max_records=page_size)

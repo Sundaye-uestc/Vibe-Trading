@@ -1,8 +1,9 @@
 """Read-only news tool: per-stock and global financial headlines.
 
-Two public, no-auth news surfaces are wrapped behind one BaseTool contract:
+Public and optional authenticated sources share one BaseTool contract:
 
-* China A-share (and general China-market finance) headlines come from
+* Configured A-share stocks can use HiThink's time-ordered, paged news feed.
+* China A-share (and general China-market finance) headlines also come from
   Eastmoney's free ``search-api`` news-list endpoint. Like every Eastmoney
   surface it rate-limits by source IP, so the request routes through the frozen,
   IP-throttled :mod:`backtest.loaders.eastmoney_client` rather than touching the
@@ -29,9 +30,10 @@ import logging
 from datetime import datetime, timezone
 from typing import Any
 
-from backtest.loaders import eastmoney_client, yahoo_client
+from backtest.loaders import eastmoney_client, hithink_client, yahoo_client
 
 from src.agent.tools import BaseTool
+from src.security.scanner import with_security_warnings
 
 logger = logging.getLogger(__name__)
 
@@ -298,6 +300,38 @@ def _fetch_yahoo_news(query: str, limit: int) -> list[dict[str, Any]]:
     ][:limit]
 
 
+def _hithink_news(code: str, limit: int, cursor: str) -> dict:
+    symbol = hithink_client.stock_code(code)
+    payload = hithink_client.get_data(
+        "/api/news/stock/timeline-list", {"thscode": symbol, "offset": cursor, "size": limit},
+    )
+    rows = payload.get("items")
+    if not isinstance(rows, list):
+        raise hithink_client.HithinkError()
+    articles = []
+    seen = set()
+    for row in rows[:limit]:
+        if not isinstance(row, dict) or not isinstance(row.get("id"), str) or not row.get("title"):
+            raise hithink_client.HithinkError()
+        if row["id"] in seen:
+            continue
+        seen.add(row["id"])
+        articles.append({
+            "id": row["id"], "title": _snippet(row["title"]), "url": row.get("jump_url"),
+            "source": row.get("source"), "published": hithink_client.shanghai_timestamp(row.get("publish_time_ms")),
+            "snippet": _snippet(row["summary"]) if row.get("summary") is not None else None,
+        })
+    following = payload.get("offset") if payload.get("has_more") and articles else None
+    if following is not None and not isinstance(following, str):
+        raise hithink_client.HithinkError()
+    return with_security_warnings(
+        {"ok": True, "market": "a_share", "source": "hithink",
+         "data": {"scope": "stock", "code": symbol, "articles": articles,
+                  "next_offset": following if following != cursor else None}},
+        fields=("data.articles.*.title", "data.articles.*.snippet", "data.articles.*.source"),
+    )
+
+
 class StockNewsTool(BaseTool):
     """Read-only per-stock and global financial news headlines."""
 
@@ -305,8 +339,8 @@ class StockNewsTool(BaseTool):
     market_identity_argument = "code"
     cache_ttl = 300.0  # read-only fetch; identical args are stable within a run
     description = (
-        "Fetch recent financial news headlines, read-only and no auth. Markets: "
-        "China A-share (SH/SZ/BJ) returns Eastmoney news ARTICLES "
+        "Fetch recent financial news headlines. Markets: "
+        "China A-share (SH/SZ/BJ) returns HiThink (when configured) or Eastmoney news ARTICLES "
         "(title/url/source/published/snippet) under 'articles'. US (.US) and Hong "
         "Kong (.HK) return Yahoo Finance news articles with the same fields. Use "
         "scope 'stock' with a 'code', or scope 'global' (no code) for broad "
@@ -322,7 +356,7 @@ class StockNewsTool(BaseTool):
                     "Symbol whose news to fetch, e.g. '600519.SH', 'AAPL.US', "
                     "'00700.HK'. Required when scope='stock'; ignored when "
                     "scope='global'. The exchange suffix selects the upstream: "
-                    "SH/SZ/BJ -> Eastmoney, US/HK -> Yahoo Finance."
+                    "SH/SZ/BJ -> HiThink or Eastmoney, US/HK -> Yahoo Finance."
                 ),
             },
             "scope": {
@@ -341,6 +375,8 @@ class StockNewsTool(BaseTool):
                 ),
                 "default": _DEFAULT_LIMIT,
             },
+            "source": {"type": "string", "enum": ["auto", "hithink", "eastmoney", "yahoo"], "default": "auto"},
+            "offset": {"type": "string", "description": "HiThink stock timeline cursor from data.next_offset, copied verbatim."},
         },
         "required": [],
     }
@@ -365,9 +401,15 @@ class StockNewsTool(BaseTool):
 
         limit = _clamp_limit(kwargs.get("limit"))
 
+        source = kwargs.get("source", "auto")
+        cursor = kwargs.get("offset") or "first"
+        if not isinstance(cursor, str) or len(cursor) > 128 or not cursor.strip():
+            return self._error("Expected a string news cursor.")
         if scope == "global":
+            if source not in ("auto", "eastmoney") or cursor != "first":
+                return self._error("Global news uses Eastmoney without a cursor.")
             return self._run_global(limit)
-        return self._run_stock(kwargs.get("code"), limit)
+        return self._run_stock(kwargs.get("code"), limit, source, cursor)
 
     def _run_global(self, limit: int) -> str:
         """Fetch broad China-market headlines from Eastmoney.
@@ -390,7 +432,7 @@ class StockNewsTool(BaseTool):
             "global", "eastmoney", {"scope": "global", "articles": articles}
         )
 
-    def _run_stock(self, code_arg: Any, limit: int) -> str:
+    def _run_stock(self, code_arg: Any, limit: int, source: str, cursor: str) -> str:
         """Fetch single-security headlines, routing by exchange suffix.
 
         Args:
@@ -411,8 +453,29 @@ class StockNewsTool(BaseTool):
         if not query:
             return self._error(f"invalid code: {code!r}")
 
-        if suffix in _EM_SUFFIXES:
+        if source not in ("auto", "hithink", "eastmoney", "yahoo"):
+            return self._error("Unknown stock news source.")
+        if source == "hithink" or cursor != "first" or (
+            suffix in _EM_SUFFIXES and source == "auto" and hithink_client.is_configured()
+        ):
+            if source not in ("auto", "hithink"):
+                return self._error("News cursors require HiThink.")
+            try:
+                result = _hithink_news(code, limit, cursor)
+                if source == "hithink" or cursor != "first" or result["data"]["articles"]:
+                    return json.dumps(result, ensure_ascii=False)
+                reason = "no_data"
+            except (ValueError, hithink_client.HithinkError) as exc:
+                reason = getattr(exc, "code", "invalid_request")
+                if source == "hithink" or cursor != "first":
+                    return self._error(str(exc), code=reason)
+            result = json.loads(self._stock_via_a_share(code, query, limit))
+            result["fallback"] = {"from": "hithink", "reason": reason}
+            return json.dumps(result, ensure_ascii=False)
+        if suffix in _EM_SUFFIXES and source != "yahoo":
             return self._stock_via_a_share(code, query, limit)
+        if source == "eastmoney" or (suffix in _EM_SUFFIXES and source == "yahoo"):
+            return self._error("Selected source does not serve this listing.")
         if suffix in _YAHOO_SUFFIXES:
             return self._stock_via_yahoo(code, query, limit)
         return self._error(

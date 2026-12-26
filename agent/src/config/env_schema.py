@@ -189,6 +189,7 @@ class DataConfig(_EnvBase):
     """
 
     tushare_token: str = Field(alias="TUSHARE_TOKEN", default="")
+    hithink_finance_api_key: str = Field(alias="HITHINK_FINANCE_API_KEY", default="", repr=False, exclude=True)
     # Opt-in, read-only calendar/raw-price source for paper accounts.
     clickhouse_host: str = Field(alias="CLICKHOUSE_HOST", default="")
     clickhouse_port: int | None = Field(alias="CLICKHOUSE_PORT", default=None, ge=1, le=65535)

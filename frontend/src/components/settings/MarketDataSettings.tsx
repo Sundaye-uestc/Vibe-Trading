@@ -4,6 +4,7 @@ import { useTranslation } from "react-i18next";
 import { Link } from "react-router";
 import { toast } from "sonner";
 import { api } from "@/lib/api";
+import { HithinkSettings } from "./HithinkSettings";
 import { fieldClass, hintClass, labelClass, SettingsLoadState, useSettingsResource } from "./SettingsResource";
 
 export function MarketDataSettings() {
@@ -179,6 +180,7 @@ export function MarketDataSettings() {
 
   return (
     <>
+      <HithinkSettings initiallyConfigured={dataSettings.hithink_api_key_configured === true} />
       {dataSourceForm}
     </>
   );

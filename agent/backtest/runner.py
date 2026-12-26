@@ -26,6 +26,7 @@ from backtest.loaders.registry import (
     FALLBACK_CHAINS,
     LOADER_REGISTRY,
     VALID_SOURCES,
+    _NO_NETWORK_FALLBACK_SOURCES,
     get_loader_cls_with_fallback,
     mixed_caliber_warning,
     price_caliber,
@@ -915,6 +916,8 @@ def _get_loader(source: str):
     try:
         return get_loader_cls_with_fallback(source)
     except NoAvailableSourceError:
+        if source in _NO_NETWORK_FALLBACK_SOURCES:
+            raise
         # Ultimate fallback for unknown sources
         if "tushare" in LOADER_REGISTRY:
             return LOADER_REGISTRY["tushare"]
@@ -1700,7 +1703,7 @@ def fetch_data_map(config: dict) -> DataFetchResult:
                 len(codes),
                 missing,
             )
-        if missing:
+        if missing and primary_source not in _NO_NETWORK_FALLBACK_SOURCES:
             market = _detect_market(codes[0])
             for fallback_source in FALLBACK_CHAINS.get(market, []):
                 if not missing:

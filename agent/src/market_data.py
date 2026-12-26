@@ -291,21 +291,24 @@ def fetch_market_data(
                 if override is not None and src in override
                 else [src, *chain]
             )
-        # Deduplicate (preserving order), then cap the attempt budget.
-        attempts: list[str] = []
-        for candidate in candidates:
-            if candidate not in attempts:
-                attempts.append(candidate)
-        attempts = attempts[: max(1, max_fallback_attempts)]
-
         data_map: dict[str, Any] = {}
         symbol_sources: dict[str, tuple[str, type]] = {}
         used_source: str | None = None
         provider_cls: type | None = None
         remaining = list(dict.fromkeys(src_codes))
-        for attempt_src in attempts:
-            if not remaining:
+        budget = max(1, max_fallback_attempts)
+        for attempt_src in dict.fromkeys(candidates):
+            if not remaining or not budget:
                 break
+            if attempt_src == "hithink" and src != attempt_src and fallback_chain_provider is None:
+                # Unconfigured credentials and unsupported instruments (e.g.
+                # all remaining symbols are ETFs) must not displace a fallback.
+                from backtest.loaders.hithink_client import is_configured
+                from backtest.loaders.hithink_loader import stock_symbols
+
+                if source_interval(interval) != "1D" or not is_configured() or not stock_symbols(remaining):
+                    continue
+            budget -= 1
             try:
                 loader_cls = loader_resolver(attempt_src)
             except NoAvailableSourceError as exc:
@@ -501,4 +504,10 @@ def fetch_market_data(
 
 def fetch_market_data_json(**kwargs: Any) -> str:
     """Fetch market data and return strict JSON."""
+    if kwargs.get("source") == "hithink":
+        from backtest.loaders.hithink_client import HithinkError, is_configured
+
+        if not is_configured():
+            error = HithinkError("missing_key")
+            return json.dumps({"ok": False, "error_code": error.code, "error": str(error)})
     return json.dumps(fetch_market_data(**kwargs), ensure_ascii=False, indent=2, allow_nan=False)

@@ -6,12 +6,12 @@ Zero API key required for HK/US/crypto research markets (yfinance, OKX,
 AKShare are free). Trading connector tools are profile-scoped and require the
 selected connector's own local app or OAuth setup.
 
-Surfaces 85 tools: skills, research goals, strategy discovery, paper trading,
+Surfaces 87 tools: skills, research goals, strategy discovery, paper trading,
 backtest/factor/options/pattern
 analysis, market data, fundamentals & capital-flow & news & discovery
 (get_fund_flow / get_dragon_tiger / get_northbound_flow / get_southbound_flow / get_margin_trading /
 get_block_trades / get_shareholder_count / get_lockup_expiry / get_sector_info /
-get_research_reports / get_stock_news / get_sec_filings /
+get_research_reports / get_stock_news / get_ashare_announcements / get_ashare_quote / get_sec_filings /
 get_financial_statements / get_options_chain / get_stock_profile /
 screen_market / search_symbol / get_macro_series / get_cot_positions / get_public_series / iwencai_search /
 qveris_search / qveris_inspect / qveris_execute),
@@ -1909,6 +1909,7 @@ def get_market_data(
     - "yfinance" / "yahoo": HK/US/Canada equities (free, e.g. AAPL.US,
       700.HK, TD.TO, PNG.V)
     - "okx": cryptocurrency (free, e.g. BTC-USDT, ETH-USDT)
+    - "hithink": A-share stocks, forward-adjusted daily, weekly and monthly bars (HITHINK_FINANCE_API_KEY)
     - "tushare": China A-shares (requires TUSHARE_TOKEN, e.g. 000001.SZ)
     - "baostock": China A-shares via TCP protocol, bypasses HTTP CDN blocks (e.g. 000001.SZ, 601595.SH)
     - "tencent": China A-shares via Tencent Finance API (e.g. 000001.SZ, 601595.SH)
@@ -2229,25 +2230,57 @@ def get_research_reports(
 
 
 @mcp.tool
-def get_stock_news(code: str | None = None, scope: str = "stock", limit: int = 20) -> str:
-    """Fetch recent financial news headlines, read-only and no auth.
-
-    Markets: China A-share (SH/SZ/BJ) headlines from Eastmoney; US (.US) and
-    Hong Kong (.HK) related-instrument matches from Yahoo Finance. Use scope
-    "stock" with a ``code`` for one security's headlines, or scope "global"
-    (no code) for broad China-market finance news.
+def get_stock_news(
+    code: str | None = None, scope: str = "stock", limit: int = 20,
+    source: str = "auto", offset: str | None = None,
+) -> str:
+    """Read stock news or broad-market headlines, including HiThink A-share timelines.
 
     Args:
-        code: Symbol whose news to fetch (e.g. "600519.SH", "AAPL.US").
-            Required when scope="stock"; ignored when scope="global".
-        scope: "stock" (default) or "global".
-        limit: Maximum number of headlines to return.
+        code: Symbol with exchange suffix, required for stock news.
+        scope: "stock" or "global".
+        limit: Number of articles, up to 50.
+        source: auto, hithink, eastmoney or yahoo. Global news uses Eastmoney.
+        offset: Copy HiThink data.next_offset verbatim for the next page.
     """
     params: dict[str, Any] = {"scope": scope, "limit": limit}
     if code:
         params["code"] = code
-    registry = _get_registry()
-    return registry.execute("get_stock_news", params)
+    if source != "auto":
+        params["source"] = source
+    if offset is not None:
+        params["offset"] = offset
+    return _get_registry().execute("get_stock_news", params)
+
+
+@mcp.tool
+def get_ashare_announcements(
+    code: str, source: str = "auto", limit: int = 10, ctime: str = "0", seq: str | None = None,
+) -> str:
+    """Read A-share disclosures from HiThink or Cninfo.
+
+    Args:
+        code: Stock with exchange suffix, e.g. 300033.SZ.
+        source: auto, hithink or cninfo.
+        limit: Number of announcements per page (1 to 50).
+        ctime: HiThink next_ctime copied from the last page, or "0" to start.
+        seq: Select a HiThink notice on this page for its interpretation. Reuse
+            the same code, ctime and limit. Verify wording against the filing URL.
+    """
+    return _get_registry().execute("get_ashare_announcements", {
+        "code": code, "source": source, "limit": limit, "ctime": ctime, "seq": seq,
+    })
+
+
+@mcp.tool
+def get_ashare_quote(code: str, source: str = "auto") -> str:
+    """Read an A-share snapshot (latest trade in CNY, with the available timestamp).
+
+    Args:
+        code: A-share stock, e.g. 600519.SH.
+        source: auto follows quote priority, or select hithink or tencent.
+    """
+    return _get_registry().execute("get_ashare_quote", {"code": code, "source": source})
 
 
 @mcp.tool
@@ -2291,11 +2324,11 @@ def get_sec_filings(
 
 
 @mcp.tool
-def get_financial_statements(code: str, statement: str = "indicators", period: str = "annual", offset: int = 0) -> str:
+def get_financial_statements(code: str, statement: str = "indicators", period: str = "annual", offset: int = 0,
+                             source: str = "auto") -> str:
     """Fetch a stock's financial statements or key per-period indicators.
 
-    Markets: A-share (.SH/.SZ/.BJ, via Sina), US (.US) and Hong Kong (.HK, via
-    Eastmoney). Reports come back newest-first as flat per-period rows. Use this
+    Markets include A-share (.SH/.SZ/.BJ), US (.US) and Hong Kong (.HK). Reports come back newest-first as flat per-period rows. Use this
     to read fundamentals before building a valuation or screen.
 
     Args:
@@ -2306,12 +2339,14 @@ def get_financial_statements(code: str, statement: str = "indicators", period: s
             to 0. Periods are returned whole and only as many as fit one
             response — read paging.total and paging.next_offset and call
             again with that offset to continue.
+        source: auto, hithink, eastmoney, sec_edgar or yahoo. Reuse the
+            returned source when paging. HiThink reports use the current
+            published version and preserve report and disclosure dates.
     """
-    registry = _get_registry()
-    return registry.execute(
-        "get_financial_statements",
-        {"code": code, "statement": statement, "period": period, "offset": offset},
-    )
+    params = {"code": code, "statement": statement, "period": period, "offset": offset}
+    if source != "auto":
+        params["source"] = source
+    return _get_registry().execute("get_financial_statements", params)
 
 
 @mcp.tool

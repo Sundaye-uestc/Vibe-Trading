@@ -48,6 +48,7 @@ VALID_SOURCES: set[str] = {
     "akshare",
     "baostock",
     "tencent",
+    "hithink",
     "mootdx",
     "ccxt",
     "futu",
@@ -89,6 +90,7 @@ _LOADER_MODULES = [
     "backtest.loaders.akshare_loader",
     "backtest.loaders.baostock_loader",
     "backtest.loaders.tencent_loader",
+    "backtest.loaders.hithink_loader",
     "backtest.loaders.mootdx_loader",
     "backtest.loaders.ccxt_loader",
     "backtest.loaders.futu",
@@ -163,7 +165,7 @@ def _ensure_registered() -> None:
 # as if it were Toman — a caliber error of about six orders of magnitude, not a
 # missing-data error. An unreachable Iranian endpoint must be visible.
 _NO_NETWORK_FALLBACK_SOURCES: frozenset[str] = frozenset(
-    {"local", "qveris", "tickerall", "fmp", "nobitex", "wallex"}
+    {"local", "qveris", "tickerall", "fmp", "nobitex", "wallex", "hithink"}
 )  # QVERIS-INTEGRATION
 
 
@@ -179,6 +181,7 @@ _NO_NETWORK_FALLBACK_SOURCES: frozenset[str] = frozenset(
 FALLBACK_CHAINS: dict[str, list[str]] = {
     "a_share": [
         "tencent",
+        "hithink",  # optional authenticated A-share backup
         # mootdx retired from the automatic chain in 2026-10: TDX quote
         # servers stopped answering the mootdx/tdxpy protocol (mootdx#157).
         # Keep the loader registered for explicit source="mootdx" requests,
@@ -239,6 +242,7 @@ PRICE_CALIBER_BY_SOURCE: dict[str, str] = {
     "yfinance": "split_dividend",  # auto_adjust=True
     "eastmoney": "split_dividend",  # fqt=1 (forward-adjusted) on every kline call
     "tencent": "split_dividend",  # fqkline qfq
+    "hithink": "split_dividend",  # historical-batch adjust=forward
     "akshare": "split_dividend",  # adjust="qfq", including the stock_us_hist path
     "baostock": "split_dividend",  # adjustflag="2"
     "tushare": "split_dividend",  # adj_factor applied via cn_adjust (A-share/fund)
@@ -372,6 +376,14 @@ def parse_source_order(raw: str) -> list[str]:
     return [token.strip().lower() for token in raw.split(",") if token.strip()]
 
 
+def _upgrade_source_order(market: str, order: list[str]) -> list[str]:
+    """Preserve the relative order of all sources in pre-HiThink settings."""
+    if market == "a_share" and "hithink" not in order and "tencent" in order:
+        after_tencent = order.index("tencent") + 1
+        return [*order[:after_tencent], "hithink", *order[after_tencent:]]
+    return order
+
+
 def is_valid_source_order(market: str, order: list[str]) -> bool:
     """True when ``order`` is a permutation of ``market``'s default chain.
 
@@ -382,7 +394,7 @@ def is_valid_source_order(market: str, order: list[str]) -> bool:
     default = _DEFAULT_CHAINS.get(market)
     if default is None:
         return False
-    return sorted(order) == sorted(default)
+    return sorted(_upgrade_source_order(market, order)) == sorted(default)
 
 
 def get_default_source_order(market: str) -> list[str]:
@@ -424,7 +436,7 @@ def refresh_source_order_overrides() -> None:
 
     for market, default in _DEFAULT_CHAINS.items():
         raw = snapshot[source_order_env_var(market)]
-        order = parse_source_order(raw) if raw else []
+        order = _upgrade_source_order(market, parse_source_order(raw)) if raw else []
         if order and is_valid_source_order(market, order):
             FALLBACK_CHAINS[market] = order[:]
             _ACTIVE_SOURCE_ORDER_OVERRIDES[market] = order[:]
@@ -521,6 +533,7 @@ def get_loader_cls_with_fallback(source: str, *, exact_only: bool = False) -> Ty
                      "list at least one source.",
             "tickerall": "Set TICKERALL_API_KEY and TICKERALL_ACCOUNT_ID.",
             "fmp": "Set FMP_API_KEY.",
+            "hithink": "Set HITHINK_FINANCE_API_KEY in Market data settings.",
             "nobitex": "Nobitex's public endpoint was unreachable. It quotes in "
                        "Toman (IRT) and has no substitute — check network access "
                        "to apiv2.nobitex.ir.",

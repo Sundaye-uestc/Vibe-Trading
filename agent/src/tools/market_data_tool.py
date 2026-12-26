@@ -112,7 +112,8 @@ class MarketDataTool(BaseTool):
                     "(global EOD), pykrx (Korea KRX daily "
                     "bars for <CODE>.KS / <CODE>.KQ; needs the optional pykrx "
                     "package, else Korea falls back to yahoo/yfinance). Key-gated "
-                    "REST: tushare (China A-shares), finnhub/alphavantage/tiingo/fmp "
+                    "REST: hithink (China A-share stocks, forward-adjusted daily/weekly/monthly), "
+                    "tushare (China A-shares), finnhub/alphavantage/tiingo/fmp "
                     "(US/global), qveris (premium marketplace). india_broker: "
                     "read-only Shoonya/Dhan bars for .NS/.BO. mt5: forex/metals "
                     "from a local MetaTrader 5 terminal (Windows; e.g. EUR/USD, "
@@ -192,6 +193,8 @@ class MarketDataTool(BaseTool):
                 f"interval must be one of {sorted(_VALID_INTERVALS)} (case-insensitive, "
                 f"except that 1m is one minute and 1M one month); got {interval!r}"
             )
+        if source == "hithink" and normalized_interval not in {"1D", "1W", "1M"}:
+            return _error("HiThink supports 1D, 1W and 1M A-share bars.")
 
         max_rows = kwargs.get("max_rows", DEFAULT_MAX_ROWS)
         if not isinstance(max_rows, int) or isinstance(max_rows, bool):

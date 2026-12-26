@@ -19,6 +19,7 @@ per-source skill.
 
 | Source | Markets | Auth (env key) | Network | Skill |
 |--------|---------|----------------|---------|-------|
+| hithink | A-share stocks, forward-adjusted 1D/1W/1M | Yes (`HITHINK_FINANCE_API_KEY`) | HTTPS | Runner-internal |
 | tushare | A-shares, funds, futures, macro | Yes (`TUSHARE_TOKEN`) | China network | tushare |
 | akshare | A-shares, US, HK, futures, macro, forex | No | Unrestricted | akshare |
 | yfinance | US, HK, Canada (TSX/TSXV) stocks, ETFs | No | Needs Yahoo access | yfinance |
@@ -71,7 +72,9 @@ is required only where listed (no key listed = free / no auth).
 | Lockup expiry (限售解禁) | `get_lockup_expiry` | A-share | — |
 | Sector / board taxonomy (板块) | `get_sector_info` | A-share | — |
 | Sell-side research reports | `get_research_reports` | A-share | — |
-| Stock news | `get_stock_news` | A-share, US, HK | — |
+| Stock news | `get_stock_news` | A-share, US, HK | Optional `HITHINK_FINANCE_API_KEY` for A-share timelines |
+| Company announcements | `get_ashare_announcements` | A-share | Optional `HITHINK_FINANCE_API_KEY` for interpretations |
+| Latest trade snapshot | `get_ashare_quote` | A-share | Optional `HITHINK_FINANCE_API_KEY` |
 | SEC filings (EDGAR) | `get_sec_filings` | US | — |
 | Financial statements | `get_financial_statements` | A-share, US, HK | — |
 | Options chain | `get_options_chain` | US | — |
@@ -89,6 +92,13 @@ is required only where listed (no key listed = free / no auth).
 | iWenCai NL search (问财) | `iwencai_search` | A-share | `VIBE_TRADING_IWENCAI_KEY` |
 
 Notes:
+- For an A-share stock, `source="hithink"` requests only HiThink. Use the full
+  exchange-qualified stock code. Missing values stay unknown. In automatic mode,
+  news, disclosures and financials use HiThink when configured, with other sources
+  available on the initial page. Continue with the source that returned the page.
+  For disclosures, keep the original ctime and limit when requesting a seq.
+  Treat the summary as commentary and check the original linked filing. Financial
+  statements have distinct period and publication dates and reflect the current vintage.
 - `get_financial_statements` reads US statements from SEC EDGAR companyfacts
   (ticker -> CIK -> XBRL concepts) and A-share/HK statements from the Eastmoney
   datacenter report API (per-market F10 report names).
@@ -105,7 +115,7 @@ Notes:
 - `sina_financial_report` fetches clean balance/income/cash-flow statements from
   Sina (新浪财经, HTTP, zero auth) as an alternative to the Eastmoney-backed
   `get_financial_statements` when IP throttling is a concern.
-- `get_stock_news` routes A-share (SH/SZ/BJ) to an Eastmoney news client and
+- `get_stock_news` routes A-share (SH/SZ/BJ) to HiThink or Eastmoney and
   US (.US) / HK (.HK) to a Yahoo search client; a failure on one upstream is
   returned as an error envelope, never raised, so a single bad symbol never
   aborts a batch.
@@ -126,7 +136,7 @@ same-market sources automatically. Only set a concrete source when the user asks
 
 ### Source priority (for OHLCV by market)
 
-- **A-shares**: tencent (never banned) > eastmoney (throttled) > baostock >
+- **A-shares**: tencent > hithink (if configured) > eastmoney (throttled) > baostock >
   akshare > tushare (`TUSHARE_TOKEN`) > local.
 - **US stocks**: stooq / yahoo > tiingo / finnhub / fmp / alphavantage (key-gated) >
   sina / eastmoney (throttled) > yfinance.

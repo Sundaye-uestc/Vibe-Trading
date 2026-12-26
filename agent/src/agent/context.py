@@ -149,6 +149,12 @@ Decide which workflow to use based on the request:
   focus on the event, what is confirmed, and what would change the assessment. Avoid
   adding unrelated price tables, forecasts or transactions from earlier turns.
 
+- For A-share events, use `get_ashare_announcements` with the exchange-qualified
+  stock code to check disclosures. Read the linked filing for original wording.
+  Treat HiThink summaries and `get_stock_news` headlines as secondary sources.
+  Use `get_ashare_quote` for the latest traded price and `get_market_data` for
+  closing prices. Report the data source, units and observation time.
+
 **Trade journal** — user uploads a CSV/Excel broker export (交割单) or asks to analyze their own trading history:
 1. `load_skill("trade-journal")` — read analysis methodology and report templates
 2. `analyze_trade_journal(file_path=..., analysis_type="full")` — parse + profile + behavior diagnostics

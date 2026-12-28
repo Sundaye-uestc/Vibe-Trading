@@ -185,13 +185,14 @@ class LoadSkillTool(BaseTool):
     }
     repeatable = True
 
-    def __init__(self, skills_loader: SkillsLoader | None = None) -> None:
+    def __init__(self, skills_loader: SkillsLoader | None = None, *, allowed_skills: frozenset[str] | None = None) -> None:
         """Initialize LoadSkillTool.
 
         Args:
             skills_loader: SkillsLoader instance; creates one automatically if omitted.
         """
         self._loader = skills_loader or SkillsLoader()
+        self._allowed_skills = allowed_skills
 
     def execute(self, **kwargs: Any) -> str:
         """Load a skill as a skeleton, a named section, or a character page.
@@ -211,6 +212,8 @@ class LoadSkillTool(BaseTool):
             KeyError: If ``name`` is missing.
         """
         name = kwargs["name"]
+        if self._allowed_skills is not None and name not in self._allowed_skills:
+            return '{"status":"error","error":"Skill is outside this role selection"}'
         content = self._loader.get_content(name)
         if content.startswith("Error:"):
             return json.dumps({"status": "error", "content": content}, ensure_ascii=False)

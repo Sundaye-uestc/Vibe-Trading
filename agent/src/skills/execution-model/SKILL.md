@@ -1,6 +1,6 @@
 ---
 name: execution-model
-description: Trade execution modeling (backtest only) — slippage formulas (linear / square-root impact), VWAP/TWAP execution logic, market-impact cost estimation, and execution-assumption configuration.
+description: "Backtest execution costs: slippage (linear, square-root impact), VWAP and TWAP, market impact and fill assumptions. Use to make a backtest's trading costs realistic."
 category: strategy
 ---
 
@@ -193,7 +193,7 @@ Implicit cost:
 
 | Cost Item | China A-shares | Hong Kong | US | Crypto (OKX) |
 |--------|-----|------|------|-----------|
-| Commission (one way) | 0.025% | 0.05% | 0 (zero commission) | 0.08% (maker) |
+| Commission (one way) | 0.025% | 0.05% | 0 by default | 0.08% (maker) |
 | Stamp duty | 0.05% (sell) | 0.1% (both sides) | 0 | 0 |
 | Bid-ask spread | 0.03-0.1% | 0.05-0.2% | 0.01-0.05% | 0.01-0.05% |
 | Total one-way | ~0.1% | ~0.2% | ~0.03% | ~0.1% |
@@ -211,7 +211,11 @@ Implicit cost:
 **Recommendations**:
 - China A-shares: `commission = 0.001` (conservative, includes all costs)
 - Crypto: `commission = 0.001` (including slippage)
-- Hong Kong / US equities: `commission = 0.001-0.002`
+- US equities: `slippage_us = 0.0005` means 5 bps per side applied to execution
+  prices. Fees default to zero. Use `commission_per_share`, `commission_min`
+  and sell-side `sec_fee_rate` on single-market US runs. Generic nonzero
+  `commission` is rejected.
+- Hong Kong: configure `hk_commission` and `slippage_hk` separately.
 
 ## Backtest Execution Assumptions
 

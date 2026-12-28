@@ -48,6 +48,10 @@
 
 ---
 
+## 研究工作流升级
+
+已接入研究台、研究课题、Alpha 因子组合、研究实验室、策略模拟和任务收件箱。两个模拟入口的区别、自动化开关与报告版本核对方法见[本地使用说明](UPSTREAM_PORTS.md)。
+
 ## 本地新增：模拟交易与估值回退
 
 - **模拟交易**：从侧栏进入 `/paper-trading`，使用虚拟资金创建账户，手动结算已完成日线并查看持仓、成交、拒单和净值。CLI 提供 `vibe-trading paper`，API 和 MCP 共用同一模拟引擎，不调用券商下单接口。
@@ -318,7 +322,7 @@ Vibe-Trading 是一个开源研究工作台，用于把金融问题转化为可�
 | **运行分析师团队** | 面向投资、量化、加密、宏观和风控工作流的多智能体研究评审。 |
 | **把研究接入 IM 通道** | 通过 WebSocket、Telegram、Slack、Discord、Matrix、WhatsApp、Signal、QQ/NapCat、微信/企业微信、飞书/Lark、钉钉、Teams、email、Mochat，在 CLI、REST 和 Web UI 中管理同一套 session runtime。 |
 | **交付可用成果** | 报告、TradingView Pine Script、TDX、MetaTrader 5、MCP tools，以及可延续的研究 sessions。 |
-| **跑预置 alpha zoo 横评** | 465 个 alpha 因子（Qlib 158 + Kakushadze 101 + GTJA 191 + academic + PIT-safe fundamental），一行 CLI 在你选的 universe 上算 IC + IR + alive/reversed/dead 分类 |
+| **跑预置 alpha zoo 横评** | 478 个 alpha 因子（Qlib 158 + Kakushadze 101 + GTJA 191 + academic + PIT-safe fundamental），一行 CLI 在你选的 universe 上算 IC + IR + alive/reversed/dead 分类 |
 | **识别相关性状态** | `/correlation` 界面上的边密度 + 迟滞时间线，显示市场何时融合为一个板块——属于描述性风险上下文，而非交易信号。 |
 
 ---
@@ -418,16 +422,21 @@ vibe-trading connector install /tmp/my-broker
 
 ## 📡 数据源与智能 Fallback
 
-一次 `get_market_data` 调用，**23 个免费行情数据源**（另有可选付费市场 **QVeris**）。设 `source: "auto"`——loader 按符号自动选源，再沿按 **被封 IP 风险** 排序的同市场链向下走（永不封的公开源在前，限速 / 需 key 的在后）。零配置，无单点故障。
+`get_market_data` 默认按标的选择数据源。一个请求里的部分标的取数失败时，已取得的行情会保留，后续来源只重试缺失的标的。可在设置中调整市场的选源顺序。
+
+**从旧版本升级时，请重新获取盘中历史数据。** 新缓存区分时区、时间边界和价格校验策略。旧回测不会被改写。日线沿用交易所的交易日期，盘中 K 线用带 UTC 偏移量的开盘时刻标记。回测详情可切换本地时间和原始时区。Agent 解释“昨天”等相对日期时默认使用服务所在电脑的时区，远程部署可设置 `VIBE_TRADING_USER_TIMEZONE=Asia/Shanghai` 等 IANA 时区。
+
+行情结果的 `_provenance` 记录实际来源、成交量单位和可用的时区信息。工具对未返回的标的给出 `_diagnostics`，列出各来源的失败原因和恢复建议。超过行数上限时，`data` 是抽样结果，`last_rows` 保留原序列最后两行。计算完整区间指标时请用 `max_rows=0`，并检查交易日是否连续。
 
 | Source | Markets | Auth | Role |
 |--------|---------|------|------|
-| `tencent` | A-share + HK | none | never IP-banned |
+| `tencent` | A-share + HK | none | 日线 |
+| `hithink` | A 股 | API Key | 可选日线来源，支持从日线聚合周线和月线 |
 | `mootdx` | A-share（仅显式使用） | none | 2026-10 起移出默认链：TDX 服务器不再响应其客户端协议 |
 | `eastmoney` | A / US / HK | none | OHLCV + deep fundamentals & flow tools (throttled) |
 | `baostock` · `akshare` | A (+ US/HK/futures/macro/fx) | none | free fallbacks |
 | `tushare` | A / HK / futures / fund / macro | token | richest A-share |
-| `yahoo` | 美股 / 港股 / 加拿大 / 英国 | none | direct chart/quotes/options；TSX `.TO` / TSXV `.V`；LSE `.L` 按明示币种归一化 |
+| `yahoo` | A 股 / 美股 / 港股 / 加拿大 / 英国 | none | direct chart/quotes/options；TSX `.TO` / TSXV `.V`；LSE `.L` 按明示币种归一化 |
 | `sina` · `stooq` | 美股 | none | K-line to 1984 · EOD CSV |
 | `yfinance` | 美股 / 港股 / 加拿大 / 英国 | none | wrapper；TSX `.TO` / TSXV `.V`；LSE `.L` 遵守同一 GBP/GBp 合同 |
 | `longbridge` | 美股 / 港股 | App Key + App Secret + Access Token | 可选历史 OHLCV 数据源；需安装可选 SDK |
@@ -440,9 +449,10 @@ vibe-trading connector install /tmp/my-broker
 | `india_broker` | 印度（NSE/BSE） | 券商登录 | 只读 Zerodha / Shoonya / Dhan bars，服务 `.NS` / `.BO`（fallback 链尾） |
 | `local` | any | none | your own CSV / Parquet / DuckDB via `local:` prefix |
 
-**Fallback 链（按被封 IP 风险排序）：**
+**默认候选顺序**（受重试上限和来源可用性限制）
 
-- **A股** → `tencent` · `eastmoney` · `baostock` · `akshare` · `tushare` · `local`
+- **A 股日线** → `tencent` · `hithink`（已配置时） · `eastmoney` · `baostock` · `akshare` · `tushare` · `local`
+- **A 股盘中行情** → `eastmoney` · `tushare` · `yahoo` · `local`。Yahoo 的 A 股小时线由 15 分钟数据按上下午交易时段分别聚合，历史范围取决于该源的 15 分钟覆盖。
 - **美股** → `yahoo` · `stooq` · `sina` · `eastmoney` · `yfinance` · `tiingo` · `fmp` · `finnhub` · `alphavantage` · `longbridge` · `akshare` · `local`
 - **港股** → `tencent` · `eastmoney` · `yahoo` · `futu` · `akshare` · `yfinance` · `tushare` · `longbridge` · `local`
 - **印度（NSE/BSE）** → `yahoo` · `yfinance` · `india_broker` · `local`
@@ -500,22 +510,22 @@ LONGBRIDGE_ACCESS_TOKEN=...
 为保持主 README 易读，详细清单折叠在下方。需要检查可用构件时可展开查看。
 
 <details>
-<summary><b>Finance Skill Library</b> <sub>9 个类别中的 92 个 skills</sub></summary>
+<summary><b>Finance Skill Library</b> <sub>9 个类别中的 96 个 skills</sub></summary>
 
-- 📊 92 个专业金融 skills，分布在 9 个类别中
+- 📊 96 个专业金融 skills，分布在 9 个类别中
 - 🌐 覆盖传统市场、加密与 DeFi
 - 🔬 从数据源到量化研究的完整能力链路
 
 | 类别 | Skills | 示例 |
 |------|--------|------|
-| Data Source | 11 | `data-routing`, `tushare`, `yfinance`, `okx-market`, `akshare`, `mootdx`, `ccxt`, `eastmoney`, `sec-edgar`, `qveris`, `a-stock-data` |
-| Strategy | 20 | `strategy-generate`, `cross-market-strategy`, `technical-basic`, `candlestick`, `ichimoku`, `elliott-wave`, `smc`, `multi-factor`, `ml-strategy`, `serenity-skill` |
-| Analysis | 23 | `factor-research`, `correlation-regime`, `macro-analysis`, `global-macro`, `valuation-model`, `investor-lenses`, `credit-analysis`, `dividend-analysis` |
-| Asset Class | 9 | `options-strategy`, `options-advanced`, `convertible-bond`, `etf-analysis`, `asset-allocation`, `sector-rotation` |
-| Crypto | 7 | `perp-funding-basis`, `liquidation-heatmap`, `stablecoin-flow`, `defi-yield`, `onchain-analysis` |
-| Flow | 8 | `hk-connect-flow`, `us-etf-flow`, `edgar-sec-filings`, `financial-statement`, `adr-hshare` |
-| Tool | 10 | `backtest-diagnose`, `report-generate`, `pine-script`, `doc-reader`, `web-reader`, `vnpy-export`, `trade-journal` |
-| Research | 3 | `alpha-zoo`, `strategy-dev-manager`, `strategy-discovery` |
+| Data Source | 11 | `a-stock-data`, `akshare`, `ccxt`, `data-routing`, `eastmoney`, `mootdx`, `okx-market`, `qveris`, `sec-edgar`, `tushare`, `yfinance` |
+| Strategy | 21 | `bottleneck-hunter`, `candlestick`, `chanlun`, `cross-market-strategy`, `elliott-wave`, `event-driven`, `execution-model`, `harmonic`, `ichimoku`, `minute-analysis`, `ml-strategy`, `multi-factor`, `pair-trading`, `seasonal`, `serenity-skill`, `smc`, `strategy-generate`, `technical-basic`, `thesis-tracker`, `trading-plan`, `volatility` |
+| Analysis | 24 | `behavioral-finance`, `commodity-analysis`, `correlation-analysis`, `correlation-regime`, `credit-analysis`, `deep-company-series`, `dividend-analysis`, `earnings-forecast`, `earnings-revision`, `factor-research`, `financial-facts`, `global-macro`, `investor-lenses`, `macro-analysis`, `management-deep-dive`, `market-microstructure`, `performance-attribution`, `private-company-research`, `quant-statistics`, `research-discipline`, `risk-analysis`, `sentiment-analysis`, `shadow-account`, `valuation-model` |
+| Asset Class | 9 | `asset-allocation`, `convertible-bond`, `etf-analysis`, `fund-analysis`, `hedging-strategy`, `options-advanced`, `options-payoff`, `options-strategy`, `sector-rotation` |
+| Crypto | 7 | `crypto-derivatives`, `defi-yield`, `liquidation-heatmap`, `onchain-analysis`, `perp-funding-basis`, `stablecoin-flow`, `token-unlock-treasury` |
+| Flow | 8 | `adr-hshare`, `corporate-events`, `edgar-sec-filings`, `financial-statement`, `fundamental-filter`, `hk-connect-flow`, `research-goal`, `us-etf-flow` |
+| Tool | 11 | `backtest-diagnose`, `doc-reader`, `geopolitical-risk`, `pine-script`, `quantlib-index`, `regulatory-knowledge`, `report-generate`, `social-media-intelligence`, `trade-journal`, `vnpy-export`, `web-reader` |
+| Research | 4 | `alpha-zoo`, `research-projects`, `strategy-dev-manager`, `strategy-discovery` |
 | Risk Analysis | 1 | `ashare-pre-st-filter` |
 
 </details>
@@ -563,12 +573,16 @@ LONGBRIDGE_ACCESS_TOKEN=...
 </details>
 
 <details>
-<summary><b>Broker Connectors</b> <sub>14 家券商——读取 + 模拟盘，支持的券商可受约束实盘</sub></summary>
+<summary><b>Broker Connectors</b> <sub>20 家券商——读取 + 模拟盘，支持的券商可受约束实盘</sub></summary>
 
-连接器优先（connector-first）的配置档。多数连接器支持读取 + 模拟盘下单 —— IBKR 只读，Robinhood 只有实盘（没有模拟盘），Trading 212 连模拟盘下单也一律拒绝；实盘下单受用户定义的 mandate 约束（标的白名单、下单规模 / 敞口上限、每日交易次数上限、即时 kill switch），且从不托管资金——由券商执行。下单类工具不经 MCP 暴露（仅 agent + CLI）。研究 / 回测路径在结构上被隔离，无法触达任何实盘端点。
+此版本保留原有模拟交易，并增加账户核验和持仓分析。IBKR、Robinhood、Trading212、mStock、OpenAlgo、Scalable 与 Toss 不提供可写模拟账户。请按账户实际权限和 SDK 支持范围使用。
 
 | Broker | 市场 | 能力 |
 |--------|------|------|
+| **KIS** · **Toss** | KR | 连接器及账户读取 |
+| **mStock** · **OpenAlgo** | IN | 行情与账户读取 |
+| **Scalable** | EU | MCP 账户读取 |
+| **Upbit** | Crypto | 现货数据 |
 | **IBKR** | global | 本地 TWS / Gateway，只读 |
 | **Robinhood** | US | Agentic MCP（桌面 OAuth）——读取 + 受约束实盘 |
 | **Tiger** | US / HK / A | 读取 + 模拟盘 + 受约束实盘 |
@@ -610,9 +624,9 @@ LONGBRIDGE_ACCESS_TOKEN=...
 </details>
 
 <details>
-<summary><b>Alpha Zoo</b> <sub>465 个预置 alpha，覆盖 5 个家族</sub></summary>
+<summary><b>Alpha Zoo</b> <sub>478 个预置 alpha，覆盖 5 个家族</sub></summary>
 
-- 🧬 465 个横截面 alpha，算子层即禁用 lookahead
+- 🧬 478 个横截面 alpha，算子层即禁用 lookahead
 - 📈 一条 CLI 命令完成 IC + IR + alive/reversed/dead 分类
 - 🔬 AST 纯函数门禁 + 300 行 lookahead 哨兵测试 + `pytest-socket` 网络阻断
 - 📦 Qlib 部分附 Apache-2 出处声明；每个 zoo 一份 `LICENSE.md`，声明公式属于数学内容
@@ -631,7 +645,7 @@ LONGBRIDGE_ACCESS_TOKEN=...
 </details>
 
 <details>
-<summary><b>Backtest Engines</b> <sub>10 个引擎 + options portfolio，跨市场 composite</sub></summary>
+<summary><b>Backtest Engines</b> <sub>13 个引擎 + options portfolio，跨市场 composite</sub></summary>
 
 | 引擎 | 市场 | 说明 |
 |------|------|------|
@@ -651,7 +665,7 @@ Bar 周期：1m / 5m / 15m / 30m / 1H / 4H / 1D，以及由日线合成的周线
 </details>
 
 <details>
-<summary><b>Quant Library</b> <sub>23 个模块 306 个经测试的函数，四条通路皆可调用</sub></summary>
+<summary><b>Quant Library</b> <sub>27 个模块 314 个经测试的函数，四条通路皆可调用</sub></summary>
 
 `src/quantlib` 为 agent 需要的每一块金融数学各提供**一份**经测试的实现。skill 现在是
 **import** 这些函数，而不再把公式抄在 markdown 代码块里——如果你在某个 `SKILL.md`
@@ -770,6 +784,7 @@ vibe-trading run -p "Backtest a BTC-USDT 20/50 moving-average strategy for 2024 
 > |------|------|
 > | `vibe-trading` | 交互式 CLI / TUI |
 > | `vibe-trading serve` | 启动 FastAPI web server |
+> | `vibe-trading duplex [--session ID] [--port 8899]` | 连接运行中的本机 API，研究时可追加指令。`/jobs` 查看任务，`/pending` 查看队列，`/discard ID` 撤回，`/continue` 继续处理，`/cancel [任务 ID]` 停止。`/fork [轮次 ID] [标题]` 创建并进入分支。`/quit` 退出终端后服务继续运行。 |
 > | `vibe-trading-mcp` | 启动 MCP server（用于 Claude Desktop、OpenClaw、Cursor 等） |
 
 ```bash
@@ -916,7 +931,7 @@ Vibe-Trading 是高度依赖工具的智能体：skills、backtests、memory 和
 vibe-trading               # interactive TUI
 vibe-trading run -p "..."  # single run
 vibe-trading serve         # API server
-vibe-trading alpha list    # 浏览 465 个预置 alpha；支持 show / bench / compare / export-manifest 子命令
+vibe-trading alpha list    # 浏览 478 个预置 alpha；支持 show / bench / compare / export-manifest 子命令
 vibe-trading playbook list # 五个定时研究模板；支持 show / create 子命令
 vibe-trading channels status --local  # 检查 IM 通道配置和依赖安装提示
 vibe-trading provider doctor  # 打印脱敏后的 provider/proxy/依赖诊断
@@ -931,6 +946,7 @@ vibe-trading provider doctor  # 打印脱敏后的 provider/proxy/依赖诊断
 | `/model` | 切换 LLM provider 与模型 |
 | `/memory` | 查看 / 管理持久记忆 |
 | `/history` | 浏览并恢复历史会话 |
+| `/fork` | 通过本机 API 从最近一次已完成的回答或指定轮次创建分支。普通交互模式会显示新会话 ID，并保持当前对话。 |
 | `/goal` | 启动 / 查看金融研究 goal |
 | `/search` | 跨全部会话全文检索 |
 | `/swarm` | 多 agent 预设（投委会 / 量化 / 风控） |
@@ -1123,13 +1139,29 @@ vibe-trading run -p "Summarize the key risks and beats/misses from this earnings
 vibe-trading serve --port 8899
 ```
 
+### 研究过程中继续对话
+
+- 在智能体页面直接发送补充要求，例如“改用周线，再和行业指数比较”。消息会按顺序加入当前研究。若本轮已开始输出最终回复，或新消息需要不同的工具权限或思考强度，系统会接着开启下一轮。每个会话最多等待 20 条消息，每条最多 5,000 个字符。停止后可以撤回或继续处理尚未送达的消息。
+- 点击已完成回复下的「从此处分叉」，新会话会保留截至该回复的对话和压缩边界。未完成任务、交易授权、后台任务和原始运行目录不会复制。
+- 「后台任务」可以查看和停止其他会话中的工作。关闭页面或切换会话后，请保持后端运行。若服务重启，运行中的任务会标记为中断，系统不会自动重跑。停止外部只读请求时，已经发出的网络请求可能仍会结束，迟到的结果会被丢弃。
+- 默认情况下，支持后台执行的行情、新闻、财报等查询及独立回测在运行 5 秒后或收到新指令时可以转入后台。每个会话最多保留 4 个待处理任务。回测使用独立目录，只复制 `config.json` 和 `code/signal_engine.py`，单份文件上限为 8 MiB。需要工作区其他文件的策略可设 `VIBE_TRADING_BACKGROUND_AFTER_SECONDS=0` 保留原执行方式。
+- **自动汇总可能产生额外模型费用。** 后台任务完成且会话空闲时，系统会用禁用工具的文本轮次汇报结果。设置 `VIBE_TRADING_BACKGROUND_WAKE=0` 可改为下一条消息或手动汇总时再读取。设置 `VIBE_TRADING_BACKGROUND_LIMIT` 可调整任务上限，取值为 1 到 32。
+
 | Method | Endpoint | 说明 |
 |--------|----------|------|
 | `GET` | `/runs` | 列出 runs |
 | `GET` | `/runs/{run_id}` | Run 详情 |
 | `GET` | `/runs/{run_id}/pine` | 多平台指标导出 |
 | `POST` | `/sessions` | 创建 session |
-| `POST` | `/sessions/{id}/messages` | 发送消息 |
+| `POST` | `/sessions/{id}/messages` | 发送消息。会话忙时返回 202 和排队编号 |
+| `GET` | `/sessions/{id}/pending-inputs` | 查看待处理消息 |
+| `DELETE` | `/sessions/{id}/pending-inputs/{input_id}` | 撤回尚未送达的消息 |
+| `POST` | `/sessions/{id}/pending-inputs/resume` | 继续处理队首消息，队列为空时汇总已完成的后台任务 |
+| `POST` | `/sessions/{id}/fork` | 传入已完成回复的 `turn_id` 和可选 `title`，创建独立会话 |
+| `GET` | `/sessions/activity` | 列出正在运行或等待处理的会话 |
+| `GET` | `/sessions/{id}/activity` | 查看当前轮次、排队数量和后台任务 |
+| `POST` | `/sessions/{id}/background/{task_id}/cancel` | 停止该会话的一项后台任务 |
+| `POST` | `/sessions/{id}/cancel` | 停止当前轮次和后台任务，保留未送达的消息 |
 | `GET` | `/sessions/{id}/events` | SSE event stream |
 | `POST` | `/upload` | 上传文档、数据文件或图片 |
 | `GET` | `/swarm/presets` | 列出 swarm presets |
@@ -1232,7 +1264,7 @@ POST `{}` 即按模板自身的建议节奏和默认变量排程。渲染后的�
 
 在**设置 → 行情数据**中填写[同花顺密钥](https://fuyao.aicubes.cn/admin/)，测试 A 股行情快照后保存。CLI 和 MCP 进程也可以通过 `HITHINK_FINANCE_API_KEY` 配置。A 股历史行情、快照、新闻、公告和财报可指定 `source="hithink"`，自动模式支持其他来源回退。研究用历史 K 线采用前复权，成交量按手返回，每手 100 股。快照成交量以股为单位。核实公告措辞时请打开原文链接。
 
-Vibe-Trading 为任何 MCP-compatible client 暴露 87 个 MCP tools。它作为 stdio subprocess 运行，无需 server setup。核心 research tools 对港股/美股/加密零 API key 可用；trading connector tools 使用当前选择的 connector profile；只有 `run_swarm` 需要 LLM key。
+Vibe-Trading 为任何 MCP-compatible client 暴露 101 个 MCP tools。它作为 stdio subprocess 运行，无需 server setup。核心 research tools 对港股/美股/加密零 API key 可用；trading connector tools 使用当前选择的 connector profile；只有 `run_swarm` 需要 LLM key。
 
 **环境变量：** server 由 client 自己 spawn，因此在 shell 里 `export` 永远传不进去 —— 请写在 client 的 `env` 块里。生成的回测代码被限制在 allowed run roots 内，所以要把结果写进你自己的工作目录，需要 `VIBE_TRADING_ALLOWED_RUN_ROOTS`：
 
@@ -1288,7 +1320,7 @@ vibe-trading-mcp --transport sse   # legacy SSE (deprecated)
 
 </details>
 
-**暴露的 MCP tools（87）：** `list_skills`, `load_skill`, `start_research_goal`, `get_research_goal`, `add_goal_evidence`, `update_research_goal_status`, `backtest`, `paper_trade_step`, `paper_trade_reconcile`, `factor_analysis`, `alpha_zoo`, `alpha_bench`, `analyze_options`, `analyze_options_payoff`, `pattern_recognition`, `read_url`, `read_document`, `web_search`, `write_file`, `read_file`, `read_run_artifact`, `list_strategies`, `query_strategies`, `get_strategy_evidence`, `refresh_strategy_evidence`, `list_swarm_presets`, `run_swarm`, `get_market_data`, `get_fund_flow`, `get_dragon_tiger`, `get_northbound_flow`, `get_southbound_flow`, `get_margin_trading`, `get_block_trades`, `get_shareholder_count`, `get_lockup_expiry`, `get_sector_info`, `get_research_reports`, `get_stock_news`, `get_ashare_announcements`, `get_ashare_quote`, `get_sec_filings`, `get_financial_statements`, `get_options_chain`, `get_stock_profile`, `screen_market`, `search_symbol`, `get_macro_series`, `get_cot_positions`, `get_public_series`, `iwencai_search`, `qveris_search`, `qveris_inspect`, `qveris_execute`, `get_institutional_holdings`, `etf_holdings`, `prediction_market`, `research_papers`, `get_swarm_status`, `get_run_result`, `list_runs`, `reap_stale_runs`, `retry_run`, `analyze_trade_journal`, `extract_shadow_strategy`, `run_shadow_backtest`, `render_shadow_report`, `scan_shadow_signals`, `trading_connections`, `trading_select_connection`, `trading_check`, `trading_account`, `trading_positions`, `trading_orders`, `trading_quote`, `trading_history`, `quantlib_call`, `cashflow_performance`, `orderbook_depth`, `sentiment`, `technical_indicators`, `get_fundamentals`, `tencent_quote`, `ths_hot_reason`, `hsgt_realtime`, `cninfo_announcements`, `sina_financial_report`.
+**暴露的 MCP tools（101）：** `list_skills`, `load_skill`, `start_research_goal`, `get_research_goal`, `add_goal_evidence`, `update_research_goal_status`, `backtest`, `paper_trade_step`, `paper_trade_reconcile`, `factor_analysis`, `alpha_zoo`, `alpha_bench`, `analyze_options`, `analyze_options_payoff`, `pattern_recognition`, `read_url`, `read_document`, `web_search`, `write_file`, `read_file`, `read_run_artifact`, `list_strategies`, `query_strategies`, `get_strategy_evidence`, `refresh_strategy_evidence`, `list_swarm_presets`, `run_swarm`, `get_market_data`, `get_fund_flow`, `get_dragon_tiger`, `get_northbound_flow`, `get_southbound_flow`, `get_margin_trading`, `get_block_trades`, `get_shareholder_count`, `get_lockup_expiry`, `get_sector_info`, `get_research_reports`, `get_stock_news`, `get_ashare_announcements`, `get_ashare_quote`, `get_sec_filings`, `get_financial_statements`, `get_options_chain`, `get_stock_profile`, `screen_market`, `search_symbol`, `get_macro_series`, `get_cot_positions`, `get_public_series`, `iwencai_search`, `qveris_search`, `qveris_inspect`, `qveris_execute`, `get_institutional_holdings`, `etf_holdings`, `prediction_market`, `research_papers`, `get_swarm_status`, `get_run_result`, `list_runs`, `reap_stale_runs`, `retry_run`, `analyze_trade_journal`, `extract_shadow_strategy`, `run_shadow_backtest`, `render_shadow_report`, `scan_shadow_signals`, `trading_connections`, `trading_select_connection`, `trading_check`, `trading_account`, `trading_positions`, `trading_orders`, `trading_quote`, `trading_history`, `quantlib_call`, `cashflow_performance`, `orderbook_depth`, `sentiment`, `technical_indicators`, `get_fundamentals`, `tencent_quote`, `ths_hot_reason`, `hsgt_realtime`, `cninfo_announcements`, `sina_financial_report`., `project`, `project_write`, `paper_account`, `paper_trade`, `list_desk_presets`, `run_desk`, `desk_runs`, `research_lab`, `list_backtest_runs`, `history_data`, `get_fund_nav`, `get_cn_macro_series`, `get_cn_announcements`, `search_broker_reports`
 
 ### SWARM 的外部 MCP tools
 
@@ -1312,7 +1344,7 @@ npx clawhub@latest install vibe-trading --force
 <details>
 <summary><b>OpenSpace — 自进化 skills</b></summary>
 
-全部 92 个 finance skills 都发布在 [open-space.cloud](https://open-space.cloud)，并通过 OpenSpace 的自进化引擎自主演进。
+全部 96 个 finance skills 都发布在 [open-space.cloud](https://open-space.cloud)，并通过 OpenSpace 的自进化引擎自主演进。
 
 要配合 OpenSpace 使用，请将两个 MCP servers 都加入你的 agent config：
 
@@ -1334,7 +1366,7 @@ npx clawhub@latest install vibe-trading --force
 }
 ```
 
-OpenSpace 会自动发现全部 92 个 skills，启用 auto-fix、auto-improve 和社区分享。在任意已连接 OpenSpace 的智能体中，可通过 `search_skills("finance backtest")` 搜索 Vibe-Trading skills。
+OpenSpace 会自动发现全部 96 个 skills，启用 auto-fix、auto-improve 和社区分享。在任意已连接 OpenSpace 的智能体中，可通过 `search_skills("finance backtest")` 搜索 Vibe-Trading skills。
 
 </details>
 
@@ -1644,13 +1676,13 @@ Vibe-Trading/
 ├── agent/                          # 后端（Python）
 │   ├── cli/                        # CLI 包 —— 交互式 TUI + 子命令
 │   ├── api_server.py               # FastAPI server —— runs、sessions、upload、swarm、SSE
-│   ├── mcp_server.py               # MCP server —— 87 个工具，面向 OpenClaw / Claude Desktop
+│   ├── mcp_server.py               # MCP server —— 101 个工具，面向 OpenClaw / Claude Desktop
 │   │
 │   ├── src/
 │   │   ├── agent/                  # ReAct agent 内核
 │   │   │   ├── loop.py             #   5 层上下文压缩 + 读/写工具批处理
 │   │   │   ├── context.py          #   system prompt + 持久记忆自动召回
-│   │   │   ├── skills.py           #   skill loader（92 个内置 + 通过 CRUD 创建的用户 skill）
+│   │   │   ├── skills.py           #   skill loader（96 个内置 + 通过 CRUD 创建的用户 skill）
 │   │   │   ├── tools.py            #   tool 基类 + 注册表
 │   │   │   ├── memory.py           #   每个 run 的轻量 workspace 状态
 │   │   │   ├── frontmatter.py      #   共享的 YAML frontmatter 解析器
@@ -1659,7 +1691,7 @@ Vibe-Trading/
 │   │   ├── memory/                 # 跨 session 持久记忆
 │   │   │   └── persistent.py       #   基于文件的记忆（~/.vibe-trading/memory/）
 │   │   │
-│   │   ├── tools/                  # 121 个自动发现的 agent 工具
+│   │   ├── tools/                  # 130 个自动发现的 agent 工具
 │   │   │   ├── backtest_tool.py    #   运行回测
 │   │   │   ├── remember_tool.py    #   跨 session 记忆（save/recall/forget）
 │   │   │   ├── skill_writer_tool.py #  skill CRUD（save/patch/delete/file）
@@ -1668,7 +1700,7 @@ Vibe-Trading/
 │   │   │   ├── web_search_tool.py  #   DuckDuckGo 网络搜索
 │   │   │   └── ...                 #   bash、文件 I/O、因子分析、期权、alpha 浏览 + 横评等
 │   │   │
-│   │   ├── factors/                # Alpha Zoo —— 5 个家族共 465 个 alpha
+│   │   ├── factors/                # Alpha Zoo —— 5 个家族共 478 个 alpha
 │   │   │   ├── base.py             #   19 个算子（rank/scale/ts_*/delta/decay_linear/safe_div/vwap）
 │   │   │   ├── registry.py         #   纯 AST 元数据加载 + 惰性计算 + sanity 校验
 │   │   │   ├── bench_runner.py     #   IC + alive/reversed/dead 分类
@@ -1677,7 +1709,7 @@ Vibe-Trading/
 │   │   ├── api/                    # FastAPI 路由模块
 │   │   │   └── alpha_routes.py     #   /alpha/list、/alpha/{id}、/alpha/bench、SSE 流
 │   │   │
-│   │   ├── skills/                 # 9 个类别共 92 个 finance skills（每个一份 SKILL.md）
+│   │   ├── skills/                 # 9 个类别共 96 个 finance skills（每个一份 SKILL.md）
 │   │   ├── swarm/                  # Swarm DAG 执行引擎
 │   │   │   └── presets/            #   30 个 swarm preset YAML 定义
 │   │   ├── session/                # 多轮对话 + FTS5 session 搜索
@@ -1685,7 +1717,7 @@ Vibe-Trading/
 │   │
 │   └── backtest/                   # 回测引擎
 │       ├── engines/                #   8 个引擎 + 跨市场 composite 引擎 + options_portfolio
-│       ├── loaders/                #   28 个数据源：tushare、okx、nobitex、wallex、binance、yfinance、akshare、baostock、tencent、hithink、mootdx、ccxt、futu、pykrx、local、eastmoney、sina、stooq、yahoo、finnhub、alphavantage、tiingo、fmp、longbridge、mt5、qveris、india_broker、tickerall
+│       ├── loaders/                #   29 个数据源：tushare、okx、nobitex、wallex、binance、yfinance、akshare、baostock、tencent、hithink、gildata、mootdx、ccxt、futu、pykrx、local、eastmoney、sina、stooq、yahoo、finnhub、alphavantage、tiingo、fmp、longbridge、mt5、qveris、india_broker、tickerall
 │       │   ├── base.py             #   DataLoader Protocol
 │       │   └── registry.py         #   Registry + 自动 fallback 链路
 │       └── optimizers/             #   MVO、equal vol、max div、risk parity
@@ -1751,7 +1783,7 @@ Vibe-Trading 是 **[HKUDS](https://github.com/HKUDS)** 智能体生态的一部�
 | **Data Bridge** | 自带数据：本地 CSV/Parquet/SQL connectors 与 schema mapping | 本地加载器已发布 |
 | **Options Lab** | Vol surface、Greeks dashboard、payoff/scenario explorer | Planned |
 | **Portfolio Studio** | Risk x-ray、constraints、turnover-aware optimizer、rebalance notes | Turnover-aware optimizer **已发布 0.1.11**；其余 Planned |
-| **Alpha Zoo** | 465 个预置 alpha 因子（Qlib 158 + Kakushadze 101 + GTJA 191 + academic + fundamental），一行 CLI 跑横评，agent 集成，Web UI 浏览 | **已发布 0.1.8**，延续至 0.1.12 |
+| **Alpha Zoo** | 478 个预置 alpha 因子（Qlib 158 + Kakushadze 101 + GTJA 191 + academic + fundamental），一行 CLI 跑横评，agent 集成，Web UI 浏览 | **已发布 0.1.8**，延续至 0.1.12 |
 | **Strategy Development Manager** | 把论文 / 券商研报注册为因子与策略，配持久化 store + 自动化 IC/Sharpe 衰减生命周期 | **已发布 0.1.11** |
 | **Correlation Regime** | 叠加在 `/correlation` 上的边密度 + 迟滞状态时间线——识别市场何时融合为一个板块 | **已发布 0.1.12** |
 | **Research Delivery** | 通过 Slack / Telegram / email-style IM channels 发送定时 briefs 与实时研究 sessions | 调度器 + IM Runtime 已发布 |

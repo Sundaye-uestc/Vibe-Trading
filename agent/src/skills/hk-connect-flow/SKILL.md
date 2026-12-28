@@ -1,7 +1,8 @@
 ---
 name: hk-connect-flow
-description: Stock Connect (Shanghai/Shenzhen-Hong Kong) fund flow analysis — Northbound (foreign into A-shares), Southbound (mainland into HK), sector allocation tracking, and cross-border arbitrage signals.
+description: "Stock Connect flows: northbound and southbound, sector allocation, cross-border signals. Use for China and Hong Kong capital-flow questions."
 category: flow
+tools: [get_southbound_flow]
 ---
 # Stock Connect Fund Flow Analysis
 
@@ -158,19 +159,21 @@ connect_score = {
 
 ```python
 # Daily Southbound net buy — 港股通（沪）/（深） channels, unit 100M HKD (亿).
-# Eastmoney datacenter primary; HKEX official daily statistics as keyless fallback:
+# Eastmoney datacenter primary (cross-verified against HKEX official daily
+# statistics); HKEX official report as keyless fallback (latest day snapshot):
 get_southbound_flow(lookback_days=20)
 ```
 
-> Do not read daily southbound flow from Tushare `moneyflow_hsgt`: its
-> `ggt_ss`/`ggt_sz`/`south_money` fields can represent cumulative net-bought
-> stock rather than daily flow.
+> ⚠️ Do NOT read daily southbound flow from tushare `moneyflow_hsgt`:
+> its `ggt_ss`/`ggt_sz`/`south_money` fields now carry the **cumulative**
+> net-bought stock (万亿-scale, near-constant day to day), not daily flow.
 
 ### Via Tushare (A-share perspective)
 
 ```python
-import tushare as ts
-pro = ts.pro_api()
+from src.data_gateway.skill_sources import tushare_client
+
+pro = tushare_client()
 
 # Daily Northbound/Southbound aggregate flows
 df = pro.moneyflow_hsgt(start_date="20260101", end_date="20260330")
@@ -186,14 +189,14 @@ df = pro.hsgt_top10(trade_date="20260328", market_type="1")  # 1=Shanghai, 3=She
 ### Via yfinance (HK perspective)
 
 ```python
-import yfinance as yf
+from src.data_gateway.skill_sources import yahoo_download
 
 # HK-listed stocks price data
-tencent = yf.download("0700.HK", start="2025-01-01", end="2026-03-30", progress=False)
-alibaba = yf.download("9988.HK", start="2025-01-01", end="2026-03-30", progress=False)
+tencent = yahoo_download("0700.HK", start="2025-01-01", end="2026-03-30", progress=False)
+alibaba = yahoo_download("9988.HK", start="2025-01-01", end="2026-03-30", progress=False)
 
 # AH Premium Index (proxy via Hang Seng indices)
-hsi = yf.download("^HSI", start="2025-01-01", end="2026-03-30", progress=False)
+hsi = yahoo_download("^HSI", start="2025-01-01", end="2026-03-30", progress=False)
 ```
 
 ### Key Data Points to Track

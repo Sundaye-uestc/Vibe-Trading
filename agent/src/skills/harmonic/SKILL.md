@@ -1,6 +1,6 @@
 ---
 name: harmonic
-description: Harmonic Patterns signal engine. Identifies XABCD five-point structures such as Gartley/Bat/Butterfly/Crab based on Fibonacci geometry, and generates trading signals in the PRZ (Potential Reversal Zone).
+description: "Harmonic pattern signal engine (Gartley, Bat, Butterfly, Crab) trading the reversal zone. Use to backtest harmonic patterns."
 category: strategy
 ---
 # Harmonic Patterns
@@ -41,3 +41,4 @@ engine falls back to the bundled detector.
 ## Signal Convention
 
 - `1` = long, `-1` = short, `0` = stand aside
+- A swing point is only known `swing_window` bars after it forms, so the signal is stamped on that confirmation bar, not on the swing bar itself (bundled detector only; the optional `pyharmonics` path is unchanged)

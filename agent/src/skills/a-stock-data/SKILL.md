@@ -267,6 +267,7 @@ def get_prefix(code: str) -> str:
 龙虎榜/解禁/融资融券/大宗交易/股东户数/分红 共用同一 base URL：
 
 ```python
+from src.data_gateway.reads import managed_reader
 import time
 import random
 import requests
@@ -284,6 +285,7 @@ EM_SESSION.headers.update({"User-Agent": UA})
 EM_MIN_INTERVAL = 1.0          # 两次东财请求最小间隔(秒)；批量筛选建议调大到 1.5~2
 _em_last_call = [0.0]          # 模块级上次请求时间戳
 
+@managed_reader
 def em_get(url: str, params: dict | None = None, headers: dict | None = None,
            timeout: int = 15, **kwargs):
     """东财统一请求入口：自动节流 + 复用 session + 默认 UA。
@@ -351,8 +353,10 @@ trades = client.transaction(symbol='688017', date='20260502')
 HTTP GET，GBK 编码，`~` 分隔 88 个字段，不封IP。
 
 ```python
+from src.data_gateway.reads import managed_reader
 import urllib.request
 
+@managed_reader
 def tencent_quote(codes: list[str]) -> dict[str, dict]:
     """
     批量拉取腾讯财经实时行情。
@@ -453,8 +457,10 @@ etf_quotes = tencent_quote(["510050", "510300"])
 **核心价值：** 返回时自带均线数据，无需本地计算。
 
 ```python
+from src.data_gateway.reads import managed_reader
 import requests
 
+@managed_reader
 def baidu_kline_with_ma(code: str, start_time: str = "") -> dict:
     """百度股市通K线 — 独有能力: 返回时自带 ma5/ma10/ma20 均价"""
     url = "https://finance.pae.baidu.com/selfselect/getstockquotation"
@@ -625,10 +631,12 @@ if it:
 ### 2.2 同花顺一致预期EPS（直连 basic.10jqka.com.cn）
 
 ```python
+from src.data_gateway.reads import managed_reader
 import requests
 import pandas as pd
 from io import StringIO
 
+@managed_reader
 def ths_eps_forecast(code: str) -> pd.DataFrame:
     """
     同花顺机构一致预期EPS。
@@ -663,6 +671,7 @@ print(df)
 需要 API Key + X-Claw Headers（SkillHub 2.0 强制要求）。
 
 ```python
+from src.data_gateway.reads import managed_reader
 import os
 import json
 import secrets
@@ -682,6 +691,7 @@ def _claw_headers(call_type: str = "normal") -> dict:
         "X-Claw-Trace-Id": secrets.token_hex(32),
     }
 
+@managed_reader
 def iwencai_search(query: str, channel: str = "report", size: int = 50) -> list[dict]:
     """
     iwencai 语义搜索。
@@ -710,6 +720,7 @@ def iwencai_search(query: str, channel: str = "report", size: int = 50) -> list[
         raise RuntimeError(f"iwencai error: {data.get('status_msg', '')}")
     return data.get("data") or []
 
+@managed_reader
 def iwencai_query(query: str, page: int = 1, limit: int = 50) -> list[dict]:
     """
     iwencai NL数据查询（结构化字段）。
@@ -769,9 +780,11 @@ for a in articles[:5]:
 **核心价值：** 不只告诉你"哪些走强"，还告诉你**"为什么走强"** —— 同花顺编辑部人工运营的题材标签。
 
 ```python
+from src.data_gateway.reads import managed_reader
 import requests
 import pandas as pd
 
+@managed_reader
 def ths_hot_reason(date: str = None) -> pd.DataFrame:
     """
     同花顺当日强势股归因。
@@ -842,6 +855,7 @@ print(df[["代码", "名称", "涨幅%", "题材归因"]].head(10))
 > **已知行业性问题：** eastmoney 全系北向数据自 2024-08 后净买额字段返回 NaN/0，属上游断供。已改为**本地 CSV 自缓存模式**——每次拉实时数据后自动写入本地 CSV，历史越跑越丰富。
 
 ```python
+from src.data_gateway.reads import managed_reader
 import requests
 import pandas as pd
 from pathlib import Path
@@ -855,6 +869,7 @@ HSGT_HEADERS = {
     "Referer": "https://data.hexin.cn/",
 }
 
+@managed_reader
 def hsgt_realtime() -> pd.DataFrame:
     """
     沪深股通当日实时分钟流向（含集合竞价 09:10–15:00，262 个时间点）。
@@ -1605,8 +1620,10 @@ for n in news[:5]:
 > 下面代码仅作历史参考，已不可用。
 
 ```python
+from src.data_gateway.reads import managed_reader
 import requests
 
+@managed_reader
 def cls_telegraph(page_size: int = 50) -> list[dict]:
     """
     财联社电报（全市场实时快讯）。
@@ -1754,8 +1771,10 @@ print(f"{info['name']}({info['code']}): 行业={info['industry']} 总市值={inf
 ### 6.4 新浪财报三表（资产负债表/利润表/现金流量表）
 
 ```python
+from src.data_gateway.reads import managed_reader
 import requests
 
+@managed_reader
 def sina_financial_report(code: str, report_type: str = "lrb", num: int = 8) -> list[dict]:
     """
     新浪财报三表。
@@ -1816,6 +1835,7 @@ llb = sina_financial_report("600519", "llb")
 ### 7.1 巨潮公告（直连 cninfo.com.cn）
 
 ```python
+from src.data_gateway.reads import managed_reader
 import requests
 from datetime import datetime
 
@@ -1828,6 +1848,7 @@ def _cninfo_ts_to_date(ts):
 # 巨潮 股票→orgId 映射（模块级缓存，首次调用时拉取一次，全程复用）
 _CNINFO_ORGID_MAP = {}
 
+@managed_reader
 def _cninfo_orgid(code: str) -> str:
     """查股票真实 orgId。巨潮 orgId 并非统一 `gssx0{code}` 格式（如 601318→9900002221、
     601398→jjxt0000019、688017→9900041602），硬编码会导致大量股票（尤其 601xxx 段）
@@ -1851,6 +1872,7 @@ def _cninfo_orgid(code: str) -> str:
         return f"gsbj0{code}"
     return f"gssz0{code}"
 
+@managed_reader
 def cninfo_announcements(code: str, page_size: int = 30) -> list[dict]:
     """
     巨潮公告全文检索。
@@ -1976,11 +1998,13 @@ def calc_peg(pe: float, cagr: float) -> float:
 ### 流程 A: 单票完整估值（30秒）
 
 ```python
+from src.data_gateway.reads import managed_reader
 import requests
 import urllib.request
 import math
 import pandas as pd
 
+@managed_reader
 def full_valuation(code: str) -> dict:
     """单票完整估值分析"""
     # 1. 腾讯实时行情

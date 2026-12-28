@@ -1,7 +1,8 @@
 ---
 name: research-goal
-description: Goal-driven finance research workflow: attach a research-only objective, track criteria, and add evidence while avoiding live trading execution.
+description: "Attach a research-only goal with criteria and evidence tracking. Use for multi-step research the user wants tracked to completion."
 category: flow
+tools: [start_research_goal, get_research_goal, add_goal_evidence, update_research_goal, update_research_goal_status]
 ---
 
 # Goal-Driven Finance Research
@@ -26,7 +27,8 @@ Do not start a goal for a tiny one-shot answer unless the user explicitly asks.
 3. Before continuing an existing task, call `get_research_goal`.
 4. After a market-data lookup, backtest, document read, web source, or manual reasoning step, call `add_goal_evidence`.
 5. Link evidence to a criterion using `criterion_id` or `criterion_index`.
-6. When all required criteria have been audited, call `update_research_goal_status`.
+6. If the objective wording needs tightening or correcting mid-research, call `update_research_goal` instead of starting a new goal; it edits the objective in place and keeps existing criteria and evidence.
+7. When all required criteria have been audited, call `update_research_goal_status`.
 
 ## Criteria Template
 
@@ -42,7 +44,9 @@ Use this shape when the user did not provide criteria:
 - Keep evidence short and concrete.
 - Prefer artifact-backed evidence when a tool produced a run or file.
 - Include `run_id`, `artifact_path`, `source_provider`, `source_type`, `symbol_universe`, `benchmark`, and `data_as_of` when known.
-- `tool_call_id` is traceability only. Completion needs verified evidence from an existing `run_id` or an allowed `artifact_path` with a matching sha256 hash.
+- For evidence backed by one specific tool result, copy that result's exact `tool_call_id` into `add_goal_evidence`; do not shorten, alias, or invent it.
+- `evidence_id` values such as `ev_...` identify rows in the research-goal ledger. They are used by goal audits and are never grounding source refs; do not write `ev_...::field` in a figures declaration.
+- `tool_call_id` preserves provenance but does not verify goal completion by itself. Completion still needs verified evidence from an existing `run_id` or an allowed `artifact_path` with a matching sha256 hash.
 - Do not mark live trading instructions as evidence. Refuse or reframe them as research-only analysis.
 
 ## Completion Rules

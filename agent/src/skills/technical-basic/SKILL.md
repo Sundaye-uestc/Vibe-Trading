@@ -1,6 +1,6 @@
 ---
 name: technical-basic
-description: Core technical indicator collection (trend EMA/ADX + mean-reversion BB/RSI + volume-price OBV/volume ratio), generates a composite signal via three-dimensional voting. Pure pandas implementation for any OHLCV data.
+description: "Core indicator signal engine voting across trend (EMA, ADX), mean reversion (Bollinger, RSI) and volume (OBV). Use for a standard technical-analysis backtest."
 category: strategy
 ---
 # Core Technical Indicator Collection
@@ -24,7 +24,8 @@ Three-dimensional voting mechanism:
 
 ## Key Implementation Details
 
-- RSI and ADX use **Wilder EWM** (`ewm(alpha=1/period)`), not a rolling mean
+- RSI uses the same SMA-seeded Wilder recursion as the indicator tool (`src.quantlib.indicators.compute_rsi`, flat value 100). ADX uses exponential smoothing.
+- Import the indicators from `src.quantlib.indicators`. Bollinger bands use population standard deviation (`ddof=0`).
 - Full ADX chain: +DM/-DM → TR → +DI/-DI → DX → ADX
 - OBV = `(volume * sign(close.diff())).cumsum()`
 
@@ -45,12 +46,6 @@ All parameters have default values and can be overridden at instantiation time:
 | rsi_overbought | 70 | RSI overbought threshold |
 | vol_ma_period | 20 | Volume moving-average period |
 | obv_ma_period | 20 | OBV moving-average period |
-
-## Dependencies
-
-```bash
-pip install pandas numpy requests
-```
 
 ## Signal Convention
 

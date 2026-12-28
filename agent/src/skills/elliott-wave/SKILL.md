@@ -1,6 +1,6 @@
 ---
 name: elliott-wave
-description: Elliott Wave Theory signal engine. Detects swing points through Zigzag, matches 5-wave impulse and 3-wave corrective structures, validates them with Fibonacci wave relationships, and generates trend-top / correction-complete signals. Pure in-house pandas implementation.
+description: "Elliott wave signal engine: zigzag swings, five-three wave structures, Fibonacci checks. Use to backtest wave-count signals."
 category: strategy
 ---
 # Elliott Wave Theory
@@ -45,12 +45,7 @@ Classic wave theory based on the core assumption that markets move in fractal wa
 
 Wave theory is highly subjective, and automatic counting can yield multiple interpretations. This implementation uses a "simplest effective single interpretation" strategy and would rather miss signals than misclassify them.
 
-## Dependencies
-
-```bash
-pip install pandas numpy requests
-```
-
 ## Signal Convention
 
 - `1` = long, `-1` = short, `0` = stand aside
+- A swing point is only known `swing_window` bars after it forms, so the signal is stamped on that confirmation bar, not on the swing bar itself

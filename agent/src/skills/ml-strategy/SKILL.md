@@ -1,6 +1,6 @@
 ---
 name: ml-strategy
-description: Machine-learning predictive strategy based on sklearn walk-forward training, feature engineering, and signal generation. Suitable for any OHLCV data.
+description: "Machine-learning signals with sklearn walk-forward training and feature engineering. Use to backtest a predictive ML strategy."
 category: strategy
 ---
 # Machine-Learning Predictive Strategy
@@ -27,6 +27,7 @@ import pandas as pd
 from sklearn.ensemble import RandomForestClassifier, GradientBoostingClassifier
 from sklearn.linear_model import LogisticRegression
 from sklearn.preprocessing import StandardScaler
+from src.quantlib.indicators import compute_bollinger, compute_rsi
 
 
 def validate_data(df: pd.DataFrame, min_rows: int = 300) -> bool:
@@ -72,20 +73,10 @@ def build_features(df: pd.DataFrame) -> pd.DataFrame:
     features["f_ma_ratio"] = c / c.rolling(20).mean()
     features["f_volume_ratio"] = v / v.rolling(20).mean()
 
-    # RSI(14) — guard: loss=0 in zero-volatility periods produces inf
-    delta = c.diff()
-    gain = delta.clip(lower=0).rolling(14).mean()
-    loss = (-delta.clip(upper=0)).rolling(14).mean()
-    rs = gain / loss.replace(0, np.nan)
-    features["f_rsi_14"] = 100 - (100 / (1 + rs))
-
-    # Bollinger Band position — guard: bb_upper == bb_lower when std=0
-    ma20 = c.rolling(20).mean()
-    std20 = c.rolling(20).std()
-    bb_upper = ma20 + 2 * std20
-    bb_lower = ma20 - 2 * std20
-    bb_range = (bb_upper - bb_lower).replace(0, np.nan)
-    features["f_bb_position"] = (c - bb_lower) / bb_range
+    features["f_rsi_14"] = compute_rsi(c, flat_value=100.0)
+    bands = compute_bollinger(c)
+    width = (bands["bb_upper"] - bands["bb_lower"]).replace(0, np.nan)
+    features["f_bb_position"] = (c - bands["bb_lower"]) / width
 
     # Intraday features
     features["f_high_low_ratio"] = (df["high"] - df["low"]) / c
@@ -147,29 +138,34 @@ def walk_forward_predict(
             X_train = X_train[valid]
             y_train = y_train[valid]
 
-            if len(X_train) < 50:
-                continue
+            # Too few rows, or a single class (a sustained one-directional
+            # trend, which crashes fit()/predict_proba() on every model type
+            # below): skip the retrain. The previous model keeps serving; before
+            # the first model there is no prediction.
+            if len(X_train) >= 50 and len(np.unique(y_train)) >= 2:
+                # Standardization: fit only on training set
+                scaler = StandardScaler()
+                X_train = scaler.fit_transform(X_train)
 
-            # Standardization: fit only on training set
-            scaler = StandardScaler()
-            X_train = scaler.fit_transform(X_train)
+                # Build the model
+                if model_type == "random_forest":
+                    model = RandomForestClassifier(
+                        n_estimators=100, max_depth=5, random_state=42,
+                    )
+                elif model_type == "gradient_boosting":
+                    model = GradientBoostingClassifier(
+                        n_estimators=100, max_depth=3, learning_rate=0.05,
+                        random_state=42,
+                    )
+                elif model_type == "ridge":
+                    model = LogisticRegression(C=1.0, random_state=42)  # L2 is the default; sklearn 1.10 removed `penalty`
+                else:
+                    raise ValueError(f"Unsupported model_type: {model_type}")
 
-            # Build the model
-            if model_type == "random_forest":
-                model = RandomForestClassifier(
-                    n_estimators=100, max_depth=5, random_state=42,
-                )
-            elif model_type == "gradient_boosting":
-                model = GradientBoostingClassifier(
-                    n_estimators=100, max_depth=3, learning_rate=0.05,
-                    random_state=42,
-                )
-            elif model_type == "ridge":
-                model = LogisticRegression(penalty="l2", C=1.0, random_state=42)
-            else:
-                raise ValueError(f"Unsupported model_type: {model_type}")
+                model.fit(X_train, y_train)
 
-            model.fit(X_train, y_train)
+        if model is None:
+            continue
 
         # Predict today
         X_today = features.iloc[i : i + 1].values
@@ -205,7 +201,9 @@ class SignalEngine:
         signals = {}
         for code, df in data_map.items():
             if not validate_data(df):
-                print(f"[WARN] {code}: data quality insufficient, skipping")
+                if not validate_data(df, min_rows=0):
+                    raise ValueError(f"Missing or invalid OHLCV for {code}")
+                signals[code] = pd.Series(0.0, index=df.index)
                 continue
 
             features = build_features(df)
@@ -233,10 +231,10 @@ The table below lists all default features. Add or remove features as needed —
 | ret_5d | `close.pct_change(5, fill_method=None)` | Past 5-day return (short-term momentum) |
 | ret_20d | `close.pct_change(20, fill_method=None)` | Past 20-day return (medium-term momentum) |
 | vol_20d | `returns.rolling(20).std()` | 20-day volatility |
-| rsi_14 | See RSI formula in code | Relative Strength Index (division-by-zero guarded) |
+| rsi_14 | `compute_rsi(close, flat_value=100.0)` | SMA-seeded Wilder RSI |
 | ma_ratio | `close / close.rolling(20).mean()` | Degree of deviation from the 20-day moving average |
 | volume_ratio | `volume / volume.rolling(20).mean()` | Volume ratio (current volume vs 20-day average) |
-| bb_position | `(close - bb_lower) / (bb_upper - bb_lower)` | Bollinger Band position (zero-bandwidth guarded) |
+| bb_position | `(close - bb_lower) / (bb_upper - bb_lower)` | Population standard deviation, missing on zero bandwidth |
 | high_low_ratio | `(high - low) / close` | Intraday range ratio |
 | close_open_ratio | `(close - open) / open` | Intraday return |
 | skew_20d | `returns.rolling(20).skew()` | Return skewness |
@@ -270,12 +268,6 @@ The pipeline code above already handles data leakage, standardization leakage, i
 1. **Overfitting**: trees that are too deep (`max_depth > 10`), too many features, or too small a training set. Keep `max_depth=3~5` and feature count `< 15`
 2. **Class imbalance**: in bull markets the up/down ratio may be 7:3, so the model may prefer predicting the majority class. Use `class_weight="balanced"` or SMOTE if needed
 3. **Look-ahead bias (non-leakage form)**: computing features from today's close and predicting today's signal. Make sure features use only data from T-1 and earlier
-
-## Dependencies
-
-```bash
-pip install scikit-learn pandas numpy
-```
 
 ## Signal Convention
 

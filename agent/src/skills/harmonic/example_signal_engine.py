@@ -8,9 +8,7 @@
 
 from typing import Dict, List, Optional, Tuple
 
-import numpy as np
 import pandas as pd
-
 
 # ---------------------------------------------------------------------------
 # Harmonic pattern definitions: (b_ratio_range, d_ratio_range, name)
@@ -154,22 +152,17 @@ def _classify_pattern(
     if xa == 0 or ab == 0 or bc == 0:
         return None
 
-    b_retrace = ab / xa
-    d_retrace = (ab - cd + bc) / xa  # 近似 AD/XA，需根据方向调整
+    ratios = {
+        "b_retrace": ab / xa,
+        "d_retrace": abs(d_price - a_price) / xa,
+        "bc_ratio": bc / ab,
+        "cd_ratio": cd / bc,
+    }
 
-    # 更精确的 D 点回撤计算
-    ad = abs(d_price - a_price)
-    d_retrace = ad / xa
-
-    bc_ratio = bc / ab
-    cd_ratio = cd / bc if bc != 0 else 0.0
-
+    # 每个形态声明的四个比率都要满足：只看 B/D 回撤时，Gartley 与 Bat
+    # 的容差区间重叠，Bat 会先被判成 Gartley；CD/BC 才能区分二者。
     for name, rules in PATTERNS.items():
-        # Primary validation: B retrace and D retrace (most important)
-        if (
-            _in_range(b_retrace, *rules["b_retrace"], tol=tol)
-            and _in_range(d_retrace, *rules["d_retrace"], tol=tol)
-        ):
+        if all(_in_range(ratios[key], *rules[key], tol=tol) for key in ratios):
             return name
     return None
 
@@ -192,15 +185,16 @@ def _detect_patterns_fallback(
         检测到的形态列表，每项含 pattern/direction/d_index/d_price 等字段。
     """
     swing_highs, swing_lows = _find_swings(df["high"], df["low"], swing_window)
-    merged = _merge_swings(swing_highs, swing_lows)
-
-    if len(merged) < 5:
-        return []
 
     found = []
-    # 滑动窗口，每次取5个连续摆动点作为 X-A-B-C-D 候选
-    for i in range(len(merged) - 4):
-        pts = merged[i : i + 5]
+    # 摆动点要等右侧 swing_window 根K线收盘才能确认，因此按时间逐点推进，
+    # 只使用截至该点为止已出现的摆动点，形态在确认那根K线上才算出现
+    for d_ts in sorted(set(swing_highs.index) | set(swing_lows.index)):
+        merged = _merge_swings(swing_highs.loc[:d_ts], swing_lows.loc[:d_ts])
+        if len(merged) < 5 or merged[-1][0] != d_ts:
+            continue
+
+        pts = merged[-5:]
         x_ts, x_price, x_type = pts[0]
         a_ts, a_price, a_type = pts[1]
         b_ts, b_price, b_type = pts[2]
@@ -225,6 +219,7 @@ def _detect_patterns_fallback(
         else:
             direction = "bearish"
 
+        confirmed = df.index[df.index.get_loc(d_ts) + swing_window]
         found.append(
             {
                 "pattern": pattern_name,
@@ -234,7 +229,7 @@ def _detect_patterns_fallback(
                 "b": (b_ts, b_price),
                 "c": (c_ts, c_price),
                 "d": (d_ts, d_price),
-                "d_index": d_ts,
+                "d_index": confirmed,
                 "d_price": d_price,
             }
         )
@@ -423,45 +418,10 @@ class SignalEngine:
 # ========================== OKX 数据获取 ====================================
 
 
-def _fetch_okx(
-    inst_id: str, bar: str = "1D", limit: int = 300
-) -> pd.DataFrame:
-    """从 OKX API 获取K线数据。
-
-    Args:
-        inst_id: 交易对标识，如 "BTC-USDT"。
-        bar: K线周期，默认 "1D"。
-        limit: 获取数量，默认 300。
-
-    Returns:
-        OHLCV DataFrame，index 为 datetime。
-
-    Raises:
-        KeyError: API 返回格式异常时。
-    """
-    import requests
-
-    resp = requests.get(
-        "https://www.okx.com/api/v5/market/candles",
-        params={"instId": inst_id, "bar": bar, "limit": str(limit)},
-    )
-    candles = resp.json()["data"]
-    columns = [
-        "ts", "open", "high", "low", "close",
-        "vol", "volCcy", "volCcyQuote", "confirm",
-    ]
-    df = pd.DataFrame(reversed(candles), columns=columns)
-    df["ts"] = pd.to_datetime(df["ts"].astype("int64"), unit="ms")
-    df = df.set_index("ts")
-    for col in ["open", "high", "low", "close"]:
-        df[col] = df[col].astype(float)
-    df["volume"] = df["vol"].astype(float)
-    return df
-
-
 # ========================== 主入口 ==========================================
 
 if __name__ == "__main__":
+    from src.data_gateway.example_bars import fetch_okx
     symbols = ["BTC-USDT", "ETH-USDT", "SOL-USDT"]
     data_map = {}
 
@@ -469,7 +429,7 @@ if __name__ == "__main__":
 
     for sym in symbols:
         print(f"获取 {sym} 数据...")
-        data_map[sym] = _fetch_okx(sym, bar="1D", limit=300)
+        data_map[sym] = fetch_okx(sym, bar="1D", limit=300)
         print(
             f"  {len(data_map[sym])} 根K线, "
             f"{data_map[sym].index[0]:%Y-%m-%d} ~ "

@@ -1,7 +1,8 @@
 ---
 name: factor-research
-description: Factor research framework with IC/IR analysis, quantile backtesting, and factor combination. Suitable for cross-sectional factor evaluation across multiple instruments.
+description: "Single-factor evaluation with the factor_analysis tool: IC/IR, quantile backtests, factor combination. Use to test a cross-sectional factor; for prebuilt alphas use alpha-zoo."
 category: analysis
+tools: [factor_analysis, quantlib_call]
 ---
 
 # Factor Research Framework
@@ -102,6 +103,80 @@ First orthogonalize the factors with the Schmidt process to remove collinearity,
 4. Combine the orthogonalized factors with equal weights
 ```
 
+### Reusable Combination
+
+The methods above are unrolled by hand only when you want to inspect every step.
+The optional `combination` quantlib module performs the equal-weight and IC
+variants as one reproducible call and returns the weights it used:
+
+```python
+from src.quantlib.combination import combine_factors
+
+result = combine_factors(
+    {"momentum": momentum_panel, "value": value_panel},
+    forward_returns,        # row t is the return earned after observing t
+    method="ic",            # "equal", "ic" or "icir"
+    window=252,             # trailing IC observations per weight
+    rebalance=20,
+)
+result.composite, result.weights, result.diagnostics["correlation"]
+```
+
+Weights are estimated from rows strictly before the row they apply to, so a
+weight never sees its own forward return. There is no complete list of
+combination methods: for decayed IC, maximum IC, regression or trained weights,
+compute the weight table yourself and pass `method="explicit", weights=table`
+(a `time x factor` DataFrame). The module enforces the timing contract and
+reports the diagnostics; it does not choose a method for you, and nothing in the
+backtest path requires it. See
+[references/combination.md](references/combination.md) for the pre-flight
+checklist, the failure modes and the JSON envelope.
+
+### Reusable Cross-Sectional Transforms
+
+Use `quantlib_call` with `module="neutralization"` (or import
+`src.quantlib.neutralization`) for tested transforms rather than retyping a
+regression. `neutralize_factor` removes named numeric/classification exposures
+with OLS or WLS. `pca_factors` compresses correlated factor columns into
+uncorrelated components; PCA alone does not make a factor industry/style neutral.
+
+Panels use observation-time rows and asset columns. Minute, hourly, daily,
+weekly, monthly and irregular observations all use the same contract: each row
+is fitted independently, with no resampling, forward filling or full-period fit.
+Single-asset time-series residualization is a different model and is not provided.
+Align controls, weights, classifications and the tradable mask to information
+available at that observation time; the library cannot verify publication dates.
+
+`control_selection="explicit"` is the default. Optional `"auto"` filters the
+supplied controls in insertion order by current coverage, rank and remaining
+degrees of freedom. It reports every selection/drop and never uses IC, returns
+or test-period performance. Supply economically justified controls: automatic
+quality filtering cannot decide which economic exposures should be removed.
+Missing/nonpositive WLS weights are excluded, not replaced. Missing exposures
+remain missing; rank-deficient explicit fits and empty auto selections skip the
+observation with diagnostics rather than silently changing the requested model.
+
+Inspect coverage and Pearson exposure before/after on the same sample. WLS
+reports weighted exposure; unweighted or rank correlations need not be zero.
+Residual standardization is linear (no post-fit clipping/ranking), preserving
+the fitted orthogonality. Exact zero residuals are reported as such, not as an
+effective new factor. Compare raw/residual IC and group backtests separately
+with `factor_analysis`, using identical universes, masks and holding horizons.
+The transform itself does not calculate Sharpe, trading costs or turnover.
+
+PCA reports per-time loadings, centering/scales, retained variance and component
+counts. Its loading-sign convention does not guarantee stable component identity
+across time; near-equal eigenvalues can rotate. Choose component counts/variance
+thresholds using research/training data rather than test-period performance.
+
+See [the neutralization workflow](references/neutralization.md) for
+Python and JSON-envelope examples, diagnostics and limits.
+
+For a shared stage, mode and lineage envelope across alpha bench entry points,
+see [the factor-research run contract](references/research_contract.md).
+The v1 modes are declarative; they do not replace the availability contract or
+enforce locked evaluation by themselves.
+
 ## Common Pitfalls
 
 ### Look-Ahead Bias
@@ -133,12 +208,6 @@ First orthogonalize the factors with the Schmidt process to remove collinearity,
 - Backtesting only on stocks that still survive today will overestimate factor performance
 - Use full-sample data including delisted stocks
 
-## Dependencies
-
-```bash
-pip install pandas numpy scipy
-```
-
 ## Calling Zoo Factors
 
 Rather than recompute factors from raw OHLCV every research iteration, prefer reusing the 450+ pre-built alphas in the Alpha Zoo registry. Each alpha is metadata-validated (`AlphaMeta` schema with `theme`, `universe`, `columns_required`, `decay_horizon`, `min_warmup_bars`), shape-checked against `panel["close"]`, and rejected if it emits `+/- inf` or >95% NaN — so the factor CSV you feed to `factor_analysis` is already sanity-checked.
@@ -156,5 +225,4 @@ For combining several validated alphas into one composite signal, see the `multi
 
 ## Artifact Placement
 
-When `factor_analysis` runs inside a backtest or swarm run, set `output_dir` to `<run_dir>/artifacts/factor/<factor_name>/` so the Run Detail Factor tab can render the results. Use one subdirectory per factor (for example `artifacts/factor/momentum_20d/`), and keep the three standard output files (`ic_series.csv`, `ic_summary.json`, `group_equity.csv`) together inside it. Artifacts written elsewhere under `artifacts/` are still discovered by the recursive scan, but the canonical layout keeps runs comparable.
-
+When `factor_analysis` runs inside a backtest or a Desk run (formerly Swarm), set `output_dir` to `<run_dir>/artifacts/factor/<factor_name>/` so the Run Detail Factor tab can render the results. Use one subdirectory per factor (for example `artifacts/factor/momentum_20d/`), and keep the three standard output files (`ic_series.csv`, `ic_summary.json`, `group_equity.csv`) together inside it. Artifacts written elsewhere under `artifacts/` are still discovered by the recursive scan, but the canonical layout keeps runs comparable.

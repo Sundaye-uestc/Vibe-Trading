@@ -14,6 +14,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Protocol
 
+from src.agent.clock import research_clock
 from src.agent.context import ContextBuilder
 from src.agent.progress import HeartbeatTimer
 from src.agent.skills import SkillsLoader
@@ -394,8 +395,7 @@ def build_worker_prompt(
 
     now = datetime.now(timezone.utc)
     prompt_parts.append(
-        f"## Current Date & Time\n\n"
-        f"Today is {now.strftime('%A, %B %d, %Y %H:%M UTC')}"
+        f"## Current Date & Time\n\nCurrent time: {research_clock(now)}"
     )
 
     return "\n\n".join(prompt_parts)
@@ -1162,11 +1162,13 @@ def _run_worker_impl(
                     result = registry.execute(tc.name, args)
             # Scrub before model history and persisted conversation are built;
             # truncation must not cut away the label identifying a credential.
+            from src.market_observations import market_result_for_evidence
+            full_bars = market_result_for_evidence(tc.name, result) if market_evidence is not None else None
             result = redact_tool_result(result)
             result_is_error = _is_error_result(result)
             if (market_evidence is not None and tc.name == "get_market_data" and not result_is_error
                     and isinstance(registry.get(tc.name), MarketDataTool)):
-                market_evidence.capture(run_dir.name, agent_id, task_id, tc.id, args, result)
+                market_evidence.capture(run_dir.name, agent_id, task_id, tc.id, args, full_bars or result)
             if (market_evidence is not None and tc.name == "get_ashare_quote" and not result_is_error
                     and isinstance(registry.get(tc.name), AShareQuoteTool)):
                 market_evidence.capture_snapshot(run_dir.name, agent_id, task_id, tc.id, args, result)

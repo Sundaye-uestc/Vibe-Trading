@@ -15,9 +15,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, Optional
 
+from src.session.background import TurnBackground, observations, report_context
 from src.session.checkpoint import ResponseCheckpoint
+from src.session.duplex import Duplex
+from src.session.pending_inputs import PendingInput
 from src.session.events import EventBus
 from src.session.models import (
+    SessionBusyError,
     Attempt,
     AttemptStatus,
     Message,
@@ -69,14 +73,6 @@ _TERMINAL_EVENTS = {
 }
 
 
-class SessionBusyError(RuntimeError):
-    """Raised when a session already has an in-flight run.
-
-    One AgentLoop per session: a second concurrent send is rejected rather
-    than queued, because two loops writing the same session would interleave
-    their messages and attempts. Callers surface this as HTTP 409 so the user
-    can wait for the running attempt or cancel it first.
-    """
 
 
 class SessionService:
@@ -93,6 +89,7 @@ class SessionService:
         store: SessionStore,
         event_bus: EventBus,
         runs_dir: Path,
+        *, policy=None,
     ) -> None:
         """Initialize the session service.
 
@@ -102,6 +99,7 @@ class SessionService:
             runs_dir: Root runs directory.
         """
         self.store = store
+        self.policy = policy
         self.event_bus = event_bus
         self.runs_dir = runs_dir
         # _active_loops is the cancellation handle only. It is populated after
@@ -123,6 +121,8 @@ class SessionService:
         self._inflight_lock = threading.Lock()
         self._search_index = get_shared_index()
         self._recover_interrupted_attempts()
+        self.duplex = Duplex(self)
+        self.pending_inputs = self.duplex.inputs
         self._warn_about_index_only_sessions()
 
     def _warn_about_index_only_sessions(self) -> None:
@@ -281,6 +281,9 @@ class SessionService:
         Returns:
             The newly created Session.
         """
+        from src.projects.session import ATTACH_POLICIES, DEFAULT_ATTACH_POLICY
+        if (config or {}).get("attach_policy", DEFAULT_ATTACH_POLICY) not in ATTACH_POLICIES:
+            raise ValueError("Invalid project attach policy")
         session = Session(title=title, config=config or {}, owner=owner)
         self.store.create_session(session)
         self._search_index.index_session(session.session_id, title)
@@ -297,8 +300,18 @@ class SessionService:
 
     def delete_session(self, session_id: str) -> bool:
         """Delete a session."""
-        self.event_bus.clear(session_id)
-        deleted = self.store.delete_session(session_id)
+        self._reserve_session(session_id)
+        try:
+            self.duplex.stop(session_id)
+            self.duplex.background.pop(session_id, None)
+            self.duplex._paused.discard(session_id)
+            manager = self.duplex.shell.pop(session_id, None)
+            if manager:
+                manager.shutdown(timeout=0)
+            self.event_bus.clear(session_id)
+            deleted = self.store.delete_session(session_id)
+        finally:
+            self._release_session(session_id)
         if deleted:
             # Keep the cross-session index in step with the store: a stale row
             # leaves the deleted session findable by search forever.
@@ -326,85 +339,179 @@ class SessionService:
         self._search_index.index_session(session.session_id, title)
         return session
 
-    async def send_message(
-        self,
-        session_id: str,
-        content: str,
-        role: str = "user",
-        *,
-        include_shell_tools: bool = False,
-        reasoning_effort: Optional[str] = None,
-        notify_on_completion: bool = False,
-    ) -> Dict[str, Any]:
-        """Send a message to a session and trigger execution.
+    def runtime(self, session_id: str):
+        from src.session.runtime import SessionRuntime
+
+        return SessionRuntime(self.store.thread_log(session_id), session_id)
+
+    def _maintenance_busy_besides_claim(self, sid: str) -> bool:
+        return sid in self._active_tasks or sid in self._active_loops or bool(self.pending_inputs.list(sid))
+
+    def set_project(self, session_id: str, project_id: Optional[str]) -> Optional[Dict[str, Any]]:
+        """Attach a research project to an idle session, or detach it, between turns.
+
+        The user's attach is pinned: the model may not save to another project
+        until the user detaches. The write is one ``state`` thread item; while
+        a turn runs or input waits, a running turn's state merge could
+        overwrite it, so the call is refused then.
+
+        Call it on the event-loop thread (an ``async def`` route): it holds the
+        session's in-flight claim without awaiting, so no ``send_message`` can
+        queue input behind a claim that starts no turn. Like the rest of the
+        service it sees only this process's turns (one service per sessions
+        directory, as restart recovery already assumes).
 
         Args:
-            session_id: Session ID.
-            content: Message content.
-            role: Message role.
-            include_shell_tools: Whether this attempt may use shell tools.
-            reasoning_effort: Optional per-session override for the reasoning
-                effort (``none``/``low``/``medium``/``high``/``max``, or ``""``
-                for the provider default). ``None`` leaves the stored value
-                untouched so a plain follow-up keeps the last choice.
-            notify_on_completion: Request a desktop notification for this reply.
+            session_id: Session to change.
+            project_id: Project to attach, or None to detach.
 
         Returns:
-            Dictionary containing message_id and attempt_id.
+            The session's new ``project`` state value (None when detached).
 
         Raises:
-            ValueError: If the session does not exist.
-            SessionBusyError: If the session already has a run in progress.
-                Callers surface this as HTTP 409; the user can wait for the
-                running attempt or cancel it first.
+            ValueError: If the session or the project does not exist.
+            SessionBusyError: If a turn is running or queued input is waiting.
+        """
+        import uuid
+
+        if self.store.get_session(session_id) is None:
+            raise ValueError(f"Session {session_id} not found")
+        if project_id is not None:
+            from src.projects.shared import get_store
+
+            record = get_store().get_project(project_id)
+            if record is None:
+                raise ValueError(f"Project {project_id} not found")
+            project_id = record.project_id
+        self._reserve_session(session_id)
+        try:
+            if self._maintenance_busy_besides_claim(session_id):
+                raise SessionBusyError("Cannot change the project while a turn is running or input is waiting")
+            value = None if project_id is None else {
+                "id": project_id, "pinned": True, "summary_digest": None, "summary_turn": None,
+            }
+            runtime = self.runtime(session_id)
+            runtime.thread.append("state", f"project-{uuid.uuid4().hex[:12]}", project=value)
+            runtime.update_state({"project": value})
+        finally:
+            self._release_session(session_id)
+        self.event_bus.emit(session_id, "session.project", {"session_id": session_id, "project": value})
+        return value
+
+    def fork_session(self, session_id: str, turn_id: str, title: str = "") -> Session:
+        from src.session.fork import fork_session
+
+        return fork_session(self, session_id, turn_id, title)
+
+    async def send_message(
+        self, session_id: str, content: str, role: str = "user", *,
+        include_shell_tools: bool = False, reasoning_effort: Optional[str] = None,
+        notify_on_completion: bool = False, queue_if_busy: bool = False,
+    ) -> Dict[str, Any]:
+        """Start one turn, or accept interactive input for an existing Web turn.
+
+        Channels, schedules and bridges keep their exclusive-send contract.
+        A manual stop leaves unconsumed inputs ahead of the next user message.
         """
         session = self.store.get_session(session_id)
         if not session:
             raise ValueError(f"Session {session_id} not found")
-
-        # Claim the session before persisting anything. Reserving after the
-        # user message is appended (or relying on _active_loops, which is only
-        # populated once the registry is built) lets two concurrent sends both
-        # store a message and create an attempt.
-        if role == "user":
-            self._reserve_session(session_id)
-        handed_off = False
-
+        if self.duplex.closed:
+            raise SessionBusyError("Session service is shutting down")
+        if role != "user":
+            return {"message_id": self._append_message(session_id, role, content).message_id}
         try:
-            message = Message(session_id=session_id, role=role, content=content)
-            self.store.append_message(message)
-            self._search_index.index_message(session_id, role, content)
-            self.event_bus.emit(session_id, "message.received", {"message_id": message.message_id, "role": role, "content": content})
-
-            if role != "user":
-                return {"message_id": message.message_id}
-
+            self._reserve_session(session_id)
+        except SessionBusyError:
+            if not queue_if_busy or session_id not in self.duplex.turns:
+                raise
+            return self.duplex.enqueue(session_id, content, include_shell_tools,
+                                       reasoning_effort, notify_on_completion)
+        try:
+            if queue_if_busy and self.pending_inputs.list(session_id):
+                self.duplex.start_waiting(session, allow_shell=include_shell_tools)
+                return self.duplex.enqueue(session_id, content, include_shell_tools,
+                                           reasoning_effort, notify_on_completion)
             attempt = Attempt(session_id=session_id, parent_attempt_id=session.last_attempt_id, prompt=content)
-            self.store.create_attempt(attempt)
-            session.config["include_shell_tools"] = include_shell_tools
-            if reasoning_effort is not None:
-                session.config["reasoning_effort"] = reasoning_effort
-            session.last_attempt_id = attempt.attempt_id
-            session.updated_at = datetime.now().isoformat()
-            self.store.update_session(session)
-            self.event_bus.emit(session_id, "attempt.created", {"attempt_id": attempt.attempt_id, "prompt": content})
-
-            task = asyncio.create_task(
-                self._run_attempt(
-                    session, attempt,
-                    include_shell_tools=include_shell_tools,
-                    notify_on_completion=notify_on_completion,
-                )
-            )
-            self._active_tasks[session_id] = task
-            # _run_attempt now owns the claim and releases it in its finally.
-            handed_off = True
-            return {"message_id": message.message_id, "attempt_id": attempt.attempt_id}
+            return self._start_turn(session, attempt, shell=include_shell_tools, effort=reasoning_effort,
+                                    notify=notify_on_completion, interactive=queue_if_busy)
         finally:
-            if role == "user" and not handed_off:
+            if session_id not in self._active_tasks:
                 self._release_session(session_id)
 
-    def get_messages(self, session_id: str, limit: int = 100) -> list[Message]:
+    def _append_message(self, sid: str, role: str, content: str) -> Message:
+        message = Message(session_id=sid, role=role, content=content)
+        self.store.append_message(message)
+        self._search_index.index_message(sid, role, content)
+        self.event_bus.emit(sid, "message.received", {
+            "message_id": message.message_id, "role": role, "content": content,
+        })
+        return message
+
+    def _start_turn(self, session: Session, attempt: Attempt, *, shell: bool, effort: str | None,
+                    notify: bool, interactive: bool, queued: PendingInput | None = None,
+                    wake: bool = False) -> dict:
+        """Hold the reservation from the first write through task handoff."""
+        sid, aid = session.session_id, attempt.attempt_id
+        message = None
+        if not wake:
+            session.config["include_shell_tools"] = shell
+            if effort is not None:
+                session.config["reasoning_effort"] = effort
+        if interactive:
+            self.duplex.mailbox(sid)  # Verify recovery state before writing a message.
+        if queued is None and not wake:
+            message = self._append_message(sid, "user", attempt.prompt)
+        self.store.create_attempt(attempt)
+        session.last_attempt_id = aid
+        session.updated_at = datetime.now(timezone.utc).isoformat()
+        self.store.update_session(session)
+        if queued:
+            message = self.duplex.append(sid, aid, queued)
+        if interactive:
+            self.duplex.register(session, attempt, shell=shell, notify=notify, wake=wake)
+        self.event_bus.emit(sid, "attempt.created", {
+            "attempt_id": aid, "prompt": "" if wake else attempt.prompt,
+            **({"origin": "background"} if wake else {}),
+        })
+        self._active_tasks[sid] = asyncio.create_task(self._run_attempt(
+            session, attempt, include_shell_tools=shell, notify_on_completion=notify,
+        ))
+        return {"message_id": message.message_id if message else None, "attempt_id": aid}
+
+    def resume_session(self, session_id: str, *, allow_shell: bool = True, summary_only: bool = False) -> dict:
+        """Resume after an explicit stop or restart. Never rerun detached work."""
+        if self.duplex.closed:
+            raise SessionBusyError("Session service is shutting down")
+        session = self.store.get_session(session_id)
+        if not session:
+            raise LookupError("Session not found")
+        self._reserve_session(session_id)
+        try:
+            if not summary_only and self.pending_inputs.list(session_id):
+                return self.duplex.start_waiting(session, allow_shell=allow_shell)
+            return self.duplex.start_report(session)
+        finally:
+            if session_id not in self._active_tasks:
+                self._release_session(session_id)
+
+    async def shutdown(self) -> None:
+        """Stop owned workers without treating host shutdown as a user request."""
+        self.duplex.closed = True
+        for sid in set(self.duplex.background) | set(self.duplex.shell):
+            self.duplex.stop(sid)
+        for agent in list(self._active_loops.values()):
+            agent.cancel()
+        for task in list(self._active_tasks.values()):
+            task.cancel()
+        if self._active_tasks:
+            await asyncio.gather(*self._active_tasks.values(), return_exceptions=True)
+        await asyncio.gather(
+            *(asyncio.to_thread(bg.shutdown) for bg in self.duplex.shell.values()),
+            *(asyncio.to_thread(box.join_backtests) for box in self.duplex.background.values()),
+        )
+
+    def get_messages(self, session_id: str, limit: int | None = 100) -> list[Message]:
         """Return the message history."""
         return self.store.get_messages(session_id, limit)
 
@@ -447,6 +554,7 @@ class SessionService:
         """
         from src.swarm.runtime import cancel_session_runs
 
+        background_stopped = self.duplex.stop(session_id)
         loop = self._active_loops.get(session_id)
         if loop is not None:
             loop.cancel()
@@ -463,7 +571,7 @@ class SessionService:
             # request too, before beginning any research.
             task.get_loop().call_soon(task.cancel)
             return True
-        return bool(swarms_stopped)
+        return bool(swarms_stopped or background_stopped)
 
     async def compact_session(self, session_id: str) -> Dict[str, Any]:
         """Compress stored history into a handoff summary (non-destructive).
@@ -492,9 +600,12 @@ class SessionService:
         # so another send/compaction cannot change the boundary mid-summary.
         self._reserve_session(session_id)
         try:
+            if self.pending_inputs.list(session_id):
+                raise SessionBusyError("Resolve pending inputs before compressing the session")
             return await self._compact_session(session)
         finally:
             self._release_session(session_id)
+            self.duplex.schedule_summary(session_id)
 
     async def _compact_session(self, session: Session) -> Dict[str, Any]:
         session_id = session.session_id
@@ -658,6 +769,7 @@ class SessionService:
         permanently busy.
         """
         started_at = time.perf_counter()
+        turn = self.duplex.turns.get(session.session_id)
         try:
             if session.session_id in self._user_cancel_requests:
                 raise asyncio.CancelledError()
@@ -673,7 +785,8 @@ class SessionService:
             self.event_bus.emit(
                 session.session_id,
                 "attempt.started",
-                {"attempt_id": attempt.attempt_id, "started_at": wall_started_at},
+                {"attempt_id": attempt.attempt_id, "started_at": wall_started_at,
+                 **({"origin": "background"} if turn and turn.wake else {})},
             )
             # A compaction marker may be much older than the UI's 100-message
             # page. Load it before applying the bounded model-history window.
@@ -701,6 +814,10 @@ class SessionService:
                 attempt.metrics = result["metrics"]
 
             reply_metadata = {}
+            if turn and turn.wake:
+                reply_metadata["origin"] = "background"
+            if turn and turn.reports and attempt.status == AttemptStatus.COMPLETED:
+                reply_metadata["background_task_ids"] = [row["task_id"] for row in turn.reports]
             if attempt.run_dir:
                 reply_metadata["run_id"] = Path(attempt.run_dir).name
             result_tool_trail = result.get("tool_trail", [])
@@ -755,6 +872,11 @@ class SessionService:
                 tool_trail=persisted_tool_trail,
             )
             self.store.append_message(reply)
+            if "background_task_ids" in reply_metadata:
+                try:
+                    self.duplex.mailbox(session.session_id).forget(reply_metadata["background_task_ids"])
+                except OSError:
+                    logger.exception("Could not settle background tasks for %s", session.session_id)
             # The append-only transcript is the user-visible source of truth.
             # Commit it before attempt.json so startup recovery can finish a
             # process interrupted between the two writes.
@@ -767,7 +889,7 @@ class SessionService:
                 {"attempt_id": attempt.attempt_id, "status": attempt.status.value,
                  "summary": attempt.summary, "error": attempt.error, "run_dir": attempt.run_dir,
                  "started_at": wall_started_at, "ended_at": time.time(),
-                 **{key: reply_metadata[key] for key in ("elapsed_ms", "degraded", *runtime_keys) if key in reply_metadata}},
+                 **{key: reply_metadata[key] for key in ("elapsed_ms", "degraded", "origin", *runtime_keys) if key in reply_metadata}},
             )
 
         except asyncio.CancelledError:
@@ -798,7 +920,8 @@ class SessionService:
             self.event_bus.emit(session.session_id, "attempt.failed", {"attempt_id": attempt.attempt_id, "error": str(exc)})
         else:
             if (
-                notify_on_completion
+                (notify_on_completion or (turn and turn.notify))
+                and not (turn and self.duplex.mailbox(session.session_id).public_items())
                 and attempt.status == AttemptStatus.COMPLETED
                 and (attempt.summary or "").strip()
             ):
@@ -810,9 +933,11 @@ class SessionService:
                     logger.warning("Could not schedule the desktop completion notification", exc_info=True)
         finally:
             # The only release path for the claim taken in send_message.
+            stopped = session.session_id in self._user_cancel_requests
             self._active_tasks.pop(session.session_id, None)
             self._user_cancel_requests.discard(session.session_id)
             self._release_session(session.session_id)
+            self.duplex.finish(session.session_id, attempt, stopped=stopped)
 
     async def _run_with_agent(
         self,
@@ -853,11 +978,11 @@ class SessionService:
         # Only pass the kwarg when a choice was actually made: a no-argument
         # ChatLLM() is the historical call shape, and stubs/tests that patch
         # the class with a zero-arg factory must keep working.
-        llm = (
-            ChatLLM(reasoning_effort=effort_override)
-            if effort_override is not None
-            else ChatLLM()
-        )
+        if self.policy is not None:
+            from src.session.model_selection import chat_llm_for_session
+            llm = chat_llm_for_session(session_config or {}, policy=self.policy)
+        else:
+            llm = (ChatLLM(reasoning_effort=effort_override) if effort_override is not None else ChatLLM())
         pm = PersistentMemory()
 
         session_id = attempt.session_id
@@ -884,25 +1009,51 @@ class SessionService:
             if event_type in {"tool_call", "tool_result"}:
                 self._record_tool_trail_event(tool_trail, event_type, data)
             data["attempt_id"] = attempt_id
+            if event_type == "tool_result" and data.get("tool") == "project_write":
+                from src.session.thread_display import project_change_from_tool_item
+                import json
+
+                item = {"name": "project_write", "status": data.get("status"), "content": data.get("preview")}
+                if change := project_change_from_tool_item(item):
+                    # Keep only the attach event. Do not duplicate a private note
+                    # or a tool's entire response into the timeline.
+                    self.store.thread_log(session_id).append(
+                        "tool_result", attempt_id, name="project_write", status="ok",
+                        tool_call_id=str(data.get("call_id") or attempt_id),
+                        content=json.dumps({"session_project": change}, ensure_ascii=False),
+                    )
+                    self.event_bus.emit(session_id, "project.attached", {**change, "turn_id": attempt_id})
             self.event_bus.emit(session_id, event_type, data)
 
         def _mcp_collision_warn(msg: str) -> None:
             """Forward MCP server-name collision warnings to the operator event channel."""
             self.event_bus.emit(session_id, "mcp.warning", {"attempt_id": attempt_id, "message": msg})
 
+        from src.agent.tools import ToolRegistry
+        from src.tools.background_tools import BackgroundManager, bind_session_background
+
+        turn = self.duplex.turns.get(session_id)
+        wake = bool(turn and turn.wake)
         turn_stop = threading.Event()
-        registry = await loop.run_in_executor(
-            _AGENT_EXECUTOR,
-            lambda: build_registry(
-                persistent_memory=pm,
-                include_shell_tools=include_shell_tools,
-                agent_config=agent_config,
-                session_id=session_id,
-                event_callback=event_callback,
-                warn_callback=_mcp_collision_warn,
-                cancel_event=turn_stop,
-            ),
-        )
+        if wake:
+            # A reporting turn has no provider tools, shell, MCP startup or writes.
+            registry = ToolRegistry()
+        else:
+            registry = await loop.run_in_executor(
+                _AGENT_EXECUTOR,
+                lambda: build_registry(
+                    persistent_memory=pm,
+                    include_shell_tools=include_shell_tools,
+                    agent_config=agent_config,
+                    session_id=session_id,
+                    event_callback=event_callback,
+                    warn_callback=_mcp_collision_warn,
+                    cancel_event=turn_stop,
+                ),
+            )
+        if isinstance(registry, ToolRegistry):
+            shell = self.duplex.shell.setdefault(session_id, BackgroundManager()) if include_shell_tools else None
+            bind_session_background(registry, shell)
         if session_id in self._user_cancel_requests:
             raise asyncio.CancelledError()
 
@@ -914,10 +1065,27 @@ class SessionService:
             persistent_memory=pm,
             cancel_event=turn_stop,
         )
+        if turn:
+            agent.background_wake = wake
+            agent.background_observations = observations(turn.reports)
+            if not wake:
+                agent.take_pending_inputs = lambda: self.duplex.deliver(session_id, attempt_id)
+                agent.background_turn = TurnBackground(
+                    self.duplex.mailbox(session_id), attempt_id, turn_stop, turn.steering, turn.notify,
+                )
+                if isinstance(registry, ToolRegistry):
+                    from src.tools.backtest_tool import BacktestTool
+
+                    backtest = registry.get("backtest")
+                    if type(backtest) is BacktestTool:
+                        backtest.turn_background = agent.background_turn
         self._active_loops[session_id] = agent
 
-        # Build the message history context.
-        history = self._convert_messages_to_history(messages) if messages else None
+        # A reporting turn has no synthetic user entry to exclude.
+        transcript = [*(messages or []), None] if wake else messages
+        history = self._convert_messages_to_history(transcript) if transcript else None
+        if turn and turn.reports:
+            history = [*(history or []), {"role": "user", "content": report_context(turn.reports)}]
         from src.agent.recovery_evidence import load_prior_observations
 
         try:
@@ -930,15 +1098,33 @@ class SessionService:
                 logger.warning("Historical tool observations unavailable for session %s", session_id)
                 prior_observations = ()
             recovery_kwargs = {"prior_observations": prior_observations} if prior_observations else {}
-            result = await loop.run_in_executor(
-                _AGENT_EXECUTOR,
-                lambda: agent.run(
-                    user_message=attempt.prompt,
-                    history=history,
-                    session_id=session_id,
-                    **recovery_kwargs,
-                ),
-            )
+            # Snapshot pending IDs on the asyncio owner. A finish racing a
+            # turn stays queued unless its receipt actually reached the model.
+            pending_desk = self.duplex._desk_pending.pop(session_id, set())
+
+            def run_turn():
+                from src.product.context import _desk_completion_lines, desk_status_block
+                from src.projects.turn import project_turn
+
+                workspace = str(self.store.thread_path(session_id).parent / "workspace")
+                if pending_desk or not wake:
+                    agent.desk_notices = tuple(_desk_completion_lines(session_id, workspace))
+                else:
+                    agent.desk_notices = ()
+                with project_turn(self.store, session_id, attempt_id, history,
+                                  publish=self.event_bus.emit, closed=lambda: self.duplex.closed) as context:
+                    result = agent.run(user_message=attempt.prompt, history=context, session_id=session_id, **recovery_kwargs)
+                    if agent.desk_notices and result.get("status") in {"success", "completed", "partial"}:
+                        receipt = desk_status_block(agent.desk_notices)
+                        thread = self.store.thread_log(session_id)
+                        if wake:
+                            thread.append("inject", attempt_id, role="user", content=receipt)
+                        else:
+                            thread.append("user", attempt_id, content=attempt.prompt,
+                                          llm_content=receipt + attempt.prompt)
+                    return result
+
+            result = await loop.run_in_executor(_AGENT_EXECUTOR, run_turn)
         finally:
             self._active_loops.pop(session_id, None)
             try:

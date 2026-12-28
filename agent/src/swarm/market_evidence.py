@@ -9,6 +9,8 @@ import threading
 from datetime import datetime
 from typing import Any, Mapping
 
+from src.market_observations import observed_rows, receipt_bars
+
 
 MAX_SERIES = 32
 MAX_BARS = 32
@@ -103,6 +105,8 @@ class SwarmMarketEvidence:
             result = json.loads(raw_result)
         except (ValueError, TypeError):
             return
+        if isinstance(result, dict):
+            result = receipt_bars(result, args["codes"])
         if not isinstance(result, dict) or not isinstance(result.get("_provenance"), dict):
             return
         if (result.get("ok") is False or result.get("success") is False or result.get("skipped")
@@ -115,7 +119,7 @@ class SwarmMarketEvidence:
             if not verified_source(prov, symbol):
                 continue
             panel = result.get(symbol)
-            bars = checked_bars(panel.get("data") if isinstance(panel, dict) else panel)
+            bars = checked_bars(observed_rows(panel))
             if not bars:
                 continue
             item = {"run_id": run_id, "agent_id": agent_id, "task_id": task_id, "call_id": call_id,

@@ -7,6 +7,8 @@ from typing import Any
 
 from src.agent.tools import BaseTool
 from src.memory.lifecycle import MemoryLifecycle
+from src.memory.store import MemoryStore
+from src.memory.actions import ResearchMemoryActions
 from src.memory.persistent import PersistentMemory
 
 
@@ -22,17 +24,21 @@ class RememberTool(BaseTool):
         "save: store user preferences, strategy insights, or project context. "
         "recall: search past memories by keyword. "
         "forget: remove a memory by title. "
-        "reinforce: provide quality feedback on a memory."
+        "reinforce: provide quality feedback on a memory. "
+        "Use title for classic memories and name for typed research notes. "
+        "thesis: record the user’s investment thesis with its symbol, reason and invalidation, "
+        "fetching the observed entry close. review: check due horizons. Never treat a saved note as current market evidence."
     )
     is_readonly = False
     invalidates_readonly_cache = False
     parameters = {
         "type": "object",
         "properties": {
+            **ResearchMemoryActions.parameters["properties"],
             "action": {
                 "type": "string",
-                "enum": ["save", "recall", "forget", "reinforce"],
-                "description": "save | recall | forget | reinforce",
+                "enum": ["save", "recall", "forget", "reinforce", "thesis", "review"],
+                "description": "save | recall | forget | reinforce | thesis | review",
             },
             "title": {
                 "type": "string",
@@ -66,14 +72,17 @@ class RememberTool(BaseTool):
     }
     repeatable = True
 
-    def __init__(self, memory: PersistentMemory | None = None) -> None:
+    def __init__(self, memory: PersistentMemory | MemoryStore | None = None) -> None:
         """Initialize RememberTool.
 
         Args:
             memory: PersistentMemory instance (auto-created if omitted).
         """
-        self._memory = memory or PersistentMemory()
-        self._lifecycle = MemoryLifecycle(self._memory)
+        self._typed = isinstance(memory, MemoryStore)
+        self._research = ResearchMemoryActions(memory if self._typed else None)
+        if not self._typed:
+            self._memory = memory or PersistentMemory()
+            self._lifecycle = MemoryLifecycle(self._memory)
 
     def execute(self, **kwargs: Any) -> str:
         """Execute a memory action.
@@ -86,6 +95,10 @@ class RememberTool(BaseTool):
         """
         action = kwargs.get("action", "save")
 
+        if self._typed or action in ("thesis", "review") or (
+            action in ("save", "forget") and kwargs.get("name") and not kwargs.get("title")
+        ):
+            return self._research.execute(**kwargs)
         if action == "save":
             return self._save(kwargs)
         if action == "recall":
@@ -147,10 +160,18 @@ class RememberTool(BaseTool):
             except Exception:
                 pass
 
-        return json.dumps(
-            {"status": "ok", "count": len(results), "memories": results},
-            ensure_ascii=False,
-        )
+        reply = {"status": "ok", "count": len(results), "memories": results}
+        from src.memory.store import research_memory_root
+
+        if research_memory_root().is_dir():
+            try:
+                typed = json.loads(self._research.execute(action="recall", query=query))
+                for name in ("theses", "notes", "journal", "reminder"):
+                    if typed.get(name):
+                        reply[name] = typed[name]
+            except (OSError, ValueError):
+                reply["research_unavailable"] = True
+        return json.dumps(reply, ensure_ascii=False)
 
     def _forget(self, kwargs: dict) -> str:
         title = kwargs.get("title", "")

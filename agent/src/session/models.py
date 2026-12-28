@@ -10,6 +10,9 @@ from enum import Enum
 from typing import Any, Dict, List, Optional
 
 
+WAKE_PREFIX = "wake-"
+
+
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
@@ -357,3 +360,11 @@ class Attempt:
         self.completed_at = _utc_now_iso()
         if reason:
             self.error = reason
+
+
+class SessionBusyError(RuntimeError):
+    """Raised when a session already has an in-flight run.
+
+    Only interactive requests can join a running turn. Other callers and
+    maintenance operations must still acquire exclusive access.
+    """

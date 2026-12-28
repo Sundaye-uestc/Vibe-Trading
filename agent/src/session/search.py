@@ -13,9 +13,11 @@ from __future__ import annotations
 import json
 import logging
 import sqlite3
+import threading
 import time
 from dataclasses import dataclass
 from datetime import datetime
+from functools import wraps
 from pathlib import Path
 from typing import List, Optional
 
@@ -57,6 +59,24 @@ class SearchMatch:
         }
 
 
+def _serialized(operation):
+    """Hold one SQLite connection through the entire read or transaction.
+
+    Reindexing calls the ordinary writers, so the lock must be reentrant.
+    check_same_thread=False alone permits one thread to commit another's work.
+    """
+    @wraps(operation)
+    def call(self, *args, **kwargs):
+        with self._lock:
+            try:
+                return operation(self, *args, **kwargs)
+            except sqlite3.Error:
+                if self._conn and self._conn.in_transaction:
+                    self._conn.rollback()
+                raise
+    return call
+
+
 class SessionSearchIndex:
     """SQLite FTS5 index for cross-session search.
 
@@ -72,6 +92,7 @@ class SessionSearchIndex:
         Args:
             db_path: Path to SQLite database file.
         """
+        self._lock = threading.RLock()
         self.db_path = db_path
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._conn: Optional[sqlite3.Connection] = None
@@ -134,6 +155,7 @@ class SessionSearchIndex:
                 pass
         conn.commit()
 
+    @_serialized
     def index_session(
         self,
         session_id: str,
@@ -167,6 +189,7 @@ class SessionSearchIndex:
         )
         conn.commit()
 
+    @_serialized
     def index_message(self, session_id: str, role: str, content: str,
                       tool_name: Optional[str] = None) -> None:
         """Index a single message.
@@ -191,6 +214,7 @@ class SessionSearchIndex:
         )
         conn.commit()
 
+    @_serialized
     def remove_session(self, session_id: str) -> int:
         """Drop a session and all of its messages from the index.
 
@@ -216,6 +240,7 @@ class SessionSearchIndex:
         conn.commit()
         return removed
 
+    @_serialized
     def indexed_session_ids(self) -> set[str]:
         """Return every session id the index knows about.
 
@@ -248,6 +273,7 @@ class SessionSearchIndex:
         # Quote each token and join with OR for broader matching
         return " OR ".join(f'"{t}"' for t in tokens)
 
+    @_serialized
     def search(self, query: str, max_sessions: int = 3) -> List[SearchMatch]:
         """Full-text search across all sessions.
 
@@ -301,6 +327,7 @@ class SessionSearchIndex:
 
         return list(seen.values())
 
+    @_serialized
     def reindex_from_store(self, store_base_dir: Path) -> int:
         """Rebuild the entire index from file-based session store.
 
@@ -371,6 +398,7 @@ class SessionSearchIndex:
         except (OSError, ValueError):
             return "unknown"
 
+    @_serialized
     def close(self) -> None:
         """Close the database connection."""
         if self._conn:
@@ -378,10 +406,8 @@ class SessionSearchIndex:
             self._conn = None
 
 
-import threading as _threading
-
 _shared_index: Optional[SessionSearchIndex] = None
-_shared_lock = _threading.Lock()
+_shared_lock = threading.Lock()
 
 
 def get_shared_index() -> SessionSearchIndex:

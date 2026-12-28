@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from src.data_gateway.guidance import SHELL_DATA_GUIDANCE
+
 import json
 import os
 import signal
@@ -12,8 +14,9 @@ import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from src.agent.tools import BaseTool
+from src.agent.tools import BaseTool, ToolRegistry
 from src.tools._shell_safety import broad_python_kill_error
+from src.tools.redaction import redact_text, redact_tool_result
 
 WORKDIR = Path(__file__).resolve().parents[2]
 _COMMAND_TIMEOUT_SECONDS = 300.0
@@ -106,6 +109,40 @@ class BackgroundManager:
         self.tasks: Dict[str, dict] = {}
         self._notifications: List[dict] = []
         self._lock = threading.Lock()
+        self._condition = threading.Condition(self._lock)
+        self._closed = False
+
+    def active_tools(self) -> list[dict]:
+        """Expose only safe task metadata, never a command or its output."""
+        with self._lock:
+            return [
+                {"task_id": key, "tool": "background_run", "status": task["status"],
+                 "started_at": task.get("started_wall_time")}
+                for key, task in self.tasks.items() if task["status"] in {"running", "cancelling"}
+            ]
+
+    def cancel_all(self) -> int:
+        """Stop this manager's tasks, including those still launching."""
+        with self._lock:
+            running = [t for t in self.tasks.values() if t["status"] == "running"]
+            for task in running:
+                task["cancel_requested"] = True
+                task["status"] = "cancelling"
+            processes = [t["process"] for t in running if t.get("process") is not None]
+        for process in processes:
+            _force_stop_process_tree(process)
+        return len(running)
+
+    def shutdown(self, timeout: float = 5.0) -> bool:
+        """Reject future launches and wait up to timeout seconds for workers to reap."""
+        with self._lock:
+            self._closed = True
+        self.cancel_all()
+        with self._condition:
+            return self._condition.wait_for(
+                lambda: not any(t["status"] in {"running", "cancelling"} for t in self.tasks.values()),
+                timeout=timeout,
+            )
 
     def run(self, command: str) -> str:
         """Start a background task and return its task_id.
@@ -123,20 +160,30 @@ class BackgroundManager:
                 ensure_ascii=False,
             )
 
+        display_command = redact_text(command)
         task_id = uuid.uuid4().hex[:8]
         started_at = time.monotonic()
         with self._lock:
+            if self._closed:
+                return json.dumps({"status": "error", "error": "Background manager has shut down"})
             self.tasks[task_id] = {
                 "status": "running",
                 "result": None,
-                "command": command,
+                "command": display_command,
                 "exit_code": None,
                 "process": None,
                 "cancel_requested": False,
                 "started_at": started_at,
+                "started_wall_time": time.time(),
             }
-        threading.Thread(target=self._execute, args=(task_id, command), daemon=True).start()
-        return json.dumps({"status": "ok", "task_id": task_id, "message": f"Started: {command[:80]}"})
+        try:
+            threading.Thread(target=self._execute, args=(task_id, command), daemon=True).start()
+        except RuntimeError:
+            with self._condition:
+                self.tasks.pop(task_id, None)
+                self._condition.notify_all()
+            raise
+        return json.dumps({"status": "ok", "task_id": task_id, "message": f"Started: {display_command[:80]}"})
 
     def _execute(self, task_id: str, command: str) -> None:
         exit_code: int | None = None
@@ -144,6 +191,14 @@ class BackgroundManager:
         output = ""
         status = "error"
         try:
+            with self._lock:
+                task = self.tasks.get(task_id)
+                if task is None:
+                    return
+                if task.get("cancel_requested"):
+                    task.update(status="cancelled", result="Cancelled before launch", duration_seconds=0.0)
+                    self._condition.notify_all()
+                    return
             process = _start_process(command)
             with self._lock:
                 task = self.tasks.get(task_id)
@@ -174,6 +229,12 @@ class BackgroundManager:
         except Exception as e:
             output, status = str(e), "error"
 
+        # These notifications bypass the foreground tool-result projection.
+        # Scrub before truncating, including JSON and exception text.
+        try:
+            output = redact_tool_result(output)
+        except (ValueError, TypeError, RecursionError):
+            output = "[redacted]"
         with self._lock:
             task = self.tasks.get(task_id)
             if task is None:
@@ -199,9 +260,10 @@ class BackgroundManager:
                 )
             self._notifications.append({
                 "task_id": task_id, "status": status,
-                "command": command[:80], "result": (output or "")[:500],
+                "command": redact_text(command)[:80], "result": (output or "")[:500],
                 "exit_code": exit_code,
             })
+            self._condition.notify_all()
 
     def cancel(self, task_id: str) -> str:
         """Cancel one task by its tracked process group.
@@ -326,14 +388,18 @@ class BackgroundRunTool(BaseTool):
         "task_id immediately and times out after 300 seconds. On Windows the "
         "shell is cmd.exe, not PowerShell. Poll with check_background and stop "
         "only with cancel_background; never use taskkill/pkill/killall."
-    )
+    ) + SHELL_DATA_GUIDANCE
     parameters = {"type": "object", "properties": {
         "command": {"type": "string", "description": "Shell command to run in background"},
     }, "required": ["command"]}
     is_readonly = False
 
+    background: BackgroundManager | None = _BG
+
     def execute(self, **kw: Any) -> str:
-        return _BG.run(kw["command"])
+        if self.background is None:
+            return json.dumps({"status": "error", "error": "Shell tools are disabled for this turn"})
+        return self.background.run(kw["command"])
 
 
 class CheckBackgroundTool(BaseTool):
@@ -348,8 +414,12 @@ class CheckBackgroundTool(BaseTool):
     }, "required": []}
     repeatable = True
 
+    background: BackgroundManager | None = _BG
+
     def execute(self, **kw: Any) -> str:
-        return _BG.check(kw.get("task_id"))
+        if self.background is None:
+            return json.dumps({"status": "error", "error": "Shell tools are disabled for this turn"})
+        return self.background.check(kw.get("task_id"))
 
 
 class CancelBackgroundTool(BaseTool):
@@ -372,5 +442,27 @@ class CancelBackgroundTool(BaseTool):
     }
     is_readonly = False
 
+    background: BackgroundManager | None = _BG
+
     def execute(self, **kw: Any) -> str:
-        return _BG.cancel(kw["task_id"])
+        if self.background is None:
+            return json.dumps({"status": "error", "error": "Shell tools are disabled for this turn"})
+        return self.background.cancel(kw["task_id"])
+
+
+def bind_session_background(registry: ToolRegistry, manager: BackgroundManager | None) -> None:
+    """Route a web turn's shell tools and notifications to the same owner.
+
+    Only the host binds a manager. A missing shell grant must be explicit
+    because standalone CLI tools still use the process-local default.
+    """
+    from src.agent.tool_loading import DeferredToolRegistry
+
+    source = registry.source if isinstance(registry, DeferredToolRegistry) else registry
+    if not isinstance(source, ToolRegistry):
+        return
+    source.background = manager
+    for name in ("background_run", "check_background", "cancel_background"):
+        tool = source.get(name)
+        if isinstance(tool, (BackgroundRunTool, CheckBackgroundTool, CancelBackgroundTool)):
+            tool.background = manager

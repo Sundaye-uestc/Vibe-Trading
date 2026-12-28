@@ -40,6 +40,16 @@ class SessionStore:
         self.base_dir = base_dir
         self.base_dir.mkdir(parents=True, exist_ok=True)
 
+    def thread_path(self, session_id: str) -> Path:
+        from src.session.input_rules import check_session_id
+        return self._session_dir(check_session_id(session_id)) / "thread.jsonl"
+
+    def thread_log(self, session_id: str):
+        """V2 structured state. Keep the existing append-only conversation as the chat authority."""
+        from src.session.thread import ThreadLog
+
+        return ThreadLog(self.thread_path(session_id))
+
     def _session_dir(self, session_id: str) -> Path:
         return self.base_dir / session_id
 
@@ -117,6 +127,10 @@ class SessionStore:
             return False
         import shutil
         shutil.rmtree(session_dir, ignore_errors=True)
+        if session_dir.exists():
+            return False
+        from src.tools.background_store import BackgroundTaskStore
+        BackgroundTaskStore(self.base_dir.parent).delete_owner(f"session:{session_id}")
         return True
 
     def list_sessions(self, limit: int = 50) -> List[Session]:

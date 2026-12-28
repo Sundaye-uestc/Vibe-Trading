@@ -11,10 +11,10 @@ import logging
 import threading
 import time
 import uuid
-
-logger = logging.getLogger(__name__)
 from dataclasses import dataclass, field
 from typing import Any, AsyncIterator, Callable, Dict, List, Optional
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -79,7 +79,7 @@ class EventBus:
         self._buffers: Dict[str, List[SSEEvent]] = {}
         self._subscribers: Dict[str, List[asyncio.Queue]] = {}
         self._listeners: List[Callable[[SSEEvent], None]] = []
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._loop: Optional[asyncio.AbstractEventLoop] = None
 
     def set_loop(self, loop: asyncio.AbstractEventLoop) -> None:
@@ -232,6 +232,7 @@ class EventBus:
         last_event_id: Optional[str] = None,
         *,
         replay_all: bool = False,
+        replay_attempt_id: str | None = None,
     ) -> AsyncIterator[SSEEvent]:
         """Subscribe to a session event stream asynchronously.
 
@@ -250,10 +251,14 @@ class EventBus:
             if session_id not in self._subscribers:
                 self._subscribers[session_id] = []
             self._subscribers[session_id].append(queue)
+            # Capture the replay and register the live listener atomically.
+            # Otherwise a worker can put a delta in both streams.
+            replay_events = self.replay(session_id, last_event_id, replay_all=replay_all)
 
         try:
-            replay_events = self.replay(session_id, last_event_id, replay_all=replay_all)
             for event in replay_events:
+                if replay_attempt_id and not last_event_id and event.data.get("attempt_id") != replay_attempt_id:
+                    continue
                 yield event
 
             while True:

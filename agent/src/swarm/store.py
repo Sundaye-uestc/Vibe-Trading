@@ -195,7 +195,10 @@ class SwarmStore:
         last: Exception | None = None
         for attempt in range(_REPLACE_ATTEMPTS):
             try:
-                return SwarmRun.model_validate_json(run_file.read_text(encoding="utf-8"))
+                raw = run_file.read_text(encoding="utf-8")
+                if json.loads(raw).get("kind") == "desk":
+                    return None
+                return SwarmRun.model_validate_json(raw)
             except (OSError, ValueError) as exc:
                 last = exc
                 if attempt < len(_REPLACE_BACKOFF):
@@ -236,8 +239,9 @@ class SwarmStore:
             run_file = entry / "run.json"
             if run_file.exists():
                 try:
-                    run = SwarmRun.model_validate_json(run_file.read_text(encoding="utf-8"))
-                    runs.append(run)
+                    run = self.load_run(entry.name)
+                    if run is not None:
+                        runs.append(run)
                 except (json.JSONDecodeError, ValueError):
                     continue
 

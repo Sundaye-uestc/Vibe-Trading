@@ -94,8 +94,13 @@ def latest_inventory(receipts: list[dict]) -> list[dict]:
             if not quoted or not isinstance(symbol, str) or not verified_source(provenance, symbol):
                 continue
             bar = max(quoted, key=lambda b: b["trade_date"])
+            from backtest.loaders.base import is_intraday_interval
+
+            stamp = bar["trade_date"]
+            if not is_intraday_interval(receipt.get("interval", "1D")):
+                stamp = stamp[:10]
             row = {"series_id": symbol, "source": provenance["source"], "field": "close",
-                   "date": bar["trade_date"][:10], "value": bar["close"],
+                   "date": stamp, "value": bar["close"],
                    "unit": provenance.get("quote_currency", ""), "frequency": receipt.get("interval", "")}
         elif receipt.get("tool") == "get_ashare_quote":
             symbol = receipt.get("symbol")

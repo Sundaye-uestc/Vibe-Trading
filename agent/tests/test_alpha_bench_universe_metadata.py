@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import pandas as pd
 import pytest
 
-from src.tools import alpha_bench_tool as tool
+from src.factors.universes import csi300, sp500
 
 
 def _daily_frame() -> pd.DataFrame:
@@ -53,7 +53,7 @@ def _install_fake_tushare(
 ) -> None:
     """Install deterministic credentials and an in-memory Tushare module."""
     monkeypatch.setattr(
-        tool,
+        csi300,
         "get_env_config",
         lambda: SimpleNamespace(data=SimpleNamespace(tushare_token="test-token")),
     )
@@ -76,7 +76,7 @@ def test_csi300_reports_point_in_time_membership(
     )
     _install_fake_tushare(monkeypatch, _FakeTusharePro(weights))
 
-    panel = tool._load_csi300_panel("2024-01-01", "2024-01-31")
+    panel = csi300.load_panel("2024-01-01", "2024-01-31")
 
     assert panel["_meta"] == {
         "universe": "csi300",
@@ -91,6 +91,11 @@ def test_csi300_reports_point_in_time_membership(
         "constituent_count": 3,
         "price_adjustment": "qfq",
         "dropped_unadjustable": 0,
+        # Sector labels attach later in enrich_panel, outside the
+        # pickled price panel; the load-time defaults are the disclosure for
+        # a run where the attach never happens or degrades.
+        "sector_source": None,
+        "sector_coverage": 0.0,
     }
 
 
@@ -107,7 +112,7 @@ def test_csi300_masks_a_name_outside_its_membership_window(
     )
     _install_fake_tushare(monkeypatch, _FakeTusharePro(weights))
 
-    panel = tool._load_csi300_panel("2024-01-01", "2024-01-31")
+    panel = csi300.load_panel("2024-01-01", "2024-01-31")
 
     close = panel["close"]
     assert set(close.columns) == {"600000.SH", "000001.SZ"}
@@ -121,13 +126,13 @@ def test_csi300_reports_hand_picked_fallback(
 ) -> None:
     """Failed index lookup discloses the smaller survivor-selected roster."""
     monkeypatch.setattr(
-        tool,
-        "_CSI300_FALLBACK_CODES",
+        csi300,
+        "_FALLBACK_CODES",
         ["600519.SH", "000001.SZ"],
     )
     _install_fake_tushare(monkeypatch, _FakeTusharePro(RuntimeError("offline")))
 
-    panel = tool._load_csi300_panel("2024-01-01", "2024-01-31")
+    panel = csi300.load_panel("2024-01-01", "2024-01-31")
 
     assert panel["_meta"] == {
         "universe": "csi300",
@@ -141,13 +146,15 @@ def test_csi300_reports_hand_picked_fallback(
         "constituent_count": 2,
         "price_adjustment": "qfq",
         "dropped_unadjustable": 0,
+        "sector_source": None,
+        "sector_coverage": 0.0,
     }
 
 
 @pytest.mark.parametrize(
     ("codes", "source", "source_date", "degraded"),
     [
-        (["AAPL"], "wikipedia", tool._SP500_CONSTITUENT_SOURCE_DATE, False),
+        (["AAPL"], "wikipedia", sp500.CONSTITUENT_SOURCE_DATE, False),
         ([], "hand-picked fallback", None, True),
     ],
 )
@@ -164,12 +171,10 @@ def test_sp500_source_date_matches_the_roster(
         def fetch(self, *_args, **_kwargs) -> dict:
             return {}
 
-    import backtest.loaders.registry as registry
+    monkeypatch.setattr(sp500, "fetch_constituents", lambda: (codes, {}))
+    monkeypatch.setattr("src.market_data.get_loader", lambda _source: _Loader)
 
-    monkeypatch.setattr(tool, "_fetch_sp500_constituents", lambda: (codes, {}))
-    monkeypatch.setattr(registry, "resolve_loader", lambda _market: _Loader())
-
-    panel = tool._load_sp500_panel("2024-01-01", "2024-01-31")
+    panel = sp500.load_panel("2024-01-01", "2024-01-31")
 
     assert panel["_meta"]["constituent_source"] == source
     assert panel["_meta"]["constituent_source_date"] == source_date

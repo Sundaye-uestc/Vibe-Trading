@@ -45,11 +45,6 @@ _BLANKED_DEPENDENCY: dict[str, str] = {
 }
 
 
-@pytest.fixture(autouse=True)
-def no_external_baostock(monkeypatch):
-    monkeypatch.setattr(valuation_loader, "_baostock_available", lambda: False)
-
-
 @pytest.fixture(scope="module")
 def registry() -> Registry:
     return Registry()
@@ -249,6 +244,8 @@ class _FakeDailyBasicApi:
 
 @pytest.fixture
 def fake_tushare(monkeypatch: pytest.MonkeyPatch) -> _FakeDailyBasicApi:
+    from backtest.loaders import valuation_loader
+    monkeypatch.setattr(valuation_loader, "_baostock_available", lambda: False)
     api = _FakeDailyBasicApi()
     monkeypatch.setenv("TUSHARE_TOKEN", "ts-test-token")
     monkeypatch.setitem(

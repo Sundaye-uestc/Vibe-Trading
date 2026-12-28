@@ -13,6 +13,7 @@ stays hermetic and CI-friendly.
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 import numpy as np
@@ -235,7 +236,7 @@ def _stub_panel(monkeypatch: pytest.MonkeyPatch, n_rows: int = 80, n_cols: int =
         lambda universe, period: panel,  # noqa: ARG005
     )
 
-    def _fwd(panel_in: dict[str, pd.DataFrame]) -> pd.DataFrame:
+    def _fwd(panel_in: dict[str, pd.DataFrame], horizon: int = 1) -> pd.DataFrame:
         c = panel_in["close"]
         return c.pct_change().shift(-1)
 
@@ -295,6 +296,63 @@ def test_run_bench_strict_respects_oos_split(
         assert row["alpha_t_test"] is not None
 
 
+def test_run_bench_strict_places_oos_after_training_cutoff(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _stub_panel(monkeypatch, n_rows=120)
+    result = run_bench_strict(
+        zoo="alpha101",
+        universe="csi300",
+        period="2024-2024",
+        random_control=True,
+        n_random_seeds=2,
+        training_cutoff="2024-03-01",
+        registry=_StubRegistry(panel={}),
+    )
+
+    assert result["status"] == "ok"
+    assert result["training_cutoff"] == "2024-03-01"
+    assert result["oos_split"] == "2024-03-01"
+    assert all(row["ic_count_test"] >= 2 for row in result["rows"])
+
+
+
+@pytest.mark.parametrize("boundary", ["training_cutoff", "oos_split"])
+def test_oos_boundary_with_no_usable_alpha_rows_returns_error(
+    monkeypatch: pytest.MonkeyPatch,
+    boundary: str,
+) -> None:
+    _stub_panel(monkeypatch, n_rows=80)
+    result = run_bench_strict(
+        zoo="alpha101",
+        universe="csi300",
+        period="2024-2024",
+        random_control=False,
+        registry=_StubRegistry(panel={}),
+        **{boundary: "2024-03-19"},
+    )
+
+    assert result["status"] == "error"
+    assert result["n_alphas_tested"] == 0
+    assert result["n_skipped"] > 0
+    assert "no valid alpha rows" in result["error"]
+
+
+def test_run_bench_strict_rejects_two_oos_boundaries() -> None:
+    result = run_bench_strict(
+        zoo="alpha101",
+        universe="csi300",
+        period="2024-2024",
+        random_control=True,
+        oos_split="2024-03-01",
+        training_cutoff="2024-04-01",
+        registry=_StubRegistry(panel={}),
+    )
+
+    assert result["status"] == "error"
+    assert "either training_cutoff or oos_split" in result["error"]
+
+
 def test_run_bench_strict_random_control_is_keyword_only() -> None:
     # Positional call should fail with TypeError because random_control is
     # keyword-only by construction. This locks the rail at the signature
@@ -328,19 +386,17 @@ def test_run_bench_strict_random_control_false_is_explicit_opt_out(
 # ── Regression tests for the 2026-05-26 code review findings ────────────────
 
 
-def test_oos_train_test_split_does_not_double_count_boundary() -> None:
-    """Regression for A1: ``.loc[:t]`` and ``.loc[t:]`` both inclusive."""
-    idx = pd.date_range("2024-01-01", periods=80, freq="D")
-    series = pd.Series(np.linspace(-1.0, 1.0, 80), index=idx)
-    boundary = pd.Timestamp("2024-02-15")  # exists in the index
-    # Use the same convention as run_bench_strict: train inclusive,
-    # test strictly after the boundary.
-    train = series[series.index <= boundary]
-    test = series[series.index > boundary]
-    assert len(train) + len(test) == len(series)
-    # Crucially, the boundary date appears once across the two buckets.
-    assert (boundary in train.index) is True
-    assert (boundary in test.index) is False
+def test_oos_excludes_labels_crossing_the_boundary(monkeypatch):
+    _stub_panel(monkeypatch)
+    result = run_bench_strict(
+        "alpha101", "csi300", "2024-2024", random_control=False,
+        oos_split="2024-02-15", registry=_StubRegistry(panel={}),
+    )
+    assert len(result["rows"]) == 2
+    for row in result["rows"]:
+        assert row["ic_count_train"] == 45
+        assert row["ic_count_test"] == 33
+        assert row["ic_count_purged"] == 1
 
 
 def test_shuffle_handles_inf_like_nan() -> None:
@@ -556,7 +612,7 @@ def test_run_bench_strict_catches_planted_alive_signal(
     )
     monkeypatch.setattr(
         "src.factors.bench_runner_strict._compute_forward_returns",
-        lambda p: p["close"].pct_change().shift(-1),
+        lambda p, horizon=1: p["close"].pct_change().shift(-1),
     )
 
     class PlantedReg:
@@ -594,7 +650,7 @@ def test_run_bench_strict_catches_planted_reversed_signal(
     )
     monkeypatch.setattr(
         "src.factors.bench_runner_strict._compute_forward_returns",
-        lambda p: p["close"].pct_change().shift(-1),
+        lambda p, horizon=1: p["close"].pct_change().shift(-1),
     )
 
     class ReversedReg:
@@ -619,3 +675,181 @@ def test_run_bench_strict_catches_planted_reversed_signal(
         f"inverted momentum should be reversed_strict, got result={result}"
     )
     assert result["reversed"] == 1  # legacy alias
+
+
+def test_run_bench_strict_rejects_oos_split_outside_loaded_sample(monkeypatch: pytest.MonkeyPatch) -> None:
+    _stub_panel(monkeypatch, n_rows=80)
+    reg = _StubRegistry(panel={})
+    for split in ("2023-12-31", "2025-01-01"):
+        result = run_bench_strict(
+            zoo="alpha101", universe="csi300", period="2024-2024",
+            random_control=True, oos_split=split, registry=reg,
+        )
+        assert result["status"] == "error"
+        assert "must fall within the loaded sample" in result["error"]
+
+
+@pytest.mark.parametrize("split", ["2024-03-19", "2024-01-01"])
+def test_an_oos_split_inside_the_prices_but_outside_the_ic_skips_the_alpha(
+    monkeypatch: pytest.MonkeyPatch, split: str
+) -> None:
+    # Prices run 2024-01-01..03-20 and the forward return drops the last bar, so
+    # 03-19 leaves 0 test IC observations and 01-01 leaves 0 train observations.
+    # Both pass the sample-range check; t_stat read the empty side as 0.0 and the
+    # alpha was still given a category.
+    _stub_panel(monkeypatch, n_rows=80)
+    result = run_bench_strict(
+        zoo="alpha101", universe="csi300", period="2024-2024",
+        random_control=False, oos_split=split, registry=_StubRegistry(panel={}),
+    )
+    assert result["n_alphas_tested"] == 0
+    assert {s["kind"] for s in result["skipped"]} == {"typed"}
+    assert all("each side needs 2" in s["reason"] for s in result["skipped"])
+
+
+def test_an_oos_split_leaving_two_ic_observations_is_still_measured(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The other side of the guard above: 03-17 leaves exactly 03-18 and 03-19.
+    _stub_panel(monkeypatch, n_rows=80)
+    result = run_bench_strict(
+        zoo="alpha101", universe="csi300", period="2024-2024",
+        random_control=False, oos_split="2024-03-17", registry=_StubRegistry(panel={}),
+    )
+    assert result["n_alphas_tested"] == 2
+    assert {row["ic_count_test"] for row in result["rows"]} == {2}
+
+
+class _OneDateRegistry(_StubRegistry):
+    def list(self, *, zoo: str) -> list[str]:  # noqa: ARG002
+        return ["one_date"]
+
+    def compute(self, aid: str, panel: dict[str, pd.DataFrame]) -> pd.DataFrame:  # noqa: ARG002
+        close = panel["close"]
+        factor = close * np.nan
+        factor.iloc[10] = close.iloc[10]
+        return factor
+
+
+def test_run_bench_strict_skips_a_single_ic_observation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _stub_panel(monkeypatch)
+    result = run_bench_strict(
+        zoo="alpha101",
+        universe="csi300",
+        period="2024-2024",
+        random_control=True,
+        n_random_seeds=3,
+        registry=_OneDateRegistry(panel={}),
+    )
+    assert result["rows"] == []
+    assert result["skipped"][0]["reason"] == "insufficient IC observations (need at least 2)"
+    json.dumps(result, allow_nan=False)
+
+
+class _EnrichmentRegistry:
+    """Declares one sector-neutral alpha, one SEC ``fund:`` alpha, one price alpha."""
+
+    _META = {
+        "needs_sector": {
+            "theme": ["value"],
+            "formula_latex": "",
+            "requires_sector": True,
+        },
+        "fund_us": {
+            "theme": ["quality"],
+            "formula_latex": "",
+            "columns_required": ["fund:roe"],
+        },
+        "price": {
+            "theme": ["momentum"],
+            "formula_latex": "",
+            "columns_required": ["close"],
+        },
+    }
+
+    def list(self, *, zoo: str) -> list[str]:  # noqa: ARG002
+        return list(self._META)
+
+    def get(self, aid: str) -> Any:
+        meta = self._META[aid]
+
+        class _Handle:
+            pass
+
+        handle = _Handle()
+        handle.meta = meta
+        return handle
+
+    def compute(self, aid: str, panel: dict[str, pd.DataFrame]) -> pd.DataFrame:
+        from src.factors.registry import SkipAlpha
+
+        if self._META[aid].get("requires_sector") and "sector" not in panel:
+            raise SkipAlpha(f"{aid}: panel missing sector tag")
+        return panel["close"].pct_change(5)
+
+
+def test_run_bench_strict_prepares_the_panel_like_run_bench(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Strict and normal benches must evaluate the same alphas on the same panel.
+
+    ``run_bench`` excludes ``fund:`` alphas off sp500 and attaches the csi300
+    sector tag (deliberately not stored in the cached panel) before computing
+    alphas; the strict runner skipped both steps, so every sector-neutral
+    alpha was silently skipped under ``--strict``.
+    """
+    from src.factors.bench_runner import run_bench
+
+    panel = _planted_signal_panel()
+    sector = pd.DataFrame(
+        "bank", index=panel["close"].index, columns=panel["close"].columns
+    )
+    for module in ("bench_runner", "bench_runner_strict"):
+        monkeypatch.setattr(
+            f"src.factors.{module}._load_universe_panel", lambda u, p: panel
+        )  # noqa: ARG005
+    import dataclasses
+
+    from src.factors.universes.registry import BENCH_UNIVERSES
+
+    # The csi300 entry holds its sector attach callable; replace the entry.
+    monkeypatch.setitem(
+        BENCH_UNIVERSES,
+        "csi300",
+        dataclasses.replace(
+            BENCH_UNIVERSES["csi300"],
+            sector_attach=lambda enriched, base, start, end: {  # noqa: ARG005
+                **enriched,
+                "sector": sector,
+            },
+        ),
+    )
+
+    normal = run_bench(
+        zoo="alpha101",
+        universe="csi300",
+        period="2024-2024",
+        registry=_EnrichmentRegistry(),
+    )
+    strict = run_bench_strict(
+        zoo="alpha101",
+        universe="csi300",
+        period="2024-2024",
+        random_control=True,
+        n_random_seeds=2,
+        registry=_EnrichmentRegistry(),
+    )
+
+    assert normal["status"] == strict["status"] == "ok"
+    assert (
+        strict.get("universe_excluded")
+        == normal.get("universe_excluded")
+        == ["fund_us"]
+    )
+    assert sorted(r["id"] for r in strict["rows"]) == sorted(
+        r["id"] for r in normal["rows"]
+    )
+    assert sorted(r["id"] for r in strict["rows"]) == ["needs_sector", "price"]
+    assert not any("sector" in s["reason"] for s in strict["skipped"])

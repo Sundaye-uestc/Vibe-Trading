@@ -18,10 +18,9 @@ long-term drawdowns (deeper value).
 """
 from __future__ import annotations
 
-import numpy as np
 import pandas as pd
 
-from src.factors.base import delta, safe_div
+from src.factors.base import delta, safe_div, zscore
 
 __alpha_meta__ = {
     'id': 'academic_hml',
@@ -32,7 +31,7 @@ __alpha_meta__ = {
     'universe': ['equity_us', 'equity_cn', 'equity_hk'],
     'frequency': ['1d'],
     'decay_horizon': 60,
-    'min_warmup_bars': 252,
+    'min_warmup_bars': 253,
     'notes': (
         '[PRICE PROXY] for the Fama-French (1993) HML (High Minus Low) value factor. '
         'The original definition uses book-to-market ratio from fundamental data; here '
@@ -42,15 +41,6 @@ __alpha_meta__ = {
         'decay_horizon=60 due to registry schema cap (le=60); real signal horizon=252.'
     ),
 }
-
-
-def _cross_sectional_zscore(df: pd.DataFrame) -> pd.DataFrame:
-    """Per-row z-score: (x - row_mean) / row_std; zero/NaN std rows -> NaN."""
-    mean = df.mean(axis=1, skipna=True)
-    std = df.std(axis=1, ddof=1, skipna=True)
-    centered = df.sub(mean, axis=0)
-    result = centered.div(std.where(std > 0), axis=0)
-    return result.replace([np.inf, -np.inf], np.nan)
 
 
 def compute(panel: dict[str, pd.DataFrame]) -> pd.DataFrame:
@@ -63,4 +53,4 @@ def compute(panel: dict[str, pd.DataFrame]) -> pd.DataFrame:
     """
     close = panel['close']
     ret = safe_div(delta(close, 252), close.shift(252))
-    return _cross_sectional_zscore(-ret)
+    return zscore(-ret)

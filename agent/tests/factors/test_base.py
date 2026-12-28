@@ -147,8 +147,15 @@ def test_delta_positive_shift() -> None:
 def test_decay_linear_weights() -> None:
     df = _frame([[1.0], [2.0], [3.0]])
     out = decay_linear(df, 3)
-    # weights 3,2,1 / 6 applied to [1,2,3] → (1*3 + 2*2 + 3*1)/6 = 10/6
-    assert pytest.approx(out.iloc[2, 0]) == 10.0 / 6.0
+    # newest bar weighted 3: (1*1 + 2*2 + 3*3)/6 = 14/6
+    assert pytest.approx(out.iloc[2, 0]) == 14.0 / 6.0
+
+
+def test_decay_linear_weights_most_recent_bar_heaviest() -> None:
+    df = _frame([[0.0], [0.0], [0.0], [0.0], [10.0]])
+    out = decay_linear(df, 5)
+    # a shock on today's bar carries weight 5/15, not 1/15
+    assert pytest.approx(out.iloc[4, 0]) == 10.0 * 5.0 / 15.0
 
 
 def test_decay_linear_warmup() -> None:
@@ -158,6 +165,16 @@ def test_decay_linear_warmup() -> None:
 
 
 # ---------------- signed_power ----------------
+
+
+def test_power_panel_preserves_negative_exponents_and_isolates_overflow() -> None:
+    base = pd.DataFrame([[0.5, 1, np.nan, 0.1, -2, 0]])
+    powers = pd.DataFrame([[-2, np.nan, 0, -500, 3, -1]])
+    with np.errstate(all="raise"):
+        result = signed_power(base, powers)
+    np.testing.assert_allclose(result, [[4, np.nan, np.nan, np.nan, -8, np.nan]])
+    with pytest.raises(ValueError, match="identical axes"):
+        signed_power(base, powers.iloc[:, ::-1])
 
 
 def test_signed_power_preserves_sign_no_complex() -> None:

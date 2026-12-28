@@ -13,6 +13,7 @@ Notes: Benchmark falls back to cross-sectional mean of close.
 """
 from __future__ import annotations
 
+from src.factors.base import benchmark_close
 import numpy as np
 import pandas as pd
 
@@ -39,7 +40,7 @@ ALPHA_ID = "gtja191_181"
 __alpha_meta__ = {
     'id': 'gtja191_181',
     'theme': ['volatility'],
-    'formula_latex': 'see body',
+    'formula_latex': 'SUM(((CLOSE/DELAY(CLOSE,1)-1)-MEAN(CLOSE/DELAY(CLOSE,1)-1,20))-(BENCH-MEAN(BENCH,20))^2,20)/SUM((BENCH-MEAN(BENCH,20))^3,20)',
     'columns_required': ['close'],
     'extras_required': [],
     'universe': ['equity_cn'],
@@ -59,18 +60,8 @@ def compute(panel):
     Returns:
         pd.DataFrame with index = panel["close"].index, columns = panel["close"].columns.
     """
-    def _bench_close():
-        """Benchmark close fallback: cross-sectional mean of `close`."""
-        if "benchmark_close" in panel:
-            return panel["benchmark_close"]
-        c = panel["close"]
-        return pd.DataFrame(
-            np.tile(c.mean(axis=1).to_numpy().reshape(-1, 1), (1, c.shape[1])),
-            index=c.index,
-            columns=c.columns,
-        )
     c = panel["close"]
-    bench = _bench_close()
+    bench = benchmark_close(panel)
     br = safe_div(bench, bench.shift(1)) - 1.0
     cr = safe_div(c, c.shift(1)) - 1.0
     diff = (cr - ts_mean(cr, 20)) - (br - ts_mean(br, 20)) ** 2

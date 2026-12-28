@@ -47,23 +47,33 @@ that still wants the cheaper gate.
 
 from __future__ import annotations
 
+from src.factors import bench_core
 import logging
 import math
 import time
 from dataclasses import dataclass
-from typing import Any, Callable, Literal
+from typing import Any, Callable, Iterable, Literal, Mapping
 
 import numpy as np
 import pandas as pd
 
-from src.factors.factor_analysis_core import compute_ic_series
+from src.factors.factor_analysis_core import _evaluate_signal, compute_ic_series
 from src.factors.registry import (
     Registry,
-    RegistryError,
     SkipAlpha,
     get_default_registry,
 )
-from src.tools.alpha_bench_tool import _compute_forward_returns, _load_universe_panel, _prepare_valuation_panel
+from src.factors.universes.registry import (
+    enrich_panel,
+    fundamental_exclusion_error,
+    split_supported_alphas,
+)
+from src.tools.alpha_bench_tool import (
+    _MAX_HORIZON,
+    _compute_forward_returns,
+    _load_universe_panel,
+    _parse_period,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -322,16 +332,24 @@ def run_bench_strict(
     random_control: bool,
     n_random_seeds: int = 5,
     oos_split: str | None = None,
+    training_cutoff: str | None = None,
     thresholds: StrictThresholds | None = None,
     top: int = 20,
+    horizon: int = 1,
     on_progress: ProgressCb | None = None,
     registry: Registry | None = None,
+    research_mode: str = "strict",
+    research_stage: str = "single_factor_evaluation",
+    research_lineage: Iterable[str | Mapping[str, Any]] | None = None,
+    research_transformations: Iterable[str | Mapping[str, Any]] | None = None,
+    costs: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Strict-mode bench: like ``run_bench`` but with mandatory random control.
 
     Args:
+        costs: Optional daily execution assumptions for the highest-IR factor.
         zoo: Zoo id (e.g. ``alpha101``, ``gtja191``, ``qlib158``, ``academic``).
-        universe: Universe key (``csi300`` / ``sp500`` / ``btc-usdt`` / ...).
+        universe: Panel universe key from ``src.factors.universes.registry.BENCH_UNIVERSES``.
         period: ``YYYY-YYYY`` or ``YYYY-MM-DD/YYYY-MM-DD``.
         random_control: ``True`` builds same-universe random controls per
             alpha (recommended). ``False`` is allowed but **must** be passed
@@ -343,15 +361,28 @@ def run_bench_strict(
             values shrink the random IC variance and tighten the alpha
             t-stat; default 5 is enough for a 455-alpha zoo without making
             the bench more than ~6x slower.
-        oos_split: Date string (``YYYY-MM-DD``) splitting train and test.
-            ``None`` disables the OOS gate (full sample only).
+        oos_split: Date string splitting train and test.
+            ``None`` disables the OOS gate unless ``training_cutoff`` is set.
+        training_cutoff: Model training cutoff; test observations must be later.
         thresholds: ``StrictThresholds`` instance. Defaults to
             ``alpha_t_threshold=2.0`` (back-compat). Pass ``3.5`` to apply
             Harvey-Liu-Zhu (2016) multiple-testing correction when bench
             covers a large zoo.
         top: How many top-IR alphas to keep in summary lists.
+        horizon: Forward-return horizon in bars (default 1 = next-bar,
+            unchanged behaviour). ``h > 1`` computes h-bar forward returns
+            sampled non-overlapping (end-anchored) so the naive-iid t-stats
+            stay honest; 21 ≈ monthly, the conventional horizon for
+            fundamental factors.
         on_progress: Optional ``(n_done, n_total, alpha_id)`` callback.
         registry: Optional pre-built registry for tests.
+        research_mode: Declared evidence mode for the additive research
+            contract. It is metadata only and does not change strict bench
+            statistics.
+        research_stage: Stage name recorded in the research contract.
+        research_lineage: Optional structured inputs for artifact lineage.
+        research_transformations: Optional transformations applied before the
+            bench.
 
     Returns:
         Dict containing all the keys ``run_bench()`` returns, plus:
@@ -387,14 +418,22 @@ def run_bench_strict(
     # Initialise the full schema up-front so even early-error returns
     # carry zeroed counters and empty lists — downstream consumers can
     # depend on the keys always being present.
+    effective_oos_split = training_cutoff if training_cutoff is not None else oos_split
     entry: dict[str, Any] = {
         "status": "pending",
         "zoo": zoo,
         "universe": universe,
         "period": period,
+        "horizon": horizon,
+        "forward_return_sampling": (
+            "non_overlapping"
+            if isinstance(horizon, int) and not isinstance(horizon, bool) and horizon > 1
+            else "daily"
+        ),
         "random_control": random_control,
         "n_random_seeds": effective_seeds,
-        "oos_split": oos_split,
+        "oos_split": effective_oos_split,
+        "training_cutoff": training_cutoff,
         "alpha_t_threshold": thresholds.alpha_t_threshold,
         "n_alphas_tested": 0,
         "n_skipped": 0,
@@ -423,121 +462,116 @@ def run_bench_strict(
         entry["wall_seconds"] = round(time.monotonic() - start, 2)
         return entry
 
+    if training_cutoff is not None and oos_split is not None:
+        return _finish_error("pass either training_cutoff or oos_split, not both")
+
+    # Fail fast before any panel load (network): same 1.._MAX_HORIZON contract
+    # the tool and MCP wrapper enforce.
+    if isinstance(horizon, bool) or not isinstance(horizon, int) or not 1 <= horizon <= _MAX_HORIZON:
+        return _finish_error(
+            f"horizon must be an integer between 1 and {_MAX_HORIZON}, got {horizon!r}"
+        )
+
     reg = registry if registry is not None else get_default_registry()
     alpha_ids = reg.list(zoo=zoo)
     if not alpha_ids:
         return _finish_error(f"no alphas registered under zoo={zoo!r}")
 
-    try:
-        panel = _load_universe_panel(universe, period)
-        panel = _prepare_valuation_panel(reg, alpha_ids, panel, universe, period)
-    except (ValueError, NotImplementedError, RuntimeError) as exc:
-        return _finish_error(f"universe load failed: {exc}")
+    # Same selection and panel preparation as ``run_bench``: exclude ``fund:``
+    # alphas the universe cannot serve, and attach the column sources and
+    # sector labels its registry entry declares and the cached panel omits.
+    alpha_ids, universe_excluded = split_supported_alphas(
+        reg, alpha_ids, universe
+    )
+    if universe_excluded:
+        entry["universe_excluded"] = universe_excluded
+    if not alpha_ids:
+        return _finish_error(fundamental_exclusion_error(len(universe_excluded), universe))
 
     try:
-        return_df = _compute_forward_returns(panel)
-    except Exception as exc:  # noqa: BLE001
-        return _finish_error(f"forward returns failed: {exc}")
-
-    rows: list[dict[str, Any]] = []
-    skipped: list[dict[str, Any]] = []
-    n_total = len(alpha_ids)
+        panel, return_df = bench_core.prepare_panel(
+            reg, alpha_ids, universe, period, horizon, load=_load_universe_panel,
+            enrich=enrich_panel, parse_period=_parse_period, returns=_compute_forward_returns,
+        )
+    except ValueError as exc:
+        return _finish_error(str(exc))
 
     oos_ts: pd.Timestamp | None = None
-    if oos_split is not None:
+    if effective_oos_split is not None:
         try:
-            oos_ts = pd.Timestamp(oos_split)
+            oos_ts = pd.Timestamp(effective_oos_split)
         except (TypeError, ValueError) as exc:
-            return _finish_error(f"invalid oos_split {oos_split!r}: {exc}")
-
-    def _fire_progress(idx: int, aid: str) -> None:
-        if on_progress is None:
-            return
-        try:
-            on_progress(idx, n_total, aid)
-        except Exception:  # noqa: BLE001
-            logger.exception("on_progress callback raised; ignoring")
-
-    for idx, aid in enumerate(alpha_ids, start=1):
-        try:
-            factor_df = reg.compute(aid, panel)
-            signal_ic = compute_ic_series(factor_df, return_df)
-            if signal_ic.empty:
-                skipped.append(
-                    {"id": aid, "reason": "empty IC series", "kind": "typed"}
+            return _finish_error(f"invalid OOS boundary {effective_oos_split!r}: {exc}")
+        close = panel.get("close")
+        if close is not None and len(close.index):
+            first = pd.Timestamp(close.index.min())
+            last = pd.Timestamp(close.index.max())
+            if not first <= oos_ts < last:
+                return _finish_error(
+                    f"OOS boundary {effective_oos_split!r} must fall within the "
+                    "loaded sample "
+                    f"[{first.date()}, {last.date()})"
                 )
-                _fire_progress(idx, aid)
-                continue
 
-            if random_control:
-                random_ic = compute_random_ic_series(
-                    factor_df,
-                    return_df,
-                    n_seeds=effective_seeds,
+    def score(aid):
+        row, factor_df, signal_ic = _evaluate_signal(reg, aid, panel, return_df, strict=True)
+        if random_control:
+            random_ic = compute_random_ic_series(
+                factor_df,
+                return_df,
+                n_seeds=effective_seeds,
+            )
+        else:
+            random_ic = pd.Series(0.0, index=signal_ic.index)
+
+        alpha_full = alpha_series_paired(signal_ic, random_ic)
+        alpha_t_full = t_stat(alpha_full)
+
+        alpha_t_train: float | None = None
+        alpha_t_test: float | None = None
+        ic_count_train: int | None = None
+        ic_count_test: int | None = None
+        if oos_ts is not None:
+            # A label is not known until the end of its forward return.
+            ends = return_df.index.to_series().shift(-horizon)
+            train_mask = ends.reindex(alpha_full.index).le(oos_ts)
+            test_mask = alpha_full.index > oos_ts
+            train_slice = alpha_full[train_mask]
+            test_slice = alpha_full[test_mask]
+            alpha_t_train = t_stat(train_slice)
+            alpha_t_test = t_stat(test_slice)
+            ic_count_train = int(len(train_slice))
+            ic_count_test = int(len(test_slice))
+            # t_stat reads fewer than two observations as 0.0, so an empty
+            # side would be categorised as if it had been measured. The
+            # sample-range check above cannot see this: the IC series
+            # starts after the alpha's warmup and ends a forward-return
+            # horizon before the last price.
+            if min(ic_count_train, ic_count_test) < 2:
+                raise SkipAlpha(
+                    f"OOS boundary {effective_oos_split} leaves {ic_count_train} train / "
+                    f"{ic_count_test} test IC observations; each side needs 2"
                 )
-            else:
-                random_ic = pd.Series(0.0, index=signal_ic.index)
 
-            alpha_full = alpha_series_paired(signal_ic, random_ic)
-            alpha_t_full = t_stat(alpha_full)
+        return {
+            **row,
+            "_alpha_t_full_raw": float(alpha_t_full),
+            "_alpha_t_train_raw": alpha_t_train,
+            "ic_count_purged": (len(alpha_full) - ic_count_train - ic_count_test
+                                if oos_ts is not None else None),
+            "ic_count_train": ic_count_train,
+            "ic_count_test": ic_count_test,
+            "random_ic_mean": round(float(random_ic.mean()), 6),
+            "alpha_t_full": round(alpha_t_full, 4),
+            "alpha_t_train": (
+                round(alpha_t_train, 4) if alpha_t_train is not None else None
+            ),
+            "alpha_t_test": (
+                round(alpha_t_test, 4) if alpha_t_test is not None else None
+            ),
+        }
 
-            alpha_t_train: float | None = None
-            alpha_t_test: float | None = None
-            ic_count_train: int | None = None
-            ic_count_test: int | None = None
-            if oos_ts is not None:
-                # Train-inclusive, test-exclusive on the boundary date so
-                # the OOS guard cannot leak the split bar across buckets.
-                # See A1 in the PR's code review notes.
-                train_mask = alpha_full.index <= oos_ts
-                test_mask = alpha_full.index > oos_ts
-                train_slice = alpha_full[train_mask]
-                test_slice = alpha_full[test_mask]
-                alpha_t_train = t_stat(train_slice)
-                alpha_t_test = t_stat(test_slice)
-                ic_count_train = int(len(train_slice))
-                ic_count_test = int(len(test_slice))
-
-            meta = reg.get(aid).meta or {}
-            ic_mean = float(signal_ic.mean())
-            ic_std = float(signal_ic.std())
-            ir = ic_mean / ic_std if ic_std > 0 else 0.0
-            rows.append(
-                {
-                    "id": aid,
-                    "ic_mean": round(ic_mean, 6),
-                    "ic_std": round(ic_std, 6),
-                    "ir": round(ir, 4),
-                    # Sorting uses the unrounded raw values to keep
-                    # top-N stable across runs (see A7 in review).
-                    "_ir_raw": float(ir),
-                    "_alpha_t_full_raw": float(alpha_t_full),
-                    "_ic_mean_raw": ic_mean,
-                    "ic_positive_ratio": round(float((signal_ic > 0).mean()), 4),
-                    "ic_count": int(len(signal_ic)),
-                    "ic_count_train": ic_count_train,
-                    "ic_count_test": ic_count_test,
-                    "random_ic_mean": round(float(random_ic.mean()), 6),
-                    "alpha_t_full": round(alpha_t_full, 4),
-                    "alpha_t_train": (
-                        round(alpha_t_train, 4) if alpha_t_train is not None else None
-                    ),
-                    "alpha_t_test": (
-                        round(alpha_t_test, 4) if alpha_t_test is not None else None
-                    ),
-                    "theme": meta.get("theme", []),
-                    "formula_latex": meta.get("formula_latex", ""),
-                }
-            )
-        except (SkipAlpha, RegistryError, RuntimeError, KeyError, ValueError) as exc:
-            skipped.append({"id": aid, "reason": str(exc), "kind": "typed"})
-        except Exception as exc:  # noqa: BLE001
-            logger.exception("strict bench: unexpected failure on %s", aid)
-            skipped.append(
-                {"id": aid, "reason": f"unexpected: {exc}", "kind": "unexpected"}
-            )
-
-        _fire_progress(idx, aid)
+    rows, skipped = bench_core.evaluate_series(alpha_ids, score, on_progress)
 
     for row in rows:
         row["_category"] = categorise_strict(row, thresholds)
@@ -572,16 +606,12 @@ def run_bench_strict(
             "category": r["_category"],
         }
 
-    universe_meta_raw = panel.get("_meta") if isinstance(panel, dict) else None
-    universe_meta: dict[str, Any] = {}
-    if universe_meta_raw is not None:
-        try:
-            if hasattr(universe_meta_raw, "to_dict"):
-                universe_meta = dict(universe_meta_raw.to_dict())
-            else:
-                universe_meta = dict(universe_meta_raw)
-        except Exception:  # noqa: BLE001
-            universe_meta = {"raw": str(universe_meta_raw)}
+    universe_meta = bench_core.evidence_metadata(
+        reg, alpha_ids, panel, universe, period, mode=research_mode, stage=research_stage,
+        zoo=zoo, lineage=research_lineage, transformations=research_transformations,
+        horizon=horizon, method="paired_random_control" if random_control else "rank_ic",
+        oos_boundary=effective_oos_split,
+    )
 
     # Strip the underscore-prefixed sort helper keys from the wire-bound
     # row payloads so they never appear in JSON responses or persisted
@@ -604,6 +634,16 @@ def run_bench_strict(
 
     by_theme = _theme_breakdown_strict(rows)
 
+    if effective_oos_split is not None and not rows:
+        entry["n_skipped"] = len(skipped)
+        entry["skipped"] = skipped
+        return _finish_error(
+            "OOS benchmark produced no valid alpha rows; inspect skipped reasons"
+        )
+
+    if not bench_core.attach_cost_replay(entry, universe_meta, reg, rows_by_ir, panel, universe, costs):
+        return entry
+
     entry.update(
         {
             "status": "ok",
@@ -620,6 +660,13 @@ def run_bench_strict(
             "by_theme": by_theme,
             "top5_by_ir": [_slim(r) for r in rows_by_ir[: min(5, top)]],
             "top5_by_alpha_t": [_slim(r) for r in rows_by_alpha[: min(5, top)]],
+            "top5_by_alpha_t_train": [
+                {key: r[key] for key in ("id", "alpha_t_train", "ic_count_train")}
+                for r in sorted(
+                    (row for row in rows if row["_alpha_t_train_raw"] is not None),
+                    key=lambda row: (-row["_alpha_t_train_raw"], row["id"]),
+                )[: min(5, top)]
+            ],
             "dead_examples": [_slim(r) for r in rows_by_ic[:5]],
             "rows": public_rows,
             "skipped": skipped,

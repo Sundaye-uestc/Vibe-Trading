@@ -19,6 +19,7 @@ from src.factors.base import (
     decay_linear,
     delta,
     rank,
+    rolling_sum,
     safe_div,
     scale,
     signed_power,
@@ -46,14 +47,9 @@ __alpha_meta__ = {
     'universe': ['equity_us', 'equity_in', 'equity_kr'],
     'frequency': ['1D'],
     'decay_horizon': 5,
-    'min_warmup_bars': 65,
+    'min_warmup_bars': 73,
     'notes': '',
 }
-
-
-def _rolling_sum(df: pd.DataFrame, n: int) -> pd.DataFrame:
-    """Rolling window sum; warmup -> NaN."""
-    return df.rolling(window=n, min_periods=n).sum()
 
 
 def compute(panel: dict) -> pd.DataFrame:
@@ -63,10 +59,9 @@ def compute(panel: dict) -> pd.DataFrame:
     vwap = panel["vwap"]
     adv60 = ts_mean(volume, 60)
 
-    # Helper aliases (local closures keep the file standalone & purity-safe).
-    rolling_sum = _rolling_sum
     mix = open_ * 0.00817205 + vwap * (1.0 - 0.00817205)
     lhs = rank(ts_corr(mix, rolling_sum(adv60, 9), 6))
     rhs = rank(open_ - ts_min(open_, 14))
-    out = (lhs < rhs).astype(float) * -1.0
+    # A comparison with a missing side is missing, not False (#1463).
+    out = (lhs < rhs).astype(float).where(lhs.notna() & rhs.notna()) * -1.0
     return out

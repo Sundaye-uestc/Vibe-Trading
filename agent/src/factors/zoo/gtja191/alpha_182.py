@@ -13,6 +13,7 @@ Notes: Benchmark falls back to cross-sectional mean of close.
 """
 from __future__ import annotations
 
+from src.factors.base import benchmark_close
 import numpy as np
 import pandas as pd
 
@@ -39,7 +40,7 @@ ALPHA_ID = "gtja191_182"
 __alpha_meta__ = {
     'id': 'gtja191_182',
     'theme': ['momentum'],
-    'formula_latex': 'see body',
+    'formula_latex': 'COUNT((CLOSE>OPEN & BENCH>DELAY(BENCH,1)) | (CLOSE<OPEN & BENCH<DELAY(BENCH,1)), 20) / 20',
     'columns_required': ['open', 'high', 'low', 'close', 'volume'],
     'extras_required': [],
     'universe': ['equity_cn'],
@@ -59,21 +60,12 @@ def compute(panel):
     Returns:
         pd.DataFrame with index = panel["close"].index, columns = panel["close"].columns.
     """
-    def _bench_close():
-        """Benchmark close fallback: cross-sectional mean of `close`."""
-        if "benchmark_close" in panel:
-            return panel["benchmark_close"]
-        c = panel["close"]
-        return pd.DataFrame(
-            np.tile(c.mean(axis=1).to_numpy().reshape(-1, 1), (1, c.shape[1])),
-            index=c.index,
-            columns=c.columns,
-        )
     c = panel["close"]
     o = panel["open"]
-    bench = _bench_close()
+    bench = benchmark_close(panel)
     up = ((c > o) & (bench > bench.shift(1)))
     dn = ((c < o) & (bench < bench.shift(1)))
-    cond = (up | dn).astype("float64")
+    # A bar with a missing open/close is neither up nor down (#1463).
+    cond = (up | dn).astype("float64").where(c.notna() & o.notna() & bench.notna() & bench.shift(1).notna())
     out = cond.rolling(20).sum() / 20.0
     return out

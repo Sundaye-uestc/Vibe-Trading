@@ -18,7 +18,7 @@ __alpha_meta__ = {
     "min_warmup_bars": 1,
     "notes": (
         "Nonpositive multiples are excluded rather than ranked as cheap. "
-        "Inverse price-to-book from the val: namespace (Tushare/BaoStock daily valuations "
+        "Inverse price-to-book from the val: namespace (tushare daily_basic "
         "pb, CN A-share only): low PB (cheap relative to book value) scores "
         "high, the daily-market-data counterpart of fund_book_to_market. "
         "Keyed by trade_date, so PIT-safe by construction with no filing "

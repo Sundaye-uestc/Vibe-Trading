@@ -18,7 +18,9 @@ import pandas as pd
 from src.factors.base import (
     decay_linear,
     delta,
+    observed_over,
     rank,
+    rolling_sum,
     safe_div,
     scale,
     signed_power,
@@ -46,14 +48,9 @@ __alpha_meta__ = {
     'universe': ['equity_us', 'equity_in', 'equity_kr'],
     'frequency': ['1D'],
     'decay_horizon': 5,
-    'min_warmup_bars': 63,
+    'min_warmup_bars': 81,
     'notes': '',
 }
-
-
-def _rolling_sum(df: pd.DataFrame, n: int) -> pd.DataFrame:
-    """Rolling window sum; warmup -> NaN."""
-    return df.rolling(window=n, min_periods=n).sum()
 
 
 def compute(panel: dict) -> pd.DataFrame:
@@ -64,11 +61,11 @@ def compute(panel: dict) -> pd.DataFrame:
     volume = panel["volume"]
     adv40 = ts_mean(volume, 40)
 
-    # Helper aliases (local closures keep the file standalone & purity-safe).
-    rolling_sum = _rolling_sum
     lhs = rank(open_ - ts_min(open_, 13))
     inner = rank(ts_corr(rolling_sum((high + low) / 2.0, 19), rolling_sum(adv40, 19), 13))
     inner = signed_power(inner, 5.0)
     rhs = ts_rank(inner, 12)
     out = (lhs < rhs).astype(float)
-    return out
+    # Reach of each input through the nested windows; a gap inside it is not a verdict (#1463).
+    # volume: adv40 + sum 19 + corr 13 + ts_rank 12; high/low: sum 19 + corr 13 + ts_rank 12; open: ts_min 13.
+    return out.where(observed_over((volume, 81), (high, 42), (low, 42), (open_, 13)))

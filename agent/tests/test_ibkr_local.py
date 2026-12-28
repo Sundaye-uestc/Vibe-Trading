@@ -38,7 +38,8 @@ class _FakeStock(_FakeContract):
 
 
 class _FakeIB:
-    def connect(self, host, port, *, clientId, timeout, readonly=True, account=""):
+    def connect(self, host, port, *, clientId, timeout, readonly=True, account="", raiseSyncErrors=False):
+        assert readonly and raiseSyncErrors
         self.host = host
         self.port = port
         self.client_id = clientId
@@ -56,7 +57,7 @@ class _FakeIB:
             SimpleNamespace(account="DU12345", tag="NetLiquidation", value="100000", currency="USD", modelCode="")
         ]
 
-    def positions(self):
+    def reqPositions(self):
         contract = SimpleNamespace(
             symbol="AAPL",
             localSymbol="AAPL",
@@ -204,10 +205,11 @@ def test_service_uses_persisted_ibkr_local_config(
 
 
 def test_cli_connector_routes_to_handler() -> None:
-    from cli._legacy import _build_parser, _dispatch_connector
+    from cli.commands.parser import build_parser as _build_parser
+    from cli.commands.connectors import _dispatch_connector
 
     args = _build_parser().parse_args(["connector", "check", "ibkr-paper-local", "--account", "DU12345"])
-    with patch("cli._legacy.cmd_connector_check", return_value=0) as handler:
+    with patch('cli.commands.connectors.cmd_connector_check', return_value=0) as handler:
         assert _dispatch_connector(args) == 0
     handler.assert_called_once_with(
         "ibkr-paper-local",
@@ -219,9 +221,11 @@ def test_cli_connector_routes_to_handler() -> None:
 
 
 def test_cli_connector_check_passes_account_to_backend() -> None:
-    from cli._legacy import cmd_connector_check
+    from cli.commands.connectors import cmd_connector_check
 
-    report = {"status": "ok", "ports": [], "target": {}, "sdk": {"installed": True}}
+    report = {"profile_id": "ibkr-paper-local", "status": "ok", "ports": [], "target": {}, "sdk": {"installed": True},
+              "config": {"profile": "paper", "account": "DU12345"},
+              "account": {"profile": "paper", "accounts": ["DU12345"]}}
     with patch("src.trading.service.check_connection", return_value=report) as check:
         assert cmd_connector_check("ibkr-paper-local", account="DU12345") == 0
     check.assert_called_once_with(
@@ -236,7 +240,6 @@ def test_cli_connector_check_passes_account_to_backend() -> None:
 
 def test_quote_waits_for_delayed_tick_arrival(monkeypatch: pytest.MonkeyPatch) -> None:
     """get_quote polls with ib.sleep() until the ticker receives real data."""
-    import math
     from types import SimpleNamespace
 
     pump_count = [0]
@@ -265,8 +268,10 @@ def test_quote_waits_for_delayed_tick_arrival(monkeypatch: pytest.MonkeyPatch) -
     module.Contract = _FakeContract
     monkeypatch.setitem(sys.modules, "ib_async", module)
     monkeypatch.setattr(local, "tcp_port_open", lambda *_, **__: True)
-    monkeypatch.setattr(local._pool._local, "refcount", 0)
-    monkeypatch.setattr(local._pool._local, "ib", None)
+    # raising=False: the pool keeps per-thread state, so on a fresh thread
+    # (single-test or -k-filtered runs) these attributes do not exist yet.
+    monkeypatch.setattr(local._pool._local, "refcount", 0, raising=False)
+    monkeypatch.setattr(local._pool._local, "ib", None, raising=False)
 
     result = local.get_quote("AAPL", config=local.IBKRLocalConfig(profile="paper"))
     assert result["status"] == "ok"
@@ -279,7 +284,6 @@ def test_quote_waits_for_delayed_tick_arrival(monkeypatch: pytest.MonkeyPatch) -
 
 def test_quote_keeps_polling_when_ticker_is_nan(monkeypatch: pytest.MonkeyPatch) -> None:
     """get_quote rejects NaN fields and continues polling for real data."""
-    import math
     from types import SimpleNamespace
 
     pump_count = [0]
@@ -306,8 +310,10 @@ def test_quote_keeps_polling_when_ticker_is_nan(monkeypatch: pytest.MonkeyPatch)
     module.Contract = _FakeContract
     monkeypatch.setitem(sys.modules, "ib_async", module)
     monkeypatch.setattr(local, "tcp_port_open", lambda *_, **__: True)
-    monkeypatch.setattr(local._pool._local, "refcount", 0)
-    monkeypatch.setattr(local._pool._local, "ib", None)
+    # raising=False: the pool keeps per-thread state, so on a fresh thread
+    # (single-test or -k-filtered runs) these attributes do not exist yet.
+    monkeypatch.setattr(local._pool._local, "refcount", 0, raising=False)
+    monkeypatch.setattr(local._pool._local, "ib", None, raising=False)
 
     result = local.get_quote("AAPL", config=local.IBKRLocalConfig(profile="paper"))
     assert result["status"] == "ok"
@@ -361,8 +367,10 @@ def _install_fake_ib(monkeypatch: pytest.MonkeyPatch, ib_cls) -> None:
     module.Contract = _FakeContract
     monkeypatch.setitem(sys.modules, "ib_async", module)
     monkeypatch.setattr(local, "tcp_port_open", lambda *_, **__: True)
-    monkeypatch.setattr(local._pool._local, "refcount", 0)
-    monkeypatch.setattr(local._pool._local, "ib", None)
+    # raising=False: the pool keeps per-thread state, so on a fresh thread
+    # (single-test or -k-filtered runs) these attributes do not exist yet.
+    monkeypatch.setattr(local._pool._local, "refcount", 0, raising=False)
+    monkeypatch.setattr(local._pool._local, "ib", None, raising=False)
 
 
 def test_default_market_data_type_is_free_delayed() -> None:
@@ -539,3 +547,63 @@ def test_market_data_type_accepts_names_codes_and_blanks(given, expected) -> Non
     """Tier may be given as its TWS name or code; blank falls back to the free tier."""
     cfg = local.IBKRLocalConfig.from_mapping({"profile": "paper", "market_data_type": given})
     assert cfg.market_data_type == expected
+
+
+def test_ibkr_connection_does_not_drop_readonly_on_error(fake_ib_async):
+    calls = []
+
+    class Unsupported(_FakeIB):
+        def connect(self, *args, **kwargs):
+            calls.append(kwargs)
+            raise TypeError("unsupported")
+
+    fake_ib_async.IB = Unsupported
+    with pytest.raises(local.IBKRConnectionError):
+        local.get_positions(local.IBKRLocalConfig(readonly=False))
+    assert len(calls) == 1 and calls[0]["readonly"] is True
+
+
+def test_ibkr_no_empty_history_or_ambiguous_contract(fake_ib_async):
+    class Broken(_FakeIB):
+        def reqHistoricalData(self, *args, **kwargs):
+            return []
+
+    fake_ib_async.IB = Broken
+    with pytest.raises(local.IBKRConnectionError, match="No complete"):
+        local.get_historical_bars("AAPL", config=local.IBKRLocalConfig())
+
+    class Ambiguous(Broken):
+        def qualifyContracts(self, contract):
+            return [None]
+
+    fake_ib_async.IB = Ambiguous
+    with pytest.raises(local.IBKRConnectionError, match="qualify"):
+        local.get_quote("AAPL", config=local.IBKRLocalConfig())
+
+
+def test_ibkr_cannot_mix_or_expand_a_selected_account(fake_ib_async):
+    class Ambiguous(_FakeIB):
+        def accountSummary(self, account=""):
+            return super().accountSummary(account) + [SimpleNamespace(
+                account="DU98765", tag="NetLiquidation", value="200", currency="USD", modelCode="",
+            )]
+
+        def reqPositions(self):
+            return [SimpleNamespace(account="", position=1)]
+
+    fake_ib_async.IB = Ambiguous
+    with pytest.raises(local.IBKRProfileMismatchError):
+        local.get_account_snapshot(local.IBKRLocalConfig())
+    with pytest.raises(local.IBKRProfileMismatchError):
+        local.get_positions(local.IBKRLocalConfig())
+
+
+def test_readonly_pool_cannot_generate_manual_order_binding_id(monkeypatch):
+    import itertools
+
+    pool = local._TwsPool()
+    monkeypatch.setattr(local._TwsPool, "_counter", itertools.count(1))
+    monkeypatch.setattr(local, "tcp_port_open", lambda *args: pytest.fail("should not contact TWS"))
+    with pytest.raises(local.IBKRConnectionError, match="client ID"):
+        pool.acquire(local.IBKRLocalConfig(client_id=-1))
+    assert pool._new_client_id(0) == 1

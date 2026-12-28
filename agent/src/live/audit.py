@@ -124,7 +124,9 @@ _CHAIN_LEDGER_FILENAME = "audit_chain.jsonl"
 LiveActionKind = Literal[
     "order_placed",
     "order_cancelled",
+    "order_cancel_unconfirmed",
     "order_rejected",
+    "order_submit_unconfirmed",
     "mandate_committed",
     "breach",
     "halt_tripped",

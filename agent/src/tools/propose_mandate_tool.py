@@ -128,6 +128,13 @@ class ProposeMandateProfilesTool(BaseTool):
 
         try:
             profiles = self._synthesize_profiles(ceilings, reauth_for, flatten_on_halt)
+            if broker == "mt5":
+                from src.live.mandate.model import mandate_symbols
+
+                if not mandate_symbols(ceilings.get("universe", [])):
+                    raise ValueError("Select the exact terminal symbols")
+                for profile in profiles:
+                    profile["asset_classes"] = ["forex"] if "forex" in profile["instruments"] else []
         except (TypeError, ValueError) as exc:
             return json.dumps(
                 {"status": "error", "error": f"invalid ceilings: {exc}"},

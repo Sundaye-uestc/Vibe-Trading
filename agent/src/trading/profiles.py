@@ -11,14 +11,20 @@ from src.trading.connectors.binance.profiles import BINANCE_PROFILES
 from src.trading.connectors.dhan.profiles import DHAN_PROFILES
 from src.trading.connectors.futu.profiles import FUTU_PROFILES
 from src.trading.connectors.ibkr.profiles import IBKR_PROFILES
+from src.trading.connectors.kis.profiles import KIS_PROFILES
 from src.trading.connectors.longbridge.profiles import LONGBRIDGE_PROFILES
+from src.trading.connectors.mstock.profiles import MSTOCK_PROFILES
 from src.trading.connectors.mt5.profiles import MT5_PROFILES
 from src.trading.connectors.okx.profiles import OKX_PROFILES
+from src.trading.connectors.openalgo.profiles import OPENALGO_PROFILES
 from src.trading.connectors.robinhood.profiles import ROBINHOOD_PROFILES
+from src.trading.connectors.scalable.profiles import SCALABLE_PROFILES
 from src.trading.connectors.shoonya.profiles import SHOONYA_PROFILES
 from src.trading.connectors.tiger.profiles import TIGER_PROFILES
 from src.trading.connectors.etoro.profiles import ETORO_PROFILES
+from src.trading.connectors.toss.profiles import TOSS_PROFILES
 from src.trading.connectors.trading212.profiles import TRADING212_PROFILES
+from src.trading.connectors.upbit.profiles import UPBIT_PROFILES
 from src.trading.connectors.zerodha.profiles import ZERODHA_PROFILES
 from src.trading.types import TradingProfile
 
@@ -40,6 +46,12 @@ BUILTIN_PROFILES: tuple[TradingProfile, ...] = (
     *MT5_PROFILES,
     *ETORO_PROFILES,
     *ZERODHA_PROFILES,
+    *KIS_PROFILES,
+    *UPBIT_PROFILES,
+    *TOSS_PROFILES,
+    *SCALABLE_PROFILES,
+    *MSTOCK_PROFILES,
+    *OPENALGO_PROFILES,
 )
 
 

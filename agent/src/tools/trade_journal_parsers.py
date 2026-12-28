@@ -12,10 +12,13 @@ from __future__ import annotations
 import re
 import math
 from dataclasses import asdict, dataclass
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
 import pandas as pd
+
+from src.market_data import FIAT_CODES as _FIAT_CODES
 
 # Broker CSV/Excel cells often include ISO codes or currency glyphs around the
 # number (Schwab/IBKR "$1,234.56", JP/CN "¥1000"). Commas are already stripped;
@@ -23,6 +26,7 @@ import pandas as pd
 _CURRENCY_TOKEN_RE = re.compile(
     r"(?i)(?<![A-Za-z])(?:USDT|USDC|USD|EUR|GBP|JPY|CNY|HKD)(?![A-Za-z])|[$€£¥￥]"
 )
+
 
 FormatName = str  # "tonghuashun" | "eastmoney" | "futu" | "generic" | "unknown"
 
@@ -159,6 +163,14 @@ def load_dataframe(path: str | Path) -> pd.DataFrame:
 
 # ---------------- Format detection ----------------
 
+# parse_futu reads its value columns by exact spelling, so a frame carrying
+# none of them cannot be parsed as a Futu export however its headers are
+# capitalised. `Date,Symbol,Side` on its own is an ordinary English journal
+# header and belongs to the case-insensitive generic parser.
+_FUTU_SIDE_COLUMNS = ("Side", "Direction")
+_FUTU_VALUE_COLUMNS = ("Quantity", "Amount")
+
+
 def detect_format(df: pd.DataFrame) -> FormatName:
     """Detect broker format by column-name signature.
 
@@ -175,7 +187,11 @@ def detect_format(df: pd.DataFrame) -> FormatName:
         return "tonghuashun"
     if {"买卖标志", "股票代码"}.issubset(cols) or {"买卖标志", "成交均价"}.issubset(cols):
         return "eastmoney"
-    if {"Date", "Symbol", "Side"}.issubset(cols) or {"Date", "Symbol", "Direction"}.issubset(cols):
+    if (
+        {"Date", "Symbol"}.issubset(cols)
+        and cols.intersection(_FUTU_SIDE_COLUMNS)
+        and cols.intersection(_FUTU_VALUE_COLUMNS)
+    ):
         return "futu"
 
     # Generic: any subset containing time/symbol/side hints
@@ -231,23 +247,60 @@ _DIVIDEND_AMOUNT_KEYS: tuple[str, ...] = (
 )
 
 
-def _dividend_amount(row: Any, primary: float) -> float:
-    """Return a dividend row's cash, trying the cash-movement headings.
+_FEE_FIELDS = {
+    "fee": "total", "fees": "total", "commission": "commission", "佣金": "commission",
+    "手续费": "commission", "platform fee": "platform", "印花税": "stamp", "过户费": "transfer",
+}
 
-    Args:
-        row: One export row (mapping-like, from ``DataFrame.iterrows``).
-        primary: Amount already derived from the fill columns.
 
-    Returns:
-        The first non-zero candidate, else ``0.0`` (surfaced downstream, never
-        silently treated as a real zero payout).
-    """
-    if primary:
-        return primary
-    for key in _DIVIDEND_AMOUNT_KEYS:
-        value = _to_float(row.get(key))
-        if value:
-            return value
+def _fee_columns(columns, strict):
+    """Resolve one total or distinct components, independent of the trade parser."""
+    components = {}
+    for header in columns:
+        name = str(header).strip().lower()
+        # pandas preserves duplicate CSV columns by suffixing the later names.
+        name = re.sub(r"\.\d+$", "", name)
+        key = _FEE_FIELDS.get(name)
+        if key:
+            if key in components:
+                raise ValueError("ambiguous_fees: supply one fee total or separate components")
+            components[key] = header
+    if strict and not components:
+        raise ValueError("explicit_fees_required")
+    if "total" in components and len(components) > 1:
+        raise ValueError("ambiguous_fees: supply one fee total or separate components")
+    return list(components.values())
+
+
+def _journal_fee(row, columns, strict):
+    fees = [_to_float(row[col], float("nan") if strict else 0.0) for col in columns]
+    if any(pd.isna(v) for v in fees):
+        raise ValueError("explicit_fees_required")
+    if strict and any(v < 0 for v in fees):
+        raise ValueError("invalid_trade_fee")
+    total = float(sum(Decimal(str(v)) for v in fees))
+    if not math.isfinite(total):
+        raise ValueError("invalid_trade_fee")
+    return total
+
+
+def _dividend_amount(row, fee, strict):
+    """Only a recorded cash amount establishes a dividend, never quantity times price."""
+    fields = {str(k).strip().lower(): v for k, v in row.items()}
+    for key in ("amount", "value", "notional", *_DIVIDEND_AMOUNT_KEYS):
+        value = fields.get(key.lower())
+        if pd.isna(value) or not str(value).strip():
+            continue
+        credit = _to_float(value, float("nan") if strict else 0.0)
+        if not math.isfinite(credit):
+            raise ValueError("dividend_amount_required: check the cash credit")
+        if not credit:
+            continue
+        if (strict and credit < 0) or (fee and key.lower() in {"net amount", "netamount", "实发金额", "税后金额"}):
+            raise ValueError("dividend_gross_amount_required: supply the credit before separately recorded fees")
+        return credit
+    if strict:
+        raise ValueError("dividend_amount_required: supply a positive cash credit")
     return 0.0
 
 
@@ -290,6 +343,9 @@ def _qualify_a_share(code: str) -> str:
     code = code.zfill(6)
     if "." in code:
         return code.upper()
+    # BSE moved every listing to 920xxx in October 2025; 900xxx stays Shanghai B.
+    if code.startswith("920"):
+        return code + ".BJ"
     first = code[0]
     for prefixes, suffix in _A_SHARE_EXCHANGE_MAP.items():
         if first in prefixes:
@@ -303,21 +359,53 @@ def _to_float(val: Any, default: float = 0.0) -> float:
         return default
     try:
         s = str(val).strip().replace("\u2212", "-")
-        s = _CURRENCY_TOKEN_RE.sub("", s).replace(",", "").strip()
+        s = _CURRENCY_TOKEN_RE.sub("", s)
+        s = s.strip()
+        # Accounting exports write a negative as "(1,234.50)" (optionally
+        # "$(1,234.50)"); unwrap it before choosing the decimal separator.
+        negate = s.startswith("(") and s.endswith(")")
+        if negate:
+            s = s[1:-1].strip()
+            if not s or s[0] in "+-":
+                return default
+        if "," in s and "." in s and s.rfind(",") > s.rfind("."):
+            # "1.234,56": the rightmost separator is the decimal one, so dots
+            # group thousands. Stripping only commas read it as 1.23456.
+            s = s.replace(".", "").replace(",", ".")
+        elif re.fullmatch(r"[+-]?\d+,\d{1,2}", s):
+            # A lone comma followed by one or two digits is a decimal mark;
+            # three digits still means grouping, as in "1,234".
+            s = s.replace(",", ".")
+        else:
+            s = s.replace(",", "")
+        s = s.strip()
         if not s:
             return default
         parsed = float(s)
+        if negate:
+            parsed = -parsed
         return parsed if math.isfinite(parsed) else default
     except (ValueError, TypeError):
         return default
 
 
-def parse_tonghuashun(df: pd.DataFrame) -> list[TradeRecord]:
+def parse_tonghuashun(df: pd.DataFrame, *, strict_cash: bool = False) -> list[TradeRecord]:
     """Parse 同花顺 exports.
 
     Expected columns: 成交时间, 证券代码, 证券名称, 操作, 成交数量, 成交价格,
     成交金额, 手续费, 印花税, 过户费.
+
+    Args:
+        df: Export rows with their original column headers.
+        strict_cash: Require explicit costs and recorded dividend amounts.
+
+    Returns:
+        Trade records in file order.
+
+    Raises:
+        ValueError: An activity or its cash fields cannot be reconciled.
     """
+    fee_columns = _fee_columns(df.columns, strict_cash)
     records: list[TradeRecord] = []
     for _, row in df.iterrows():
         raw_code = row.get("证券代码", "")
@@ -329,11 +417,11 @@ def parse_tonghuashun(df: pd.DataFrame) -> list[TradeRecord]:
         price = _to_float(row.get("成交价格"))
         amount = _to_float(row.get("成交金额")) or qty * price
         side = _normalize_side(row.get("操作"))
+        fee = _journal_fee(row, fee_columns, strict_cash)
         if side == "dividend":
-            amount = _dividend_amount(row, amount)
-        fee = _to_float(row.get("手续费")) + _to_float(row.get("印花税")) + _to_float(row.get("过户费"))
+            amount = _dividend_amount(row, fee, strict_cash)
         records.append(TradeRecord(
-            datetime=_ths_datetime(row.get("成交时间", "")),
+            datetime=_datetime_cell(row.get("成交时间", ""), ths=True),
             symbol=_qualify_a_share(raw_code),
             name=str(row.get("证券名称", "")).strip(),
             side=side,
@@ -346,40 +434,23 @@ def parse_tonghuashun(df: pd.DataFrame) -> list[TradeRecord]:
     return records
 
 
-def _ths_datetime(val: Any) -> str:
-    """Normalize 成交时间; Excel serial floats become ISO datetime."""
-    if val is None or (isinstance(val, float) and pd.isna(val)):
-        return ""
-    # iterrows yields numpy integer/float scalars; bare pd.to_datetime(int) is ns-epoch.
-    if pd.api.types.is_number(val) and not isinstance(val, (bool,)):
-        ts = pd.to_datetime(float(val), unit="D", origin="1899-12-30", errors="coerce")
-        if pd.notna(ts):
-            return ts.strftime("%Y-%m-%d %H:%M:%S")
-    # load_dataframe uses dtype=str; Excel serials arrive as "44927" / "44927.5".
-    text = str(val).strip()
-    if text and not any(ch in text for ch in "/-:"):
-        try:
-            serial = float(text)
-        except ValueError:
-            serial = None
-        else:
-            # Civil day serials; YYYYMMDD ints are >= 19_000_001.
-            if 1.0 <= serial < 100_000.0:
-                ts = pd.to_datetime(serial, unit="D", origin="1899-12-30", errors="coerce")
-                if pd.notna(ts):
-                    return ts.strftime("%Y-%m-%d %H:%M:%S")
-    ts = pd.to_datetime(val, errors="coerce")
-    if pd.notna(ts):
-        return ts.strftime("%Y-%m-%d %H:%M:%S")
-    return text
-
-
-def parse_eastmoney(df: pd.DataFrame) -> list[TradeRecord]:
+def parse_eastmoney(df: pd.DataFrame, *, strict_cash: bool = False) -> list[TradeRecord]:
     """Parse 东方财富 exports.
 
     Expected columns: 成交日期 (YYYYMMDD), 成交时间 (HH:MM:SS), 股票代码,
     股票名称, 买卖标志 (B/S), 成交数量, 成交均价, 成交金额, 佣金, 印花税.
+
+    Args:
+        df: Export rows with their original column headers.
+        strict_cash: Require explicit costs and recorded dividend amounts.
+
+    Returns:
+        Trade records in file order.
+
+    Raises:
+        ValueError: An activity or its cash fields cannot be reconciled.
     """
+    fee_columns = _fee_columns(df.columns, strict_cash)
     records: list[TradeRecord] = []
     for _, row in df.iterrows():
         raw_code = row.get("股票代码", "")
@@ -405,14 +476,14 @@ def parse_eastmoney(df: pd.DataFrame) -> list[TradeRecord]:
             iso_date = f"{raw_date[:4]}-{raw_date[4:6]}-{raw_date[6:8]}"
         else:
             iso_date = raw_date
-        dt = f"{iso_date} {raw_time}".strip()
+        dt = _generic_split_datetime(iso_date, raw_time) if raw_time else iso_date
         qty = _to_float(row.get("成交数量"))
         price = _to_float(row.get("成交均价"))
         amount = _to_float(row.get("成交金额")) or qty * price
         side = _normalize_side(row.get("买卖标志"))
+        fee = _journal_fee(row, fee_columns, strict_cash)
         if side == "dividend":
-            amount = _dividend_amount(row, amount)
-        fee = _to_float(row.get("佣金")) + _to_float(row.get("印花税"))
+            amount = _dividend_amount(row, fee, strict_cash)
         records.append(TradeRecord(
             datetime=dt,
             symbol=_qualify_a_share(raw_code),
@@ -434,6 +505,10 @@ def _futu_market(symbol: str, market_hint: str) -> str:
         return {"hk": "hk", "us": "us", "cn": "china_a"}[hint]
     if symbol.endswith(".HK"):
         return "hk"
+    if symbol.endswith((".SH", ".SZ", ".BJ", ".SS")):
+        return "china_a"
+    if symbol.endswith(".US"):
+        return "us"
     if symbol.isalpha() or "." not in symbol:
         return "us"
     return "other"
@@ -497,15 +572,34 @@ def _futu_datetime(date_val: Any, time_val: Any) -> str:
                     return f"{ts.strftime('%Y-%m-%d')} {time_text}".strip()
     date = date_text
     time = "" if time_val is None or (isinstance(time_val, float) and pd.isna(time_val)) else str(time_val).strip()
+    if time:
+        try:
+            fraction = float(time)
+        except ValueError:
+            pass
+        else:
+            if 0.0 <= fraction < 1.0:
+                return _generic_split_datetime(date, time)
     return f"{date} {time}".strip()
 
 
-def parse_futu(df: pd.DataFrame) -> list[TradeRecord]:
+def parse_futu(df: pd.DataFrame, *, strict_cash: bool = False) -> list[TradeRecord]:
     """Parse 富途 exports (English headers, HK+US mix).
 
     Expected columns: Date, Time, Symbol, Name, Side, Quantity, Price,
     Amount, Commission, Platform Fee, Market (optional).
+
+    Args:
+        df: Export rows with their original column headers.
+        strict_cash: Require explicit costs and recorded dividend amounts.
+
+    Returns:
+        Trade records in file order.
+
+    Raises:
+        ValueError: An activity or its cash fields cannot be reconciled.
     """
+    fee_columns = _fee_columns(df.columns, strict_cash)
     records: list[TradeRecord] = []
     for _, row in df.iterrows():
         raw_symbol = row.get("Symbol", "")
@@ -520,9 +614,9 @@ def parse_futu(df: pd.DataFrame) -> list[TradeRecord]:
         price = _to_float(row.get("Price"))
         amount = _to_float(row.get("Amount")) or qty * price
         futu_side = _normalize_side(side_raw)
+        fee = _journal_fee(row, fee_columns, strict_cash)
         if futu_side == "dividend":
-            amount = _dividend_amount(row, amount)
-        fee = _to_float(row.get("Commission")) + _to_float(row.get("Platform Fee"))
+            amount = _dividend_amount(row, fee, strict_cash)
         records.append(TradeRecord(
             datetime=dt,
             symbol=symbol,
@@ -537,12 +631,22 @@ def parse_futu(df: pd.DataFrame) -> list[TradeRecord]:
     return records
 
 
-def parse_generic(df: pd.DataFrame) -> list[TradeRecord]:
+def parse_generic(df: pd.DataFrame, *, strict_cash: bool = False) -> list[TradeRecord]:
     """Parse a generic CSV with lowercase English headers.
 
     Matches columns case-insensitively. Expected (any alias in parens):
         datetime (time/date+time), symbol (ticker/code), name, side (direction),
         quantity (qty/size), price, amount (value/notional), fee (commission).
+
+    Args:
+        df: Export rows with their original column headers.
+        strict_cash: Require explicit costs and recorded dividend amounts.
+
+    Returns:
+        Trade records in file order.
+
+    Raises:
+        ValueError: An activity or its cash fields cannot be reconciled.
     """
     colmap: dict[str, str] = {}
     for col in df.columns:
@@ -555,21 +659,22 @@ def parse_generic(df: pd.DataFrame) -> list[TradeRecord]:
                 return colmap[n]
         return None
 
-    dt_col = pick("datetime", "time")
+    dt_col = pick("datetime")
     date_col = pick("date")
+    time_col = pick("time")
     sym_col = pick("symbol", "ticker", "code")
     name_col = pick("name", "instrument")
     side_col = pick("side", "direction", "action")
     qty_col = pick("quantity", "qty", "size", "volume")
     price_col = pick("price")
     amount_col = pick("amount", "value", "notional")
-    fee_col = pick("fee", "commission", "fees")
 
     if side_col is None:
         raise ValueError(
             "Generic trade journal requires a side, direction, or action column"
         )
 
+    fee_columns = _fee_columns(df.columns, strict_cash)
     records: list[TradeRecord] = []
     for _, row in df.iterrows():
         if sym_col and _is_empty_code(row.get(sym_col)):
@@ -578,21 +683,25 @@ def parse_generic(df: pd.DataFrame) -> list[TradeRecord]:
             continue
         if dt_col:
             raw_dt = row.get(dt_col, "")
-            dt = _generic_datetime_cell(raw_dt)
+            dt = _datetime_cell(raw_dt)
+        elif date_col and time_col:
+            dt = _generic_split_datetime(row.get(date_col), row.get(time_col))
         elif date_col:
             raw_dt = row.get(date_col, "")
-            dt = _generic_datetime_cell(raw_dt)
+            dt = _datetime_cell(raw_dt)
+        elif time_col:
+            dt = _datetime_cell(row.get(time_col))
         else:
             dt = ""
         symbol = str(row.get(sym_col, "")).strip() if sym_col else ""
         qty = _to_float(row.get(qty_col)) if qty_col else 0.0
         price = _to_float(row.get(price_col)) if price_col else 0.0
         amount = _to_float(row.get(amount_col)) if amount_col else qty * price
-        fee = _to_float(row.get(fee_col)) if fee_col else 0.0
         generic_side = _normalize_side(row.get(side_col))
         generic_amount = amount or qty * price
+        fee = _journal_fee(row, fee_columns, strict_cash)
         if generic_side == "dividend":
-            generic_amount = _dividend_amount(row, generic_amount)
+            generic_amount = _dividend_amount(row, fee, strict_cash)
         market = _infer_market_from_symbol(symbol)
         records.append(TradeRecord(
             datetime=dt,
@@ -608,13 +717,33 @@ def parse_generic(df: pd.DataFrame) -> list[TradeRecord]:
     return records
 
 
-def _generic_datetime_cell(val: Any) -> str:
-    """Normalize a generic datetime/date cell; Excel serials become ISO datetime."""
+def _generic_split_datetime(date_val: Any, time_val: Any) -> str:
+    """Combine a generic date with a clock string or Excel day fraction."""
+    date = _datetime_cell(date_val)
+    day = pd.to_datetime(date, errors="coerce")
+    # Never let a clock alone replace a missing/invalid date with today.
+    if pd.isna(day) or time_val is None or pd.isna(time_val):
+        return date
+    time = str(time_val).strip()
+    if not time:
+        return date
+    try:
+        fraction = float(time)
+    except ValueError:
+        fraction = None
+    if fraction is not None and 0 <= fraction < 1:
+        combined = day.normalize() + pd.to_timedelta(fraction, unit="D")
+        return combined.strftime("%Y-%m-%d %H:%M:%S")
+    return _datetime_cell(f"{day:%Y-%m-%d} {time}")
+
+
+def _datetime_cell(val: Any, *, ths: bool = False) -> str:
+    """THS accepts unrestricted numeric Excel dates. Text serials stay bounded."""
     if val is None or (isinstance(val, float) and pd.isna(val)):
         return ""
     if pd.api.types.is_number(val) and not isinstance(val, (bool,)):
         serial = float(val)
-        if 1.0 <= serial < 100_000.0:
+        if ths or 1.0 <= serial < 100_000.0:
             ts = pd.to_datetime(serial, unit="D", origin="1899-12-30", errors="coerce")
             if pd.notna(ts):
                 return ts.strftime("%Y-%m-%d %H:%M:%S")
@@ -644,10 +773,21 @@ def _infer_market_from_symbol(symbol: str) -> str:
         # LSE names (#1206); without this they landed in "other"
         # and shadow analysis silently degraded to NaN.
         return "uk"
-    if s.endswith(".SH") or s.endswith(".SZ") or s.endswith(".BJ"):
+    if s.endswith((".SH", ".SZ", ".BJ", ".SS")):
+        # .SS is Yahoo's alias for Shanghai.
         return "china_a"
-    if ("-" in s or "/" in s) and any(quote in s for quote in ("USDT", "USDC", "BTC", "USD")):
-        return "crypto"
+    if s.endswith(".US"):
+        # The project's canonical US form (AAPL.US, BF-B.US); checked before
+        # the pair split so a share-class hyphen is not read as a pair.
+        return "us"
+    if "-" in s or "/" in s:
+        legs = [leg for leg in re.split(r"[-/]", s) if leg]
+        if len(legs) == 2 and all(leg in _FIAT_CODES for leg in legs):
+            # EUR/USD, USD-JPY ...: a currency cross, not a crypto pair. The
+            # shadow-account markets have no forex bucket, so it stays "other".
+            return "other"
+        if any(quote in s for quote in ("USDT", "USDC", "BTC", "USD")):
+            return "crypto"
     # Binance-style concatenated pairs (BTCUSDT) are purely alphabetic, so the
     # isalpha() US-equity branch below would mis-label them without this check.
     for quote in ("USDT", "USDC", "BUSD"):
@@ -681,23 +821,44 @@ def parse_file(path: str | Path) -> tuple[FormatName, list[TradeRecord]]:
     Raises:
         ValueError: Unknown format with no usable columns.
     """
-    df = load_dataframe(path)
+    return parse_dataframe(load_dataframe(path))
+
+
+def parse_dataframe(df: pd.DataFrame, *, strict_cash: bool = False) -> tuple[FormatName, list[TradeRecord]]:
+    """Parse the same in-memory rows used for source-field reconciliation.
+
+    Args:
+        df: Trade export with original headers and row order.
+        strict_cash: Require explicit costs and dividend receipts for personal strategies.
+
+    Returns:
+        Detected format and records in input order.
+
+    Raises:
+        ValueError: No supported format can parse the supplied columns.
+    """
     fmt = detect_format(df)
     if fmt == "unknown":
         try:
-            records = parse_generic(df)
+            records = parse_generic(df, strict_cash=strict_cash)
             if records and records[0].symbol:
                 return "generic", records
         except Exception:
             pass
         raise ValueError(f"Unrecognized trade journal format. Columns: {list(df.columns)}")
-    return fmt, _PARSERS[fmt](df)
+    return fmt, _PARSERS[fmt](df, strict_cash=strict_cash)
 
 
 def records_to_dataframe(records: list[TradeRecord]) -> pd.DataFrame:
-    """Convert records to a standardized DataFrame (datetime column parsed)."""
+    """Parse and sort datetimes, retaining source order for equal timestamps."""
     if not records:
         return pd.DataFrame(columns=[f.name for f in TradeRecord.__dataclass_fields__.values()])
     df = pd.DataFrame([asdict(r) for r in records])
     df["datetime"] = pd.to_datetime(df["datetime"], errors="coerce")
-    return df.sort_values("datetime").reset_index(drop=True)
+    # Pandas 3 can retain year 9999 at a coarser resolution. Preserve the
+    # journal's nanosecond timestamp range across pandas versions.
+    stamps = df["datetime"]
+    if isinstance(stamps.dtype, pd.DatetimeTZDtype):
+        stamps = stamps.dt.tz_convert("UTC").dt.tz_localize(None)
+    df.loc[~stamps.between(pd.Timestamp.min, pd.Timestamp.max), "datetime"] = pd.NaT
+    return df.sort_values("datetime", kind="stable").reset_index(drop=True)

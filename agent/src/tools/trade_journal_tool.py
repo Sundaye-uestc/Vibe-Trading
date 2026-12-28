@@ -19,8 +19,8 @@ from typing import Any
 
 import pandas as pd
 
-from src.agent.tools import BaseTool
-from src.tools.path_utils import safe_user_path
+from src.agent.tools import BaseTool, FileBoundTool
+from src.tools.path_utils import FileRoots, safe_user_path
 from src.tools.trade_journal_parsers import (
     parse_file,
     records_to_dataframe,
@@ -522,6 +522,10 @@ def _apply_filter(df: pd.DataFrame, expr: str) -> pd.DataFrame:
 
     Returns:
         Filtered DataFrame (may be empty).
+
+    Raises:
+        ValueError: For an inverted date range, a field that is not a journal
+            column, or an expression in none of the supported forms.
     """
     expr = expr.strip()
     if not expr:
@@ -555,10 +559,15 @@ def _apply_filter(df: pd.DataFrame, expr: str) -> pd.DataFrame:
         key, val = (p.strip() for p in expr.split("=", 1))
         if key in df.columns:
             return df[df[key].astype(str).str.upper() == val.upper()]
-    return df
+        raise ValueError(f"unsupported filter field {key!r}; use symbol= or market=")
+    # Returning the full journal here would report an unapplied filter as applied.
+    raise ValueError(
+        f"unsupported filter {expr!r}; use 'YYYY-MM[-DD] to YYYY-MM[-DD]', "
+        "'symbol=...' or 'market=...'"
+    )
 
 
-def analyze_trade_journal(file_path: str, analysis_type: str = "full", filter_expr: str = "") -> str:
+def analyze_trade_journal(file_path: str, analysis_type: str = "full", filter_expr: str = "", *, roots: FileRoots | None = None) -> str:
     """Parse a trade journal and return a JSON analysis.
 
     Args:
@@ -574,7 +583,7 @@ def analyze_trade_journal(file_path: str, analysis_type: str = "full", filter_ex
         date_range, market, profile / behavior (when applicable).
     """
     try:
-        path = safe_user_path(file_path)
+        path = safe_user_path(file_path, roots=roots)
     except ValueError as exc:
         return json.dumps({"status": "error", "error": str(exc)}, ensure_ascii=False)
     if not path.exists():
@@ -642,7 +651,7 @@ def _pick_dominant_market(df: pd.DataFrame) -> str:
     return df["market"].value_counts().idxmax()
 
 
-class TradeJournalTool(BaseTool):
+class TradeJournalTool(FileBoundTool, BaseTool):
     """Trade journal analyzer tool (registered via auto-discovery)."""
 
     name = "analyze_trade_journal"
@@ -682,4 +691,5 @@ class TradeJournalTool(BaseTool):
             file_path=kwargs["file_path"],
             analysis_type=kwargs.get("analysis_type", "full"),
             filter_expr=kwargs.get("filter_expr", ""),
+            roots=self.roots,
         )

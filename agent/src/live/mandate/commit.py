@@ -485,11 +485,23 @@ def commit_mandate(
     token_material = f"{proposal_id}|{ordinal}|{consent_record_id}|{created_iso}"
     consent_token_sha256 = hashlib.sha256(token_material.encode("utf-8")).hexdigest()
 
+    universe = _profile_to_universe(resolved)
+    if broker == "mt5":
+        from src.live.mandate.model import mandate_symbols
+
+        try:
+            approved = mandate_symbols(resolved.get("universe", []))
+            permitted = mandate_symbols(ceilings.get("universe", []))
+        except ValueError as exc:
+            raise CommitError("Invalid terminal symbols in the mandate") from exc
+        if not approved or not set(approved).issubset(permitted):
+            raise CommitError("Select exact terminal symbols within the approved account limits")
+        universe["allowed_symbols"] = list(approved)
     mandate_doc = {
         "schema_version": MANDATE_SCHEMA_VERSION,
         "mandate_id": mandate_id,
         "hard_caps": _profile_to_hard_caps(resolved),
-        "universe": _profile_to_universe(resolved),
+        "universe": universe,
         # Top-level halt-behavior policy (not a quantitative ceiling): read by
         # the read-only loader onto Mandate.flatten_on_halt; absent => False.
         "flatten_on_halt": do_flatten_on_halt,

@@ -12,6 +12,10 @@ _INSTALL_HINT = (
 )
 
 
+class KeyringNotInstalled(RuntimeError):
+    """The optional keyring module is absent, distinct from a failed vault read."""
+
+
 class CredentialBackend(Protocol):
     """Minimal subset of the ``keyring`` API used by :class:`CredentialStore`."""
 
@@ -51,7 +55,9 @@ class CredentialStore:
             try:
                 import keyring
             except ModuleNotFoundError as exc:  # optional extra
-                raise RuntimeError(_INSTALL_HINT) from exc
+                if exc.name == "keyring":
+                    raise KeyringNotInstalled(_INSTALL_HINT) from exc
+                raise RuntimeError("Repair the credential vault installation with the vibe-trading-ai[keyring] extra.") from None
 
             self._backend = keyring
         return self._backend
@@ -88,11 +94,11 @@ class CredentialStore:
         for field, raw_value in values.items():
             value = str(raw_value or "").strip()
             if value:
-                self.backend.set_password(
-                    SERVICE_NAME,
-                    self._username(connection_id, field),
-                    value,
-                )
+                backend = self.backend
+                try:
+                    backend.set_password(SERVICE_NAME, self._username(connection_id, field), value)
+                except Exception:
+                    raise RuntimeError("Credential save interrupted. Unlock the vault and re-enter all required fields.") from None
 
     def load(self, connection_id: str, fields: Iterable[str]) -> dict[str, str]:
         """Read the stored secrets for a connection.
@@ -152,19 +158,21 @@ class CredentialStore:
         return result
 
     def delete(self, connection_id: str, fields: Iterable[str]) -> None:
-        """Remove the stored secrets for a connection.
+        """Remove stored secrets; a missing vault cannot confirm their deletion.
 
         Args:
             connection_id: Identifier of the local connection instance.
             fields: Credential field names declared by the connector manifest.
 
         Raises:
-            RuntimeError: If the ``keyring`` extra is not installed.
-            Exception: Whatever the backend raises for a failure other than a
-                missing entry, which is treated as already deleted.
+            RuntimeError: If the vault is unavailable or cannot delete the secrets.
+                A missing entry is treated as already deleted.
         """
+        field_names = tuple(fields)
+        if not field_names:
+            return
         backend = self.backend
-        for field in fields:
+        for field in field_names:
             try:
                 backend.delete_password(
                     SERVICE_NAME,
@@ -172,4 +180,4 @@ class CredentialStore:
                 )
             except Exception as exc:  # keyring backends differ on missing entries
                 if "not found" not in str(exc).lower():
-                    raise
+                    raise RuntimeError(str(exc)) from exc

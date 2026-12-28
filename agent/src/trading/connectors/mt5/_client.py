@@ -2,14 +2,16 @@
 
 The ``MetaTrader5`` Python API is process-global and stateful: one
 ``initialize()`` per process, module-level functions, ``shutdown()`` to
-detach. Every operation therefore runs inside :func:`_session` — a lock,
-initialize, bidirectional profile/identity verification, work, shutdown —
-so no read or write can ever execute against the wrong account class.
+detach. Account-bound operations run inside :func:`_session` with profile
+identity verification. Symbol search uses a separate terminal-path-only
+session and reads symbol metadata without account or trading operations.
 """
 
 from __future__ import annotations
 
 import json
+import hashlib
+import math
 import threading
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
@@ -18,6 +20,7 @@ from types import ModuleType
 from typing import Any, Iterator, Mapping
 
 from src.config.paths import get_runtime_root
+from src.trading.connectors._shared import build_connector_config, save_private_config
 from src.trading.connectors.mt5.symbols import normalize_base
 
 CONFIG_FILENAME = "mt5.json"
@@ -92,14 +95,22 @@ class MT5Config:
         profile = str(payload.get("profile") or "paper").strip().lower()
         if profile not in PROFILE_ENVIRONMENTS:
             raise MT5ConfigError("profile must be 'paper', 'live-readonly' or 'live'")
+        deviation = payload.get("deviation_points")
+        login = payload.get("login")
+        if login is None or login == "":
+            login = 0
+        if isinstance(login, str) and login.isascii() and login.isdecimal():
+            login = int(login)
+        if type(login) is not int or login < 0:
+            raise MT5ConfigError("login must be an integer account number")
         return cls(
-            login=int(payload.get("login") or 0),
+            login=login,
             password=str(payload.get("password") or ""),
             server=str(payload.get("server") or "").strip(),
             terminal_path=str(payload.get("terminal_path") or "").strip(),
             profile=profile,
             symbol_suffix=str(payload.get("symbol_suffix") or "").strip(),
-            deviation_points=int(payload.get("deviation_points") or 20),
+            deviation_points=20 if deviation in (None, "") else int(deviation),
             max_order_volume=float(payload.get("max_order_volume") or 1.0),
             max_order_notional_usd=float(payload.get("max_order_notional_usd") or 10_000.0),
             timeout=float(payload.get("timeout") or 15.0),
@@ -133,13 +144,9 @@ def build_config(
     overrides: Mapping[str, Any] | None = None,
 ) -> "MT5Config":
     """Resolve config: saved file ← profile defaults ← CLI overrides."""
-    base = asdict(load_config())
-    for key, value in dict(profile_config or {}).items():
-        if value is not None:
-            base[key] = value
-    cfg = MT5Config.from_mapping(base)
-    clean = {k: v for k, v in dict(overrides or {}).items() if k in _OVERRIDE_KEYS and v not in (None, "")}
-    return cfg.with_overrides(**clean) if clean else cfg
+    return build_connector_config(
+        load_config(), MT5Config.from_mapping, _OVERRIDE_KEYS, profile_config, overrides
+    )
 
 
 def config_path() -> Path:
@@ -160,14 +167,7 @@ def load_config() -> MT5Config:
 
 def save_config(config: MT5Config) -> Path:
     """Persist MT5 settings with owner-only permissions (best-effort on Windows)."""
-    path = config_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(asdict(config), indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    try:
-        path.chmod(0o600)
-    except OSError:
-        pass
-    return path
+    return save_private_config(config_path(), config)
 
 
 def mt5_available() -> bool:
@@ -260,16 +260,41 @@ def _session(cfg: MT5Config) -> Iterator[Any]:
                 "installed, running, and logged in to the configured server?"
             )
         try:
-            account = mt5.account_info()
-            if account is None:
-                raise MT5ConnectionError(f"MT5 account_info unavailable ({_last_error(mt5)})")
-            _assert_profile(cfg, account, mt5)
+            _verified_account(cfg, mt5)
             yield mt5
         finally:
             try:
                 mt5.shutdown()
             except Exception:  # noqa: BLE001 - detach must never mask the result
                 pass
+
+
+@contextmanager
+def _catalog_session(cfg: MT5Config) -> Iterator[Any]:
+    """Attach by terminal path for symbol metadata without account access."""
+    if not cfg.terminal_path:
+        raise MT5ConfigError("terminal_path is required for MT5 symbol search")
+    if not math.isfinite(cfg.timeout) or cfg.timeout <= 0:
+        raise MT5ConfigError("MT5 timeout must be finite and positive")
+    mt5 = _require_mt5()
+    with _MT5_LOCK:
+        try:
+            if not mt5.initialize(cfg.terminal_path, timeout=int(cfg.timeout * 1000)):
+                raise MT5ConnectionError("MT5 terminal catalog attach failed")
+            yield mt5
+        except _CATALOG_ERRORS:
+            raise
+        except Exception as exc:
+            # Native SDK diagnostics may contain account or local path details.
+            raise MT5ConnectionError("MT5 terminal catalog operation failed") from exc
+        finally:
+            try:
+                mt5.shutdown()
+            except Exception:
+                pass
+
+
+_CATALOG_ERRORS = (MT5ConfigError, MT5ConnectionError, MT5DependencyError)
 
 
 def _assert_profile(cfg: MT5Config, account: Any, mt5: Any) -> None:
@@ -280,6 +305,8 @@ def _assert_profile(cfg: MT5Config, account: Any, mt5: Any) -> None:
     configured login is pinned against the terminal's actual login.
     """
     trade_mode = getattr(account, "trade_mode", None)
+    if type(trade_mode) is not int or cfg.profile not in PROFILE_ENVIRONMENTS:
+        raise MT5ProfileMismatchError("MT5 account mode unavailable. Verify the terminal profile.")
     demo_mode = getattr(mt5, "ACCOUNT_TRADE_MODE_DEMO", 0)
     real_mode = getattr(mt5, "ACCOUNT_TRADE_MODE_REAL", 2)
     if cfg.environment == "paper" and trade_mode != demo_mode:
@@ -293,39 +320,67 @@ def _assert_profile(cfg: MT5Config, account: Any, mt5: Any) -> None:
             f"is logged in to trade_mode={trade_mode!r} — refusing (fail-closed)."
         )
     terminal_login = getattr(account, "login", None)
-    if cfg.login and terminal_login is not None and int(terminal_login) != cfg.login:
-        raise MT5ProfileMismatchError(
-            f"login pin mismatch: profile is configured for a different account than "
-            f"the terminal's — refusing (fail-closed)."
-        )
+    if type(terminal_login) is not int or terminal_login <= 0 or terminal_login != cfg.login:
+        raise MT5ProfileMismatchError("MT5 login mismatch. Check the selected terminal account.")
+    if not cfg.server or getattr(account, "server", None) != cfg.server:
+        raise MT5ProfileMismatchError("MT5 server mismatch. Check the configured server name.")
+
+
+def _verified_account(cfg: MT5Config, mt5: Any) -> Any:
+    """Check the current terminal account, including changes since initialize."""
+    account = mt5.account_info()
+    if account is None:
+        raise MT5ConnectionError("MT5 account unavailable. Check terminal login.")
+    _assert_profile(cfg, account, mt5)
+    return account
+
+
+def _account_scope(cfg: MT5Config) -> str:
+    """Keep identical login numbers on different servers or modes separate."""
+    return hashlib.sha256(f"mt5:{cfg.environment}:{cfg.login}:{cfg.server}".encode()).hexdigest()
+
+
+def _book(rows: Any, operation: str) -> tuple:
+    """An empty MT5 tuple is valid. None and unexpected shapes indicate failure."""
+    if not isinstance(rows, tuple) or any(row is None for row in rows):
+        raise MT5ConnectionError(f"MT5 {operation} unavailable. Check the terminal and retry.")
+    return rows
+
+
+def _catalog_symbol(mt5: Any, cfg: MT5Config, symbol: str) -> str:
+    """Resolve metadata without selecting a symbol or guessing between aliases."""
+    raw = symbol.strip()
+    if raw.upper().endswith("=X"):
+        raw = raw[:-2]
+    base = normalize_base(raw)
+    if not base or not all(char.isalnum() or char == "." for char in base):
+        raise MT5ConfigError("symbol search requires an explicit symbol")
+    # A caller naming a native case-sensitive symbol keeps that exact identity.
+    # A configured suffix is an explicit preference for canonical pair queries.
+    candidates = [raw] if raw != base else []
+    if cfg.symbol_suffix:
+        candidates.append(base + cfg.symbol_suffix)
+    candidates.extend((raw, base))
+    for name in dict.fromkeys(candidates):
+        if mt5.symbol_info(name) is not None:
+            return name
+    rows = mt5.symbols_get(group=f"{base}*")
+    if rows is None:
+        raise MT5ConnectionError("MT5 symbol catalog unavailable")
+    matches = sorted({
+        str(getattr(info, "name", "")) for info in rows
+        if str(getattr(info, "name", "")).upper().startswith(base)
+    })
+    if len(matches) > 1:
+        raise MT5ConfigError("ambiguous broker symbol; specify an exact native symbol or configured suffix")
+    if not matches:
+        raise MT5ConfigError("symbol not offered by the configured MT5 terminal")
+    return matches[0]
 
 
 def _resolve_symbol(mt5: Any, cfg: MT5Config, symbol: str) -> str:
-    """Resolve a project symbol to the broker's Market Watch name.
-
-    Tries the configured suffix first, then the bare base, then discovers
-    suffixed variants via ``symbols_get`` (shortest match wins, which picks
-    ``EURUSDm`` over ``EURUSDz`` deterministically on Exness).
-    """
-    base = normalize_base(symbol)
-    if not base:
-        raise MT5ConfigError("symbol is required")
-    candidates = []
-    if cfg.symbol_suffix:
-        candidates.append(base + cfg.symbol_suffix)
-    candidates.append(base)
-    name = next((c for c in candidates if mt5.symbol_info(c) is not None), None)
-    if name is None:
-        matches = sorted(
-            (getattr(info, "name", "") for info in (mt5.symbols_get(group=f"{base}*") or ())),
-            key=len,
-        )
-        matches = [m for m in matches if m]
-        if not matches:
-            raise MT5ConfigError(
-                f"symbol {symbol!r} not offered by this broker (no match for {base}*)"
-            )
-        name = matches[0]
+    """Resolve one broker identity, then select it in Market Watch."""
+    name = _catalog_symbol(mt5, cfg, symbol)
     if not mt5.symbol_select(name, True):
         raise MT5ConfigError(f"symbol {name!r} could not be selected in Market Watch")
     return name
@@ -336,15 +391,16 @@ def _tick_mid(mt5: Any, name: str) -> float | None:
     tick = mt5.symbol_info_tick(name)
     if tick is None:
         return None
-    bid = float(getattr(tick, "bid", 0.0) or 0.0)
-    ask = float(getattr(tick, "ask", 0.0) or 0.0)
-    if bid > 0 and ask > 0:
-        return (bid + ask) / 2.0
-    last = float(getattr(tick, "last", 0.0) or 0.0)
-    return last if last > 0 else None
+    bid, ask = getattr(tick, "bid", None), getattr(tick, "ask", None)
+    if all(type(x) in (int, float) and math.isfinite(x) and x > 0 for x in (bid, ask)):
+        return (bid + ask) / 2.0 if ask >= bid else None
+    last = getattr(tick, "last", None)
+    return last if type(last) in (int, float) and math.isfinite(last) and last > 0 else None
 
 
-def _usd_contract_value(mt5: Any, cfg: MT5Config, name: str, lots: float) -> float | None:
+def _usd_contract_value(
+    mt5: Any, cfg: MT5Config, name: str, lots: float, *, limit_price: float | None = None,
+) -> float | None:
     """USD value of ``lots`` of broker symbol ``name``, ``None`` on any failure.
 
     1 lot == ``trade_contract_size`` units of the base currency. Quote-USD
@@ -353,27 +409,48 @@ def _usd_contract_value(mt5: Any, cfg: MT5Config, name: str, lots: float) -> flo
     offers one (suffix-aware). Unresolvable → ``None`` (fail-closed).
     """
     info = mt5.symbol_info(name)
-    if info is None:
+    if info is None or getattr(info, "name", None) != name:
         return None
-    size = float(getattr(info, "trade_contract_size", 0.0) or 0.0)
-    if size <= 0 or lots <= 0:
+    size = getattr(info, "trade_contract_size", None)
+    inputs = (size, lots) if limit_price is None else (size, lots, limit_price)
+    if any(type(n) not in (int, float) or not math.isfinite(n) or n <= 0 for n in inputs):
         return None
-    base = str(getattr(info, "currency_base", "") or "").upper()
-    profit = str(getattr(info, "currency_profit", "") or "").upper()
+    base = getattr(info, "currency_base", None)
+    profit = getattr(info, "currency_profit", None)
+    if not all(isinstance(c, str) and c.isascii() and c.isalpha() for c in (base, profit)):
+        return None
+    base, profit = base.upper(), profit.upper()
+    units = lots * size
     if base == "USD":
-        return lots * size
-    if profit == "USD":
+        value = units
+    elif profit == "USD":
         mid = _tick_mid(mt5, name)
-        return lots * size * mid if mid is not None else None
-    # Cross: convert the base currency through a USD pair.
-    direct_candidates = [base + "USD" + cfg.symbol_suffix, base + "USD"] if cfg.symbol_suffix else [base + "USD"]
-    for conv in direct_candidates:
-        if mt5.symbol_info(conv) is not None:
-            mid = _tick_mid(mt5, conv)
-            return lots * size * mid if mid is not None else None
-    inverse_candidates = ["USD" + base + cfg.symbol_suffix, "USD" + base] if cfg.symbol_suffix else ["USD" + base]
-    for conv in inverse_candidates:
-        if mt5.symbol_info(conv) is not None:
-            mid = _tick_mid(mt5, conv)
-            return lots * size / mid if mid else None
+        if mid is None:
+            return None
+        # Only a USD quote can be compared directly to a USD unit price.
+        value = units * max(mid, limit_price or 0.0)
+    else:
+        rate = _base_usd_rate(mt5, cfg, base)
+        if rate is None:
+            return None
+        value = units * rate
+    return value if math.isfinite(value) and value > 0 else None
+
+
+def _base_usd_rate(mt5: Any, cfg: MT5Config, base: str) -> float | None:
+    """Require the conversion contract itself to confirm both currencies."""
+    for left, right in ((base, "USD"), ("USD", base)):
+        for suffix in dict.fromkeys((cfg.symbol_suffix, "")):
+            name = left + right + suffix
+            info = mt5.symbol_info(name)
+            if info is None:
+                continue
+            if (getattr(info, "name", None) != name
+                    or getattr(info, "currency_base", None) != left
+                    or getattr(info, "currency_profit", None) != right):
+                return None
+            mid = _tick_mid(mt5, name)
+            if mid is None or not math.isfinite(mid):
+                return None
+            return mid if right == "USD" else 1.0 / mid
     return None

@@ -6,39 +6,27 @@ import math
 import sys
 from typing import Any
 
-from src.trading.profiles import list_profiles, profile_by_id
+from src.data_gateway.reads import managed_reader
+from src.trading.connectors._shared import _optional_text as _clean
+from src.trading.profiles import BUILTIN_PROFILES, list_profiles, profile_by_id
 from src.trading.types import TradingProfile
 
 RUNNER_CAPABILITY = "runner.manage.requires_mandate"
 
-#: Direct-SDK connectors (``broker_sdk`` transport) → their connector module.
-#: Each module exposes a uniform read interface (``build_config``, ``check_status``,
-#: ``get_account_snapshot``, ``get_positions``, ``get_open_orders``, ``get_quote``,
-#: ``get_historical_bars``).
-_SDK_CONNECTOR_MODULES = {
-    "tiger": "src.trading.connectors.tiger.sdk",
-    "longbridge": "src.trading.connectors.longbridge.sdk",
-    "alpaca": "src.trading.connectors.alpaca.sdk",
-    "okx": "src.trading.connectors.okx.sdk",
-    "binance": "src.trading.connectors.binance.sdk",
-    "futu": "src.trading.connectors.futu.sdk",
-    "dhan": "src.trading.connectors.dhan.sdk",
-    "shoonya": "src.trading.connectors.shoonya.sdk",
-    "zerodha": "src.trading.connectors.zerodha.sdk",
-    "trading212": "src.trading.connectors.trading212.sdk",
-    "mt5": "src.trading.connectors.mt5.sdk",
-    "etoro": "src.trading.connectors.etoro.sdk",
-}
+#: Only built-in broker SDK profiles select an SDK module. Operator-installed
+#: read-only plugins enter through their own transport.
+_SDK_CONNECTORS = frozenset(
+    profile.connector for profile in BUILTIN_PROFILES if profile.transport == "broker_sdk"
+)
 
 
 def _sdk_module(connector: str):
     """Import the SDK connector module for a ``broker_sdk`` connector key."""
     import importlib
 
-    path = _SDK_CONNECTOR_MODULES.get(connector)
-    if path is None:
+    if connector not in _SDK_CONNECTORS:
         raise ValueError(f"no SDK connector module for '{connector}'")
-    return importlib.import_module(path)
+    return importlib.import_module(f"src.trading.connectors.{connector}.sdk")
 
 
 #: Where each SDK connector declares which keys a per-call override may set.
@@ -83,17 +71,24 @@ def _sdk_config(
 
     A connection-scoped call never receives raw credentials from MCP or Web
     request arguments.  When the vault has a credential set it must contain
-    every required field and it replaces, rather than mixes with, the legacy
-    connector JSON.  With no vault values the old config/env resolver remains
-    the compatibility fallback.
+    every required field and it replaces the legacy connector JSON. Only
+    connections without an explicit vault binding can use legacy fallback.
     """
     from src.trading.connections import (
         ConnectionStore,
         credential_field_catalog,
         credential_fields,
     )
+    from src.trading.credentials import KeyringNotInstalled
 
     options = dict(overrides or {})
+    # A caller may select a registered profile, never replace its environment
+    # after dispatch has chosen the Paper path or the live mandate gate.
+    for key in ("profile", "environment"):
+        value = options.pop(key, None)
+        expected = profile.environment if key == "environment" else profile.config.get("profile")
+        if value not in (None, "", expected):
+            raise ValueError("SDK environment override refused. Select the matching connector profile.")
     connection_id = str(options.pop("connection_id", "") or "").strip().lower()
     if not connection_id:
         return module.build_config(profile.config, options)
@@ -103,18 +98,45 @@ def _sdk_config(
     if connection.profile_id != profile.id:
         raise ValueError("local connection profile does not match the requested SDK profile")
 
+    if profile.connector == "futu" and connection.endpoint is not None:
+        options = {**connection.endpoint, **{key: value for key, value in options.items() if value not in (None, "")}}
+
+    if profile.connector == "futu" and connection.account_ref:
+        # An explicitly selected account belongs to the saved OpenD endpoint.
+        # Do not let an individual read silently redirect that binding.
+        bound = module.build_config(profile.config, connection.endpoint or {})
+        for key in ("host", "port", "filter_trdmarket", "security_firm", "acc_id"):
+            expected = connection.account_ref if key == "acc_id" else getattr(bound, key)
+            if options.get(key) not in (None, "") and str(options[key]) != str(expected):
+                raise ValueError("Futu account binding mismatch. Update the saved connection first.")
+        options["acc_id"] = connection.account_ref
+
     fields = credential_fields(profile.id)
     direct_secret_fields = set(fields).intersection(options)
     if direct_secret_fields:
         raise ValueError("connection-scoped credentials must come from the OS credential vault")
+    if connection.credentials_pending:
+        raise ValueError("Credential update incomplete. Save the connection credentials again.")
+    if profile.connector == "alpaca" and connection.vault_bound:
+        from src.trading import tap_forward
+
+        if tap_forward.tap_enabled():
+            raise ValueError(module.TAP_VAULT_CONFLICT)
+    binding = connection.binding_key
     try:
         credentials = store.credentials.load(connection.id, fields) if fields else {}
-    except RuntimeError:
-        # A base install without keyring must keep legacy connector JSON/env
-        # configurations working. Saving a new secret still reports the normal
-        # actionable keyring installation error at the credential endpoint.
+    except KeyringNotInstalled:
+        # A base install can still use an unbound legacy connector file.
         credentials = {}
+    except Exception:
+        # Legacy vault entries predate binding revisions. A failed lookup
+        # cannot establish absence and must never switch to a file account.
+        raise ValueError("Cannot read saved credentials. Unlock the vault and retry.") from None
+    if store.get(connection.id).binding_key != binding:
+        raise ValueError("Connection changed. Retry the read.")
     if not credentials:
+        if connection.vault_bound or connection.credentials_partial:
+            raise ValueError("Saved credentials unavailable. Unlock the vault or save credentials again.")
         return module.build_config(profile.config, options)
 
     required = {str(field["name"]) for field in credential_field_catalog(profile.id) if field.get("required", True)}
@@ -128,9 +150,9 @@ def _sdk_config(
     #
     # Per-call overrides must still pass the connector's own allowlist. Every
     # SDK connector deliberately narrows what a caller may override — OKX and
-    # Binance both exclude ``readonly`` ("always true for this layer") and
-    # ``timeout``; Longbridge's overlay is ``profile``/``region`` only,
-    # precisely so a caller "cannot mix or bypass the shared resolver".
+    # Binance both exclude ``readonly`` and ``timeout``; Longbridge's overlay
+    # is ``profile``/``region`` only, precisely so a caller "cannot mix or
+    # bypass the shared resolver".
     # ``build_config`` applies that filter; constructing from a raw merged
     # mapping would not, and ``overrides`` is the one part of this payload that
     # reaches us from an MCP tool argument or a REST body.
@@ -139,6 +161,10 @@ def _sdk_config(
     payload = {**dict(profile.config), **credentials, **clean}
     if profile.connector == "longbridge":
         payload["_credential_source"] = "keyring"
+    if profile.connector == "alpaca":
+        # Legacy vault entries can predate the explicit binding revision.
+        # Keep the source on the config through the actual adapter call.
+        return module.VaultAlpacaConfig.from_mapping(payload)
     config_type = type(module.build_config(profile.config, clean))
     return config_type.from_mapping(payload)
 
@@ -173,7 +199,13 @@ def _local_plugin_call(
     function = getattr(adapter, operation, None)
     if not callable(function):
         return _unsupported(profile, operation)
+    if connection.credentials_pending:
+        raise ValueError("Credential update incomplete. Save the connection credentials again.")
     credentials = store.credentials.load(connection.id, credential_fields(profile.id))
+    if store.get(connection.id).binding_key != connection.binding_key:
+        raise ValueError("Connection changed. Retry the read.")
+    if (connection.vault_bound or connection.credentials_partial) and not credentials:
+        raise ValueError("Saved credentials unavailable. Unlock the vault or save credentials again.")
     return function(
         *args,
         credentials=credentials,
@@ -189,98 +221,173 @@ def check_connection(profile_id: str | None = None, **overrides: Any) -> dict[st
         from src.trading.connectors.ibkr.local import check_local_status
 
         cfg = _ibkr_config(profile, overrides)
-        report = check_local_status(cfg)
-        report["profile_id"] = profile.id
-        report["connector"] = profile.connector
-        report["environment"] = profile.environment
-        report["transport"] = profile.transport
-        return report
+        return _with_account_read(profile, check_local_status(cfg))
 
     if profile.transport == "broker_sdk":
         module = _sdk_module(profile.connector)
         report = module.check_status(_sdk_config(profile, module, overrides))
-        report["profile_id"] = profile.id
-        report["connector"] = profile.connector
-        report["environment"] = profile.environment
-        report["transport"] = profile.transport
-        return report
+        return _with_account_read(profile, report)
 
     if profile.transport == "local_plugin":
         report = _local_plugin_call(profile, "check_status", overrides)
-        return _with_profile(profile, report)
+        return _with_account_read(profile, report)
 
     return _remote_status(profile)
 
 
+def _read_profile(profile_id, overrides):
+    """Use the named connection's profile before consulting the default."""
+    identifier = _clean(overrides.get("connection_id"))
+    if identifier and not profile_id:
+        from src.trading.connections import ConnectionStore
+
+        profile_id = ConnectionStore().get(identifier).profile_id
+    return profile_by_id(profile_id)
+
+
+def _remote_account_read(profile, operation, overrides):
+    """Bind named remote reads and every follow-up page to the saved account."""
+    from src.trading.connections import ConnectionStore, requires_account_selection
+
+    identifier = _clean(overrides.get("connection_id"))
+    if not identifier:
+        selected = requires_account_selection(profile)
+        if selected:
+            from src.trading.connections import validate_account_ref
+
+            if f"{operation}.read" not in profile.capabilities:
+                return _unsupported(profile, f"{operation}.read")
+            refs = set()
+            for key in ("account", "account_number"):
+                value = overrides.get(key)
+                if value not in (None, ""):
+                    if not isinstance(value, str):
+                        raise ValueError("Specify the account as text.")
+                    refs.add(validate_account_ref(value))
+            if len(refs) > 1:
+                raise ValueError("Conflicting account selections. Specify one account.")
+            arguments = {"account_number": refs.pop()} if refs else {}
+        else:
+            arguments = _account_arg(overrides)
+        return _call_remote(profile, operation, arguments,
+                            interactive_oauth=not selected and bool(overrides.get("interactive_oauth", True)))
+    store = ConnectionStore()
+    connection = store.get(identifier)
+    if connection.profile_id != profile.id or connection.credentials_pending:
+        raise ValueError("Check the saved connection profile and credentials before reading.")
+    if f"{operation}.read" not in profile.capabilities:
+        raise ValueError("Read unavailable on the selected connection profile.")
+    arguments = _account_arg(overrides)
+    if requires_account_selection(profile):
+        if not connection.account_ref:
+            raise ValueError("Select an account for this connection before reading.")
+        if any(overrides.get(key) not in (None, "", connection.account_ref) for key in ("account", "account_number")):
+            raise ValueError("Account mismatch. Select the intended account on the saved connection.")
+        arguments = {"account_number": connection.account_ref}
+    binding = connection.binding_key
+
+    def check_binding():
+        if store.get(identifier).binding_key != binding:
+            raise ValueError("Connection changed. Refresh the account selection and retry.")
+
+    result = _call_remote(profile, operation, arguments, interactive_oauth=False, check_binding=check_binding)
+    check_binding()
+    return result
+
+
 def get_account(profile_id: str | None = None, **overrides: Any) -> dict[str, Any]:
     """Read account summary for a connector profile."""
-    profile = profile_by_id(profile_id)
+    profile = _read_profile(profile_id, overrides)
     if profile.transport == "local_tws":
         from src.trading.connectors.ibkr.local import get_account_snapshot
 
-        return _with_profile(profile, get_account_snapshot(_ibkr_config(profile, overrides)))
+        return _with_account_read(profile, get_account_snapshot(_ibkr_config(profile, overrides)))
     if profile.transport == "broker_sdk":
         module = _sdk_module(profile.connector)
-        return _with_profile(profile, module.get_account_snapshot(_sdk_config(profile, module, overrides)))
+        return _with_account_read(profile, module.get_account_snapshot(_sdk_config(profile, module, overrides)))
     if profile.transport == "local_plugin":
-        return _with_profile(
+        return _with_account_read(
             profile,
             _local_plugin_call(profile, "get_account_snapshot", overrides),
         )
+    return _remote_account_read(profile, "account", overrides)
+
+
+def get_accounts(profile_id: str | None = None, **overrides: Any) -> dict[str, Any]:
+    """List the broker accounts a remote MCP profile can be scoped to.
+
+    Only remote MCP connectors whose account-scoped reads take an account
+    (Robinhood) map this operation; every other profile reports it unsupported.
+
+    Args:
+        profile_id: Connector profile to read through.
+        **overrides: ``interactive_oauth=False`` keeps an expired grant from
+            opening a browser.
+
+    Returns:
+        The remote envelope; a mapped connector adds an ``accounts`` list.
+    """
+    profile = profile_by_id(profile_id)
+    if profile.transport != "remote_mcp":
+        return _unsupported(profile, "accounts.read")
     return _call_remote(
         profile,
-        "account",
-        _account_arg(overrides),
+        "accounts",
+        {},
         interactive_oauth=bool(overrides.get("interactive_oauth", True)),
     )
 
 
 def get_positions(profile_id: str | None = None, **overrides: Any) -> dict[str, Any]:
     """Read positions for a connector profile."""
-    profile = profile_by_id(profile_id)
+    profile = _read_profile(profile_id, overrides)
     if profile.transport == "local_tws":
         from src.trading.connectors.ibkr.local import get_positions as _get_positions
 
-        return _with_profile(profile, _get_positions(_ibkr_config(profile, overrides)))
+        return _with_account_read(profile, _get_positions(_ibkr_config(profile, overrides)))
     if profile.transport == "broker_sdk":
         module = _sdk_module(profile.connector)
-        return _with_profile(profile, module.get_positions(_sdk_config(profile, module, overrides)))
+        return _with_account_read(profile, module.get_positions(_sdk_config(profile, module, overrides)))
     if profile.transport == "local_plugin":
-        return _with_profile(
+        return _with_account_read(
             profile,
             _local_plugin_call(profile, "get_positions", overrides),
         )
-    return _call_remote(
-        profile,
-        "positions",
-        _account_arg(overrides),
-        interactive_oauth=bool(overrides.get("interactive_oauth", True)),
-    )
+    return _remote_account_read(profile, "positions", overrides)
 
 
 def get_open_orders(
     profile_id: str | None = None,
     *,
     include_executions: bool = False,
+    execution_cursor: str | None = None,
+    symbol: str | None = None,
     **overrides: Any,
 ) -> dict[str, Any]:
     """Read open orders for a connector profile."""
-    profile = profile_by_id(profile_id)
+    profile = _read_profile(profile_id, overrides)
+    if execution_cursor is not None and (profile.connector != "trading212" or not include_executions):
+        raise ValueError("Use execution_cursor only with Trading 212 and include_executions.")
+    if symbol is not None and profile.connector != "binance":
+        raise ValueError("Order filtering by symbol is available for Binance spot only.")
     if profile.transport == "local_tws":
         from src.trading.connectors.ibkr.local import get_open_orders as _get_open_orders
 
-        return _with_profile(
+        return _with_account_read(
             profile,
             _get_open_orders(_ibkr_config(profile, overrides), include_executions=include_executions),
         )
     if profile.transport == "broker_sdk":
         module = _sdk_module(profile.connector)
-        return _with_profile(
-            profile,
-            module.get_open_orders(_sdk_config(profile, module, overrides), include_executions=include_executions),
-        )
+        config = _sdk_config(profile, module, overrides)
+        if profile.local_pending_orders:
+            return _with_profile(profile, module.simulated_orders(config, include_executions=include_executions))
+        filters = {"symbol": symbol} if symbol is not None else {}
+        if execution_cursor is not None:
+            filters["execution_cursor"] = execution_cursor
+        return _with_account_read(profile, module.get_open_orders(config, include_executions=include_executions, **filters))
     if profile.transport == "local_plugin":
-        return _with_profile(
+        return _with_account_read(
             profile,
             _local_plugin_call(
                 profile,
@@ -289,9 +396,10 @@ def get_open_orders(
                 include_executions=include_executions,
             ),
         )
-    return _call_remote(profile, "orders", _account_arg(overrides))
+    return _remote_account_read(profile, "orders", overrides)
 
 
+@managed_reader
 def get_quote(
     symbol: str,
     profile_id: str | None = None,
@@ -301,7 +409,17 @@ def get_quote(
     sec_type: str = "STK",
     **overrides: Any,
 ) -> dict[str, Any]:
-    """Read a quote for a connector profile."""
+    """Read a quote for a connector profile.
+
+    Args:
+        symbol: Instrument symbol to quote.
+        profile_id: Connector profile to read through.
+        exchange: IBKR exchange, ignored off the local TWS transport.
+        currency: Quote currency, ignored off the local TWS transport.
+        sec_type: IBKR security type, ignored off the local TWS transport.
+        **overrides: ``interactive_oauth=False`` keeps an expired grant from
+            opening a browser, matching the other remote MCP reads.
+    """
     profile = profile_by_id(profile_id)
     if profile.transport == "local_tws":
         from src.trading.connectors.ibkr.local import get_quote as _get_quote
@@ -318,15 +436,21 @@ def get_quote(
         )
     if profile.transport == "broker_sdk":
         module = _sdk_module(profile.connector)
-        return _with_profile(profile, module.get_quote(symbol, config=_sdk_config(profile, module, overrides)))
+        return _with_market_profile(profile, module.get_quote(symbol, config=_sdk_config(profile, module, overrides)))
     if profile.transport == "local_plugin":
         return _with_profile(
             profile,
             _local_plugin_call(profile, "get_quote", overrides, symbol),
         )
-    return _call_remote(profile, "quote", {"symbols": [symbol], "symbol": symbol})
+    return _call_remote(
+        profile,
+        "quote",
+        {"symbols": [symbol], "symbol": symbol},
+        interactive_oauth=bool(overrides.get("interactive_oauth", True)),
+    )
 
 
+@managed_reader
 def search_instruments(
     query: str,
     profile_id: str | None = None,
@@ -335,17 +459,49 @@ def search_instruments(
     mode: str = "auto",
     instrument_type_id: int | None = None,
     include_rates: bool = False,
+    public_only: bool = False,
     **overrides: Any,
 ) -> dict[str, Any]:
     """Search the selected connector's own tradable-instrument universe."""
     profile = profile_by_id(profile_id)
+    if profile.connector == "okx" or public_only:
+        if (profile.connector not in {"binance", "okx"} or profile.transport != "broker_sdk"
+                or not profile.readonly or "instruments.search" not in profile.capabilities
+                or overrides or mode != "auto" or include_rates or instrument_type_id is not None):
+            raise ValueError("Select a read-only spot profile without overrides.")
+        module = _sdk_module(profile.connector)
+        config_type = module.OKXConfig if profile.connector == "okx" else module.BinanceConfig
+        cfg = config_type.from_mapping({"profile": profile.config["profile"]})
+        return _with_market_profile(profile, module.search_instruments(query, config=cfg, limit=limit))
+    if profile.connector in {"dhan", "upbit", "shoonya", "kis", "zerodha", "mstock"} and profile.transport == "broker_sdk":
+        # These directories bypass private configuration and broker login.
+        if profile.connector in {"shoonya", "kis", "zerodha", "mstock"} and (not profile.readonly or "instruments.search" not in profile.capabilities):
+            raise ValueError("Select a read-only directory profile.")
+        if overrides or mode != "auto" or include_rates or instrument_type_id is not None:
+            query_kind = {"upbit": "KRW-BTC", "kis": "a six-digit .KS or .KQ listing"}.get(
+                profile.connector, "an exact .NS or .BO listing")
+            return {"status": "error", "error": f"Use {query_kind} without overrides", "instruments": []}
+        module = _sdk_module(profile.connector)
+        return _with_market_profile(profile, module.search_instruments(query, limit=limit))
     if profile.connector == "binance" and profile.transport == "broker_sdk":
         module = _sdk_module(profile.connector)
-        return _with_profile(
+        return _with_market_profile(
             profile,
             module.search_instruments(
                 query,
-                config=module.build_config(profile.config, overrides),
+                config=_sdk_config(profile, module, overrides),
+                limit=limit,
+            ),
+        )
+    if profile.connector == "mt5" and profile.transport == "broker_sdk":
+        if "terminal_path" in overrides:
+            return {"status": "error", "error": "MT5 search uses the configured terminal path", "instruments": []}
+        module = _sdk_module(profile.connector)
+        return _with_market_profile(
+            profile,
+            module.search_instruments(
+                query,
+                config=_sdk_config(profile, module, overrides),
                 limit=limit,
             ),
         )
@@ -365,6 +521,7 @@ def search_instruments(
     )
 
 
+@managed_reader
 def get_history(
     symbol: str,
     profile_id: str | None = None,
@@ -407,7 +564,7 @@ def get_history(
         )
     if profile.transport == "broker_sdk":
         module = _sdk_module(profile.connector)
-        return _with_profile(
+        return _with_market_profile(
             profile,
             module.get_historical_bars(
                 symbol,
@@ -440,6 +597,7 @@ def get_history(
 # ---------------------------------------------------------------------------
 
 
+@managed_reader
 def get_rehab(symbol: str, profile_id: str | None = None, **overrides: Any) -> dict[str, Any]:
     """Dividend / split adjustment factors for ``symbol``."""
     profile = profile_by_id(profile_id)
@@ -455,6 +613,7 @@ def get_rehab(symbol: str, profile_id: str | None = None, **overrides: Any) -> d
     )
 
 
+@managed_reader
 def get_capital_flow(
     symbol: str,
     profile_id: str | None = None,
@@ -480,6 +639,7 @@ def get_capital_flow(
     )
 
 
+@managed_reader
 def get_capital_distribution(symbol: str, profile_id: str | None = None, **overrides: Any) -> dict[str, Any]:
     """Latest capital in-flow vs out-flow snapshot for ``symbol``."""
     profile = profile_by_id(profile_id)
@@ -544,6 +704,7 @@ def get_acc_cash_flow(
     )
 
 
+@managed_reader
 def get_financials(
     symbol: str,
     profile_id: str | None = None,
@@ -571,6 +732,7 @@ def get_financials(
     )
 
 
+@managed_reader
 def get_earnings_calendar(
     profile_id: str | None = None,
     *,
@@ -743,9 +905,33 @@ def cancel_order(
         return _unsupported(profile, "orders.cancel")
     module = _sdk_module(profile.connector)
     config = _sdk_config(profile, module, overrides)
+    if profile.environment == "live" and profile.connector == "alpaca":
+        from src.live import sdk_order_gate
+        from src.trading.verification import consistent_live_scope
+
+        # A halt permits reducing risk. A different account must not receive
+        # the cancellation, even when a credential route was changed mid-read.
+        mandate = sdk_order_gate.load_mandate(profile.connector)
+        expected = mandate.consent.account_ref if mandate else None
+        try:
+            route = module.credential_route()
+            snapshot = module.get_account_snapshot(config)
+            verified = (bool(expected) and snapshot.get("status") == "ok"
+                        and snapshot.get("is_paper") is False
+                        and snapshot.get("account", {}).get("account_number") == expected
+                        and consistent_live_scope("alpaca", snapshot, account_ref=expected)
+                        and module.credential_route() == route)
+        except Exception:
+            verified = False
+        if not verified:
+            return _with_profile(profile, {"status": "blocked", "error_code": "account_scope_mismatch",
+                                           "error": "Cannot confirm the selected account. Check it before retrying."})
     result = module.cancel_order(config, order_id, symbol=symbol)
     if profile.environment == "live":
-        _audit_live_cancel(profile, order_id, symbol, result, session_id)
+        record = _audit_live_cancel(profile, order_id, symbol, result, session_id)
+        if record and isinstance(result, dict):
+            from src.live.sdk_order_gate import LIVE_ACTION_RESULT_KEY
+            result = {**result, LIVE_ACTION_RESULT_KEY: record}
     return _with_profile(profile, result)
 
 
@@ -1199,14 +1385,14 @@ def etoro_copy_close(
     )
 
 
-def _audit_live_cancel(profile, order_id, symbol, result, session_id) -> None:
+def _audit_live_cancel(profile, order_id, symbol, result, session_id) -> dict | None:
     """Write a live-action audit record for a live order cancellation (best-effort)."""
     try:
         from src.live.audit import LiveActionEvent, write_live_action
 
         ok = isinstance(result, dict) and str(result.get("status", "")).lower() == "ok"
         event = LiveActionEvent(
-            kind="order_cancelled",
+            kind="order_cancelled" if ok else "order_cancel_unconfirmed",
             session_id=session_id,
             outcome="accepted" if ok else "error",
             server=profile.connector,
@@ -1220,11 +1406,11 @@ def _audit_live_cancel(profile, order_id, symbol, result, session_id) -> None:
             error=None if ok else (result.get("error") if isinstance(result, dict) else "cancel failed"),
         )
         try:
-            write_live_action(event, event_callback=None, trace_writer=None)
+            return write_live_action(event, event_callback=None, trace_writer=None)
         except TypeError:
-            write_live_action(event)
+            return write_live_action(event)
     except Exception:  # noqa: BLE001 - auditing must never block a cancel
-        pass
+        return None
 
 
 def profile_supports_live_runner(profile: TradingProfile) -> bool:
@@ -1276,6 +1462,147 @@ def runner_tool_name(connector: str, operation: str) -> str | None:
     return None
 
 
+def runner_requires_account(connector: str) -> bool:
+    """Return whether a live runner broker's reads and orders must name an account.
+
+    Args:
+        connector: Broker key, e.g. ``"robinhood"``.
+
+    Returns:
+        True when the broker's live-runner profile declares
+        ``account_selection: required``. Such a broker never falls back to a
+        default account: a mandate without one cannot trade.
+    """
+    from src.trading.connections import requires_account_selection
+
+    profile = live_runner_profile_for_broker(connector)
+    return profile is not None and requires_account_selection(profile)
+
+
+def runner_arguments(connector: str, operation: str, account_ref: str = "", **arguments: Any) -> dict[str, Any]:
+    """Return the wire arguments for a live-path read, bound to one account.
+
+    Args:
+        connector: Broker key.
+        operation: Generic operation (``account``, ``positions``, ``orders``).
+        account_ref: The mandate's account; empty for a broker that takes none.
+        **arguments: Further generic arguments.
+
+    Returns:
+        The connector's wire arguments. A connector without a mapping gets
+        ``arguments`` unchanged, which is what the live path sent before.
+    """
+    if connector == "robinhood":
+        from src.trading.connectors.robinhood.mcp import remote_arguments
+
+        return remote_arguments(operation, {**arguments, "account": account_ref})
+    return dict(arguments)
+
+
+def runner_records(connector: str, operation: str, envelope: Any) -> list[dict[str, Any]] | None:
+    """Unwrap a live-path list read into complete broker records.
+
+    Args:
+        connector: Broker key.
+        operation: ``positions`` or ``orders``.
+        envelope: The adapter's call result.
+
+    Returns:
+        The records, or ``None`` when the connector has no mapped reply shape
+        (the caller keeps its generic unwrap).
+
+    Raises:
+        ValueError: If a mapped reply does not match its shape, is one page of
+            several, or is an error envelope.
+    """
+    if connector != "robinhood":
+        return None
+    from src.trading.connectors.robinhood import mcp
+
+    if operation == "positions":
+        return [{**row, "qty": row["quantity"]} for row in mcp.position_rows(envelope)]
+    if operation == "orders":
+        return mcp.records(envelope, "orders", "get_equity_orders")
+    raise ValueError(f"no record mapping for operation {operation!r}")
+
+
+def runner_account_summary(connector: str, envelope: Any) -> dict[str, Any] | None:
+    """Unwrap a live-path account read into the mapped summary.
+
+    Args:
+        connector: Broker key.
+        envelope: The adapter's call result.
+
+    Returns:
+        The summary, or ``None`` when the connector has no mapped reply shape.
+
+    Raises:
+        ValueError: If a mapped reply does not match its shape.
+    """
+    if connector != "robinhood":
+        return None
+    from src.trading.connectors.robinhood.mcp import portfolio_summary
+
+    return portfolio_summary(envelope)
+
+
+def runner_account_choices(connector: str, envelope: Any) -> list[dict[str, Any]] | None:
+    """Map a live-path account listing to picker rows.
+
+    Args:
+        connector: Broker key.
+        envelope: The adapter's ``accounts`` call result.
+
+    Returns:
+        The picker rows, or ``None`` when the connector lists no accounts.
+
+    Raises:
+        ValueError: If a mapped reply does not match its shape.
+    """
+    if connector != "robinhood":
+        return None
+    from src.trading.connectors.robinhood.mcp import account_choices
+
+    return account_choices(envelope)
+
+
+def _with_account_read(profile: TradingProfile, payload: dict[str, Any]) -> dict[str, Any]:
+    """Separate the configured order environment from broker read provenance."""
+    from src.trading.verification import consistent_account_read
+
+    # Check adapter identity before stamping request metadata or discarding
+    # ambiguous paper markers. Never expose a mismatched account's contents.
+    if not consistent_account_read(profile, payload):
+        if isinstance(payload, dict) and "connection_state" in payload:
+            from src.trading.verification import diagnostic_summary
+
+            # Preserve safe setup diagnostics, never the rejected account data.
+            return _with_profile(profile, diagnostic_summary(profile, {**payload, "profile_id": profile.id, "status": "error"}))
+        return _with_profile(profile, {
+            "status": "error", "connection_state": "error",
+            "error_code": "account_scope_mismatch" if isinstance(payload, dict) else "broker_error",
+            "error": "Unexpected account response. Check the selected profile and broker environment, then retry.",
+        })
+    result = _with_profile(profile, payload)
+    if profile.paper_reads_unverified:
+        result["paper_reads_unverified"] = True
+        result.pop("is_paper", None)
+        if isinstance(result.get("account"), dict):
+            result["account"] = dict(result["account"])
+            result["account"].pop("is_paper", None)
+    return result
+
+
+def _with_market_profile(profile, payload):
+    """Never overwrite contradictory SDK evidence with the requested market profile."""
+    from src.trading.verification import consistent_market_read
+
+    if not isinstance(payload, dict) or (payload.get("status") == "ok" and not consistent_market_read(profile, payload)):
+        payload = {"status": "error", "error_code": "market_read_inconsistent",
+                   "error": "Market data conflicts with the selected profile or is incomplete. Check the connection and retry."}
+    return _with_profile(profile, payload)
+
+
 def _with_profile(profile: TradingProfile, payload: dict[str, Any]) -> dict[str, Any]:
     """Add connector profile metadata to an operation payload."""
     result = dict(payload)
@@ -1296,6 +1623,19 @@ def _ibkr_config(profile: TradingProfile, overrides: dict[str, Any]):
         cfg = base
     else:
         cfg = default_cfg
+    connection_id = _clean(overrides.get("connection_id"))
+    if connection_id is not None:
+        from src.trading.connections import ConnectionStore
+
+        connection = ConnectionStore().get(connection_id)
+        if connection.profile_id != profile.id:
+            raise ValueError("local connection profile does not match the requested IBKR profile")
+        if connection.endpoint is not None:
+            cfg = cfg.with_overrides(**connection.endpoint)
+        if connection.account_ref:
+            if any(_clean(overrides.get(key)) is not None for key in ("host", "port", "account")):
+                raise ValueError("Use the saved IBKR gateway and account or select another connection.")
+            cfg = cfg.with_overrides(account=connection.account_ref)
     return cfg.with_overrides(
         host=_clean(overrides.get("host")),
         port=_int_or_none(overrides.get("port")),
@@ -1347,6 +1687,7 @@ def _call_remote(
     arguments: dict[str, Any],
     *,
     interactive_oauth: bool = True,
+    check_binding=None,
 ) -> dict[str, Any]:
     """Call a known read operation on a remote MCP connector profile.
 
@@ -1356,6 +1697,7 @@ def _call_remote(
             "quote"); mapped to a connector-specific remote tool name.
         arguments: Logical arguments for the operation, before the
             connector-specific wire mapping is applied.
+        check_binding: Optional saved-account check before each remote request.
         interactive_oauth: When False, an expired or missing OAuth grant raises
             instead of opening a browser on the host. Callers that run without a
             user in front of them (API handlers, schedulers, portfolio refresh)
@@ -1420,6 +1762,10 @@ def _call_remote(
             ),
         }
 
+    scoped_read = profile.connector == "robinhood" and operation in {"account", "positions", "orders"}
+    if scoped_read and not arguments.get("account_number"):
+        return _with_profile(profile, {"status": "error", "error": "Select a Robinhood account before reading."})
+
     # The interactive default is left implicit so the common path keeps the
     # two-positional-argument construction that adapter substitutes rely on.
     adapter = (
@@ -1427,13 +1773,82 @@ def _call_remote(
         if interactive_oauth
         else MCPServerAdapter(server_name, server, interactive_oauth=False)
     )
+    if check_binding:
+        check_binding()
     call_result = adapter.call_tool(remote_name, _remote_arguments(profile.connector, operation, arguments))
-    call_result = _normalize_remote_result(profile.connector, operation, call_result)
+    call_result = _complete_paginated_reply(
+        profile.connector, operation, call_result, adapter, remote_name, arguments, check_binding
+    )
+    if profile.connector == "robinhood" and operation == "quote":
+        from src.trading.connectors.robinhood.mcp import normalize_result
+
+        call_result = normalize_result(operation, call_result, expected_symbol=arguments.get("symbol"))
+    else:
+        call_result = _normalize_remote_result(profile.connector, operation, call_result)
     account_number = arguments.get("account_number")
+    if scoped_read and str(call_result.get("status")).lower() == "ok":
+        from src.trading.connectors.robinhood.mcp import check_read_scope
+
+        check_read_scope(call_result, operation, account_number)
+        if call_result.get("mapping_error"):
+            return _with_profile(profile, {"status": "error", "error": call_result["mapping_error"]})
     if account_number:
         call_result = dict(call_result)
         call_result.setdefault("account_number", account_number)
     return _with_profile(profile, call_result)
+
+
+def _complete_paginated_reply(
+    connector: str,
+    operation: str,
+    envelope: dict[str, Any],
+    adapter: Any,
+    remote_name: str,
+    arguments: dict[str, Any],
+    check_binding=None,
+) -> dict[str, Any]:
+    """Follow a connector's advertised pagination cursor to the last page.
+
+    Robinhood's list reads answer one page at a time: the reply's ``next`` is
+    an opaque cursor the schema directs callers to pass back verbatim as the
+    tool's ``cursor`` argument, other arguments unchanged, until it comes back
+    empty. The portfolio needs the whole account, so the generic read follows
+    the cursor here, before any mapping runs, and hands the mappers one
+    complete reply. A connector or operation without a mapped cursor keeps the
+    single-page reply, and its mapping refuses a non-empty ``next`` as before.
+
+    Args:
+        connector: Broker key the profile selects.
+        operation: Generic read operation that produced the reply.
+        envelope: The first page's ``MCPServerAdapter.call_tool`` result.
+        adapter: The MCP adapter the first call went through.
+        remote_name: Remote tool name the first call used.
+        check_binding: Optional saved-account check before each follow-up.
+        arguments: Wire arguments of the first call, re-sent unchanged (plus
+            the cursor) on every follow-up page.
+
+    Returns:
+        The first envelope unchanged when there is nothing to follow, else
+        the connector's merged whole-account reply.
+
+    Raises:
+        ValueError: If a follow-up page fails or breaks shape, per the
+            connector's pagination helper. A partial multi-page read is never
+            returned.
+    """
+    if connector != "robinhood" or operation not in ("positions", "orders"):
+        return envelope
+    from src.trading.connectors.robinhood import mcp
+
+    def refetch(cursor: str) -> dict[str, Any]:
+        if check_binding:
+            check_binding()
+        return adapter.call_tool(
+            remote_name, _remote_arguments(connector, operation, {**arguments, "cursor": cursor})
+        )
+
+    list_key = "positions" if operation == "positions" else "orders"
+    return mcp.with_all_pages(envelope, list_key, remote_name, refetch)
 
 
 def _remote_tool_name(connector: str, operation: str) -> str | None:
@@ -1444,6 +1859,10 @@ def _remote_tool_name(connector: str, operation: str) -> str | None:
         return remote_tool_name(operation)
     if connector == "robinhood":
         from src.trading.connectors.robinhood.mcp import remote_tool_name
+
+        return remote_tool_name(operation)
+    if connector == "scalable":
+        from src.trading.connectors.scalable.mcp import remote_tool_name
 
         return remote_tool_name(operation)
     return None
@@ -1459,6 +1878,10 @@ def _remote_arguments(connector: str, operation: str, arguments: dict[str, Any])
         from src.trading.connectors.robinhood.mcp import remote_arguments
 
         return remote_arguments(operation, arguments)
+    if connector == "scalable":
+        from src.trading.connectors.scalable.mcp import remote_arguments
+
+        return remote_arguments(operation, arguments)
     return {}
 
 
@@ -1466,6 +1889,10 @@ def _normalize_remote_result(connector: str, operation: str, result: dict[str, A
     """Map connector-specific MCP envelopes into shared read payloads."""
     if connector == "ibkr":
         from src.trading.connectors.ibkr.mcp import normalize_result
+
+        return normalize_result(operation, result)
+    if connector == "robinhood":
+        from src.trading.connectors.robinhood.mcp import normalize_result
 
         return normalize_result(operation, result)
     return result
@@ -1482,13 +1909,6 @@ def _unsupported(profile: TradingProfile, capability: str) -> dict[str, Any]:
         "error": f"profile '{profile.id}' does not support {capability} through the generic trading tool yet",
         "capabilities": list(profile.capabilities),
     }
-
-
-def _clean(value: Any) -> str | None:
-    if value is None:
-        return None
-    text = str(value).strip()
-    return text or None
 
 
 def _int_or_none(value: Any) -> int | None:

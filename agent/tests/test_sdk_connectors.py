@@ -9,6 +9,7 @@ and the service dispatch degrading cleanly when nothing is configured.
 from __future__ import annotations
 
 import json
+from decimal import Decimal
 from types import SimpleNamespace
 
 import pytest
@@ -21,6 +22,7 @@ from src.trading.connectors.alpaca import sdk as al
 from src.trading.connectors.alpaca.classification import ALPACA_TOOL_CLASS
 from src.trading.connectors.binance import sdk as bn
 from src.trading.connectors.binance.classification import BINANCE_TOOL_CLASS
+from src.trading.connectors.mt5 import sdk as mt5
 from src.trading.connectors.dhan import sdk as dh
 from src.trading.connectors.dhan.classification import DHAN_TOOL_CLASS
 from src.trading.connectors.futu import sdk as ft
@@ -32,7 +34,6 @@ from src.trading.connectors.okx.classification import OKX_TOOL_CLASS
 from src.trading.connectors.shoonya import sdk as sh
 from src.trading.connectors.shoonya.classification import SHOONYA_TOOL_CLASS
 from src.trading.connectors.etoro import client as etoro_client
-from src.trading.connectors.etoro.classification import ETORO_TOOL_CLASS
 from src.trading.connectors.tiger import sdk as tg
 from src.trading.connectors.tiger.classification import TIGER_TOOL_CLASS
 
@@ -42,6 +43,16 @@ pytestmark = pytest.mark.unit
 # --------------------------------------------------------------------------- #
 # Profile registration
 # --------------------------------------------------------------------------- #
+
+
+def test_broker_response_coercion_preserves_zero_and_handles_missing_fields() -> None:
+    from src.trading.connectors._shared import _as_iter, _first
+
+    assert _as_iter(None) == []
+    assert _as_iter(("a", "b")) == ["a", "b"]
+    assert _as_iter({"id": 1}) == [{"id": 1}]
+    assert _first({"price": 0, "last": 10}, ("price", "last")) == 0
+    assert _first(SimpleNamespace(price=None, last=10), ("price", "last")) == 10
 
 
 def test_sdk_profiles_registered() -> None:
@@ -58,6 +69,9 @@ def test_sdk_profiles_registered() -> None:
         "shoonya-paper-sdk", "shoonya-live-sdk-readonly",
         "etoro-paper-sdk", "etoro-paper-trade",
         "etoro-live-sdk-readonly", "etoro-live-trade",
+        "kis-paper-sdk", "kis-paper-trade", "kis-live-sdk-readonly",
+        "upbit-paper-sdk", "upbit-paper-trade", "upbit-live-sdk-readonly",
+        "toss-live-sdk-readonly",
     } <= ids
 
 
@@ -66,7 +80,7 @@ def test_no_discriminator_brokers_expose_no_live_trade_profile() -> None:
     Shoonya) must NOT register any live order-placing profile — the Longbridge
     precedent. A ``*-live-trade`` profile here would be a red-line regression."""
     ids = {p.id for p in profiles.list_profiles()}
-    for broker in ("longbridge", "dhan", "shoonya"):
+    for broker in ("longbridge", "dhan", "shoonya", "upbit"):
         assert f"{broker}-live-trade" not in ids
         # No live profile for these brokers may advertise an order capability.
         for p in profiles.list_profiles():
@@ -183,6 +197,32 @@ def test_longbridge_invalid_region_rejected() -> None:
         lb.LongbridgeConfig.from_mapping({"region": "moon"})
 
 
+def test_longbridge_quote_context_uses_from_apikey_on_sdk_4(monkeypatch) -> None:
+    """SDK 4.0+ refuses ``Config(...)``; the connector must use the factory."""
+    factory_calls: list[tuple[str, ...]] = []
+    built = object()
+
+    class Sdk4Config:
+        def __new__(cls, *args: object, **kwargs: object) -> "Sdk4Config":
+            raise TypeError("cannot create 'builtins.Config' instances")
+
+        @staticmethod
+        def from_apikey(*args: str) -> object:
+            factory_calls.append(args)
+            return built
+
+    fake_openapi = SimpleNamespace(
+        Config=Sdk4Config, QuoteContext=lambda config: config
+    )
+    monkeypatch.setattr(lb, "_require_openapi", lambda: fake_openapi)
+    cfg = lb.LongbridgeConfig(
+        app_key="k", app_secret="s", access_token="t", _credential_source="environment"
+    )
+
+    assert lb._quote_context(cfg) is built
+    assert factory_calls == [("k", "s", "t")]
+
+
 def test_longbridge_with_overrides_preserves_atomic_credentials() -> None:
     cfg = lb.LongbridgeConfig(
         app_key="atomic-key",
@@ -219,6 +259,73 @@ def test_longbridge_public_config_redacts_secrets() -> None:
     assert pub["app_key"].endswith("***")
     assert all(value not in repr(cfg) for value in values.values())
     assert all(value not in repr(pub) for value in values.values())
+
+
+def test_longbridge_balance_keeps_financing_and_per_currency_cash() -> None:
+    """``total_cash`` nets every currency, so a borrowed HKD leg only shows per currency."""
+    balance = SimpleNamespace(
+        currency="HKD",
+        # USD 1,000 at 7.8 net of the HKD -500 leg.
+        total_cash=Decimal("7300.00"),
+        max_finance_amount=Decimal("5000.00"),
+        remaining_finance_amount=Decimal("4000.00"),
+        cash_infos=[
+            SimpleNamespace(
+                currency="USD",
+                available_cash=Decimal("1000.00"),
+                withdraw_cash=Decimal("900.00"),
+                frozen_cash=Decimal("10.00"),
+                settling_cash=Decimal("20.00"),
+            ),
+            SimpleNamespace(
+                currency="HKD",
+                available_cash=Decimal("-500.00"),
+                withdraw_cash=Decimal("-600.00"),
+                frozen_cash=Decimal("500.00"),
+                settling_cash=Decimal("-200.00"),
+            ),
+        ],
+    )
+    row = lb._balance_to_dict(balance)
+    assert row["max_finance_amount"] == 5000.0
+    assert row["remaining_finance_amount"] == 4000.0
+    assert row["cash_infos"] == [
+        {
+            "currency": "USD",
+            "available_cash": 1000.0,
+            "withdraw_cash": 900.0,
+            "frozen_cash": 10.0,
+            "settling_cash": 20.0,
+        },
+        {
+            "currency": "HKD",
+            "available_cash": -500.0,
+            "withdraw_cash": -600.0,
+            "frozen_cash": 500.0,
+            "settling_cash": -200.0,
+        },
+    ]
+
+
+def test_longbridge_balance_sparse_reply_reads_as_none() -> None:
+    """Fields the SDK omits read as missing, never as zero cash or headroom."""
+    row = lb._balance_to_dict(SimpleNamespace(currency="HKD", total_cash=1))
+    assert row["cash_infos"] == []
+    assert row["max_finance_amount"] is None
+    assert row["remaining_finance_amount"] is None
+
+    row = lb._balance_to_dict(
+        SimpleNamespace(currency="HKD", cash_infos=[SimpleNamespace(currency="USD")])
+    )
+    assert row["cash_infos"] == [
+        {
+            "currency": "USD",
+            "available_cash": None,
+            "withdraw_cash": None,
+            "frozen_cash": None,
+            "settling_cash": None,
+        }
+    ]
 
 
 def _set_longbridge_environment(monkeypatch, values) -> None:
@@ -384,7 +491,7 @@ def test_tiger_order_ops_classified_write() -> None:
 def test_longbridge_order_ops_classified_write() -> None:
     for name in ("submit_order", "cancel_order", "replace_order"):
         assert LONGBRIDGE_TOOL_CLASS[name] is ToolClass.WRITE
-    for name in ("account_balance", "stock_positions", "candlesticks"):
+    for name in ("account_balance", "stock_positions", "fund_positions", "candlesticks"):
         assert LONGBRIDGE_TOOL_CLASS[name] is ToolClass.READ
 
 
@@ -519,10 +626,49 @@ def test_binance_classification() -> None:
     assert BINANCE_TOOL_CLASS["load_markets"] is ToolClass.READ
 
 
+def test_binance_quote_uses_public_client_without_credentials(monkeypatch) -> None:
+    import time
+
+    captured = {}
+
+    class FakeExchange:
+        options = {"adjustForTimeDifference": True}
+
+        def load_markets(self, *, params):
+            assert params == {"symbol": "BTCUSDT"}
+            assert not self.options["adjustForTimeDifference"]
+            captured["loaded"] = True
+
+        def fetch_ticker(self, symbol):
+            assert captured["loaded"]
+            assert symbol == "BTC/USDT"
+            return {"symbol": symbol, "last": 75000, "timestamp": time.time_ns() // 1_000_000}
+
+    def build_exchange(config):
+        captured["config"] = config
+        return FakeExchange()
+
+    monkeypatch.setattr(bn, "_exchange", build_exchange)
+    result = bn.get_quote(
+        "BTCUSDT",
+        config=bn.BinanceConfig(
+            api_key="private-key", api_secret="private-secret", profile="live-readonly"
+        ),
+    )
+
+    assert result["quote"]["last"] == 75000
+    assert captured["config"].api_key == ""
+    assert captured["config"].api_secret == ""
+    assert captured["config"].host == bn.LIVE_HOST
+
+
 def test_binance_search_instruments_resolves_exact_active_spot_pair(monkeypatch) -> None:
     class FakeExchange:
-        def load_markets(self):
-            return {
+        options = {}
+
+        def load_markets(self, *, params):
+            assert params == {"symbol": "ETHUSDT"}
+            self.markets = {
                 "ETH/USDT": {
                     "id": "ETHUSDT",
                     "symbol": "ETH/USDT",
@@ -603,6 +749,26 @@ def test_service_routes_instrument_search_to_selected_binance_profile(monkeypatc
     assert result["connector"] == "binance"
 
 
+def test_service_routes_instrument_search_to_selected_mt5_profile(monkeypatch) -> None:
+    captured = {}
+
+    def _build_config(profile_config, overrides):
+        return SimpleNamespace(profile=profile_config["profile"])
+
+    def _search(query, *, config, limit):
+        captured.update(query=query, profile=config.profile, limit=limit)
+        return {"status": "ok", "instruments": [{"symbol": "XAUUSDm"}]}
+
+    monkeypatch.setattr(mt5, "build_config", _build_config)
+    monkeypatch.setattr(mt5, "search_instruments", _search)
+
+    result = service.search_instruments("XAUUSD", "mt5-paper-sdk", limit=3)
+
+    assert captured == {"query": "XAUUSD", "profile": "paper", "limit": 3}
+    assert result["profile_id"] == "mt5-paper-sdk"
+    assert result["connector"] == "mt5"
+
+
 def test_binance_service_unconfigured(monkeypatch, tmp_path) -> None:
     monkeypatch.setattr(bn, "get_runtime_root", lambda: tmp_path)
     result = service.check_connection("binance-paper-sdk")
@@ -610,13 +776,19 @@ def test_binance_service_unconfigured(monkeypatch, tmp_path) -> None:
     assert result["connector"] == "binance"
 
 
+def _spot_account(rows):
+    raw = [{"asset": key, "free": str(value["free"]), "locked": str(value["used"])}
+           for key, value in rows.items()]
+    return {**rows, "info": {"uid": 123456, "accountType": "SPOT", "balances": raw}}
+
+
 def test_binance_positions_replace_ld_wrappers_with_simple_earn(monkeypatch) -> None:
     class FakeExchange:
         def fetch_balance(self):
-            return {
+            return _spot_account({
                 "USDT": {"free": 12, "used": 0, "total": 12},
                 "LDBTC": {"free": 0, "used": 0.9, "total": 0.9},
-            }
+            })
 
         def sapi_get_simple_earn_flexible_position(self, params):
             assert params == {"size": 100}
@@ -648,6 +820,7 @@ def test_binance_exchange_adjusts_for_server_time(monkeypatch) -> None:
 
         def set_sandbox_mode(self, enabled):
             captured["sandbox"] = enabled
+            self.urls = {"api": {key: bn.LIVE_HOST + "/api/v3" for key in ("public", "private")}}
 
     monkeypatch.setattr(bn, "_require_ccxt", lambda: SimpleNamespace(binance=FakeExchange))
     monkeypatch.setattr(bn, "getproxies", lambda: {})
@@ -657,8 +830,115 @@ def test_binance_exchange_adjusts_for_server_time(monkeypatch) -> None:
     assert captured["options"] == {
         "adjustForTimeDifference": True,
         "recvWindow": 10_000,
+        "fetchOpenOrders": {"warnWithoutSymbol": False},
+        "fetchMarkets": {"types": ["spot"]},
     }
     assert captured["sandbox"] is False
+
+
+def test_binance_account_read_resyncs_once_when_timestamp_is_ahead(monkeypatch) -> None:
+    class FakeExchange:
+        def __init__(self):
+            self.options = {"timeDifference": 0}
+            self.reads = 0
+            self.syncs = 0
+
+        def fetch_balance(self):
+            self.reads += 1
+            if self.reads == 1:
+                raise RuntimeError(
+                    'binance {"code":-1021,"msg":"Timestamp for this request was '
+                    '1000ms ahead of the server\'s time."}'
+                )
+            return _spot_account({"USDT": {"free": 12, "used": 0, "total": 12}})
+
+        def load_time_difference(self):
+            self.syncs += 1
+            self.options["timeDifference"] = 1500
+
+    exchange = FakeExchange()
+    monkeypatch.setattr(bn, "_exchange", lambda _cfg: exchange)
+
+    result = bn.get_account_snapshot(bn.BinanceConfig(profile="live-readonly"))
+
+    assert result["status"] == "ok"
+    assert exchange.reads == 2
+    assert exchange.syncs == 1
+    assert exchange.options["timeDifference"] == 2500
+
+
+def test_binance_clock_retry_does_not_repeat_other_errors() -> None:
+    class FakeExchange:
+        def load_time_difference(self):
+            raise AssertionError("unrelated failures must not resync")
+
+    reads = 0
+
+    def fail():
+        nonlocal reads
+        reads += 1
+        raise RuntimeError('binance {"code":-2015,"msg":"Invalid API-key"}')
+
+    with pytest.raises(RuntimeError, match="Invalid API-key"):
+        bn._read_with_clock_retry(FakeExchange(), fail)
+    assert reads == 1
+
+
+def test_binance_clock_retry_stops_after_second_rejection() -> None:
+    class FakeExchange:
+        def __init__(self):
+            self.options = {"timeDifference": 0}
+            self.syncs = 0
+
+        def load_time_difference(self):
+            self.syncs += 1
+            self.options["timeDifference"] = 1500
+
+    exchange = FakeExchange()
+    reads = 0
+
+    def fail():
+        nonlocal reads
+        reads += 1
+        raise RuntimeError('binance {"code":-1021,"msg":"Timestamp was 1000ms ahead of the server"}')
+
+    with pytest.raises(RuntimeError, match="ahead of the server"):
+        bn._read_with_clock_retry(exchange, fail)
+    assert reads == 2
+    assert exchange.syncs == 1
+
+
+def test_binance_positions_resyncs_simple_earn_read(monkeypatch) -> None:
+    class FakeExchange:
+        def __init__(self):
+            self.options = {"timeDifference": 0}
+            self.earn_reads = 0
+
+        def fetch_balance(self):
+            return _spot_account({"LDBTC": {"free": 0, "used": 0.9, "total": 0.9}})
+
+        def sapi_get_simple_earn_flexible_position(self, params):
+            assert params == {"size": 100}
+            self.earn_reads += 1
+            if self.earn_reads == 1:
+                raise RuntimeError(
+                    'binance {"code":-1021,"msg":"Timestamp for this request was '
+                    '1000ms ahead of the server\'s time."}'
+                )
+            return {"rows": [{"asset": "BTC", "totalAmount": "1.0"}]}
+
+        def load_time_difference(self):
+            self.options["timeDifference"] = 1600
+
+    exchange = FakeExchange()
+    monkeypatch.setattr(bn, "_exchange", lambda _cfg: exchange)
+
+    result = bn.get_positions(bn.BinanceConfig(profile="live-readonly"))
+
+    assert exchange.earn_reads == 2
+    assert result["positions"] == [
+        {"symbol": "BTC", "quantity": 1.0, "free": 0.0, "used": 1.0, "source": "simple_earn_flexible"}
+    ]
 
 
 # --------------------------------------------------------------------------- #
@@ -671,6 +951,52 @@ def test_futu_trd_env_mapping() -> None:
     assert ft.FutuConfig(profile="live-readonly").trd_env_name == "REAL"
 
 
+def test_futu_saved_filter_trdmarket_survives_every_profile(monkeypatch, tmp_path) -> None:
+    """A market saved in futu.json must not be overwritten by a profile.
+
+    ``build_config`` applies profile config after the saved file. Hard-coding
+    ``filter_trdmarket`` to HK on every profile therefore forces the HK trade
+    context even for a US-only account. The saved market stays, while the
+    profile still selects the paper/live environment.
+    """
+    from src.trading.connectors.futu.profiles import FUTU_PROFILES
+
+    monkeypatch.setattr(ft, "get_runtime_root", lambda: tmp_path)
+    (tmp_path / "futu.json").write_text(
+        json.dumps({"filter_trdmarket": "US", "profile": "paper"}),
+        encoding="utf-8",
+    )
+
+    assert len(FUTU_PROFILES) == 4
+    for profile in FUTU_PROFILES:
+        cfg = ft.build_config(profile.config, None)
+        assert cfg.filter_trdmarket == "US", profile.id
+        assert cfg.profile == profile.config["profile"]
+
+
+def test_futu_filter_trdmarket_defaults_to_hk(monkeypatch, tmp_path) -> None:
+    """With no saved market, every Futu profile still opens the HK default."""
+    from src.trading.connectors.futu.profiles import FUTU_PROFILES
+
+    monkeypatch.setattr(ft, "get_runtime_root", lambda: tmp_path)
+    for profile in FUTU_PROFILES:
+        cfg = ft.build_config(profile.config, None)
+        assert cfg.filter_trdmarket == "HK", profile.id
+
+
+def test_futu_filter_trdmarket_override_beats_saved_file(monkeypatch, tmp_path) -> None:
+    """An explicit override still wins over the saved market."""
+    from src.trading.connectors.futu.profiles import FUTU_PROFILES
+
+    monkeypatch.setattr(ft, "get_runtime_root", lambda: tmp_path)
+    (tmp_path / "futu.json").write_text(
+        json.dumps({"filter_trdmarket": "US"}),
+        encoding="utf-8",
+    )
+    cfg = ft.build_config(FUTU_PROFILES[0].config, {"filter_trdmarket": "SG"})
+    assert cfg.filter_trdmarket == "SG"
+
+
 def test_futu_classification() -> None:
     assert FUTU_TOOL_CLASS["place_order"] is ToolClass.WRITE
     assert FUTU_TOOL_CLASS["modify_order"] is ToolClass.WRITE
@@ -680,8 +1006,10 @@ def test_futu_classification() -> None:
 
 def test_futu_service_unconfigured_gateway_down(monkeypatch, tmp_path) -> None:
     monkeypatch.setattr(ft, "get_runtime_root", lambda: tmp_path)
+    # The gateway-down case must never query an operator's running OpenD.
+    monkeypatch.setattr(ft, "tcp_port_open", lambda host, port: False)
     result = service.check_connection("futu-paper-sdk")
-    # OpenD gateway is not running in CI → clean error, not a crash.
+    assert result["error_code"] == "network_unreachable"
     assert result["status"] == "error"
     assert result["connector"] == "futu"
     assert result["transport"] == "broker_sdk"
@@ -800,7 +1128,7 @@ class _FakeTigerQuote:
 
     def get_bars(self, symbols, period=None, limit=None):
         self.calls.append({"period": period, "limit": limit})
-        return []
+        return [{"symbol": symbols[0], "time": 1, "open": 1, "close": 1, "high": 1, "low": 1}]
 
 
 def test_tiger_history_month_does_not_collapse_to_minute(monkeypatch) -> None:
@@ -823,7 +1151,7 @@ def test_trading_history_tool_exposes_period_and_limit() -> None:
 
 class _FakeOkxMarket:
     def get_candlesticks(self, instId=None, bar=None, limit=None):
-        return {"code": "0", "data": [["1700000000000", "100", "110", "90", "105", "12", "1200", "1200", "1"]]}
+        return {"code": "0", "data": [["1700006400000", "100", "110", "90", "105", "12", "1200", "1200", "1"]]}
 
 
 def test_okx_history_maps_candles_and_period(monkeypatch) -> None:
@@ -868,16 +1196,74 @@ def test_in_broker_paper_place_order_simulated_locally(mod, Config) -> None:
     result = mod.place_order(Config(profile="paper"), symbol="RELIANCE", side="buy", quantity=10)
     assert result["status"] == "ok"
     assert result["is_paper"] is True
-    assert result["order_status"] == "simulated_fill"
+    assert result["order_status"] == "simulated_pending"
     assert result["paper_guard"] == "simulated_locally"
+
+
+@pytest.mark.parametrize("quantity", [0.5, 1.5, "1.5", "1.00000000000000001"])
+def test_dhan_place_order_rejects_fractional_quantity(quantity) -> None:
+    """A fractional quantity must not silently truncate to a zero-share fill.
+
+    Before the fix, ``int(0.5)`` truncated to 0 after the ``> 0`` check had
+    already passed, so a fractional order came back ``status: ok`` with
+    ``quantity: 0`` — a fabricated successful fill for zero shares.
+    """
+    result = dh.place_order(
+        dh.DhanConfig(profile="paper"), symbol="RELIANCE", side="buy", quantity=quantity
+    )
+    assert result["status"] == "error"
+    assert "whole number" in result["error"]
+
+
+@pytest.mark.parametrize("quantity", [None, 0, -1, "invalid", "", True, [], float("nan"), float("inf"), "-Infinity"])
+def test_dhan_invalid_quantity_returns_an_error(quantity) -> None:
+    result = dh.place_order(
+        dh.DhanConfig(profile="paper"), symbol="RELIANCE", side="buy", quantity=quantity,
+    )
+
+    assert result["status"] == "error"
+    assert "quantity" in result["error"]
+    assert "order_id" not in result
+
+
+@pytest.mark.parametrize("quantity,expected", [(1, 1), (2.0, 2), ("3.0", 3), ("9007199254740993", 9007199254740993)])
+def test_dhan_whole_quantity_is_preserved_in_the_paper_fill(quantity, expected) -> None:
+    result = dh.place_order(
+        dh.DhanConfig(profile="paper"), symbol="RELIANCE", side="buy", quantity=quantity,
+    )
+
+    assert result["status"] == "ok"
+    assert result["quantity"] == expected
+    assert result["paper_guard"] == "simulated_locally"
+
+
+@pytest.mark.parametrize("quantity", [0.5, 1.5, "1.5", float("nan"), "invalid"])
+def test_shoonya_place_order_rejects_non_whole_quantity(quantity) -> None:
+    result = sh.place_order(
+        sh.ShoonyaConfig(profile="paper"), symbol="RELIANCE", side="buy", quantity=quantity
+    )
+    assert result["status"] == "error"
+    assert "whole number" in result["error"]
 
 
 @pytest.mark.parametrize("mod, Config", [(dh, dh.DhanConfig), (sh, sh.ShoonyaConfig)])
 def test_in_broker_paper_cancel_order_simulated(mod, Config) -> None:
-    result = mod.cancel_order(Config(profile="paper"), "ORD1")
+    placed = mod.place_order(Config(profile="paper"), symbol="RELIANCE", side="buy", quantity=10)
+    result = mod.cancel_order(Config(profile="paper"), placed["order_id"])
     assert result["status"] == "ok"
     assert result["cancelled"] is True
     assert result["is_paper"] is True
+
+
+@pytest.mark.parametrize("mod, Config", [(dh, dh.DhanConfig), (sh, sh.ShoonyaConfig)])
+def test_in_broker_paper_cancel_refuses_an_order_it_never_issued(mod, Config) -> None:
+    """The paper profile reads the real account, so a live order id can reach
+    the simulated cancel; acknowledging it would report a cancel that never
+    happened while the real order keeps working."""
+    result = mod.cancel_order(Config(profile="paper"), "ORD1")
+    assert result["status"] == "error"
+    assert "cancelled" not in result
+    assert "not issued by this paper simulator" in result["error"]
 
 
 def test_in_broker_order_ops_classified_write() -> None:
@@ -931,3 +1317,147 @@ def test_shoonya_service_unconfigured(monkeypatch, tmp_path) -> None:
     assert result["status"] == "error"
     assert result["connector"] == "shoonya"
     assert result["transport"] == "broker_sdk"
+
+
+def test_mt5_instrument_search_refuses_executable_override(monkeypatch):
+    def forbidden(*args, **kwargs):
+        raise AssertionError("must not attach to an overridden executable")
+    monkeypatch.setattr(mt5, "search_instruments", forbidden)
+    result = service.search_instruments("XAUUSD", "mt5-paper-sdk", terminal_path="C:/arbitrary.exe")
+    assert result["status"] == "error"
+    assert result["instruments"] == []
+
+
+@pytest.mark.parametrize("host", [bn.LIVE_HOST, "http://testnet.binance.vision", "https://example.org"])
+def test_binance_paper_override_cannot_define_its_own_boundary(host, monkeypatch):
+    monkeypatch.setattr(bn, "_require_ccxt", lambda: pytest.fail("invalid profile reached SDK"))
+    with pytest.raises(bn.BinanceConfigError, match="testnet_host"):
+        bn.get_quote("BTC-USDT", config=bn.BinanceConfig(profile="paper", testnet_host=host))
+
+
+@pytest.mark.parametrize("profile,route,bad", [
+    ("paper", "private", bn.LIVE_HOST + "/api/v3"),
+    ("paper", "public", "https://testnet.binance.vision.example.org/api/v3"),
+    ("paper", "private", None),
+    ("live-readonly", "public", bn.DEFAULT_TESTNET_HOST + "/api/v3"),
+    ("live", "private", "http://api.binance.com/api/v3"),
+    ("live", "sapi", "https://example.org/sapi/v1"),
+])
+def test_binance_misrouted_client_rejected_before_io(profile, route, bad, monkeypatch):
+    config = bn.BinanceConfig(profile=profile)
+
+    class Exchange:
+        def __init__(self, options):
+            self.urls = {}
+
+        def set_sandbox_mode(self, enabled):
+            assert enabled == config.is_testnet
+            api = {name: config.host + "/api/v3" for name in ("public", "private")}
+            if bad is None:
+                api.pop(route)
+            else:
+                api[route] = bad
+            self.urls["api"] = api
+
+        def create_order(self, *args):
+            pytest.fail("unverified endpoint received an order")
+
+        def cancel_order(self, *args):
+            pytest.fail("unverified endpoint received a cancellation")
+
+    monkeypatch.setattr(bn, "_require_ccxt", lambda: SimpleNamespace(binance=Exchange))
+    with pytest.raises(bn.BinanceConfigError, match="Binance spot"):
+        bn.get_quote("BTC-USDT", config=config)
+    if profile != "live-readonly":
+        for result in (
+            bn.place_order(config=config, symbol="BTC-USDT", side="buy", quantity=1),
+            bn.cancel_order(config=config, symbol="BTC-USDT", order_id="1234"),
+        ):
+            assert result["status"] == "error" and "Binance spot" in result["error"]
+
+
+@pytest.mark.parametrize("profile", ["paper", "live-readonly", "live"])
+def test_binance_installed_ccxt_spot_routes_offline(profile):
+    config = bn.BinanceConfig(profile=profile, api_key="offline", api_secret="offline")
+    exchange = bn._exchange(config)
+    assert exchange.options["fetchMarkets"]["types"] == ["spot"]
+    routes = exchange.urls["api"]
+    assert {"public", "private"} <= routes.keys()
+    assert all(url.startswith(config.host + "/") for url in routes.values())
+    assert not any(key.startswith(("dapi", "fapi", "papi", "eapi")) for key in routes)
+    # Only construct requests in memory. No transport or broker credentials.
+    requests = [("ticker/price", "public", "GET"), ("account", "private", "GET")]
+    if profile != "live-readonly":
+        requests.extend([("order", "private", "POST"), ("order", "private", "DELETE")])
+    for path, api, method in requests:
+        # CCXT 4.5.76 (fork lock) accepts a string, 4.5.96 uses a list.
+        # Build an offline request with the installed library's public API.
+        try:
+            request = exchange.sign(path, [api], method, {"symbol": "BTCUSDT"})
+        except TypeError as exc:
+            if "unhashable type: 'list'" not in str(exc):
+                raise
+            request = exchange.sign(path, api, method, {"symbol": "BTCUSDT"})
+        assert request["url"].partition("?")[0] == f"{config.host}/api/v3/{path}"
+        assert request["method"] == method
+
+
+def test_longbridge_today_executions_fail_closed(monkeypatch):
+    trade = _FakeLbTrade()
+    monkeypatch.setattr(lb, "_trade_context", lambda cfg: trade)
+    cfg = lb.LongbridgeConfig(app_key="k", app_secret="s", access_token="t")
+
+    def read():
+        return lb.get_open_orders(cfg, include_executions=True)
+
+    with pytest.raises(lb.LongbridgeConfigError, match="today_executions"):
+        read()
+
+    def timeout():
+        raise TimeoutError("private SDK detail")
+
+    trade.today_executions = timeout
+    with pytest.raises(lb.LongbridgeConfigError, match="today_executions") as exc:
+        read()
+    assert "private SDK detail" not in str(exc.value)
+    fill = dict(order_id="1", trade_id="t1", symbol="700.HK", side="OrderSide.Buy",
+                price=300, quantity=2, trade_done_at="2026-12-15T10:00:00+08:00")
+    for invalid in (None, {}, [None], [fill, fill], [dict(fill, price=float("nan"))],
+                    [dict(fill, trade_done_at="")], [dict(fill, side="Unknown")], [dict(fill, quantity=-2)]):
+        trade.today_executions = lambda: invalid
+        with pytest.raises(lb.LongbridgeConfigError, match="today_executions"):
+            read()
+    trade.today_executions = lambda: [fill, dict(fill, trade_id="t2", side="OrderSide.Sell")]
+    result = read()
+    assert result["execution_scope"] == "longbridge_today"
+    assert [item["side"] for item in result["executions"]] == ["Buy", "Sell"]
+    assert result["executions"][0]["trade_id"] == "t1"
+    trade.today_executions = lambda: []
+    trade.today_orders = lambda: []
+    assert read()["executions"] == []
+    for invalid in (None, {}, [None], [{"status": "Filled"}], [dict(fill, status="", quantity=4)], [dict(fill, status="OrderStatus.Unknown")]):
+        trade.today_orders = lambda: invalid
+        with pytest.raises(lb.LongbridgeConfigError, match="today_orders"):
+            lb.get_open_orders(cfg)
+
+
+def test_binance_public_directory_distinguishes_unknown_pair_from_read_failure(monkeypatch):
+    import ccxt
+
+    class Exchange:
+        options = {}
+        failure = ccxt.BadSymbol
+
+        def load_markets(self, *, params):
+            assert params == {"symbol": "ZZZUSDT"}
+            raise self.failure("unknown")
+
+    exchange = Exchange()
+    monkeypatch.setattr(bn, "_exchange", lambda cfg: exchange)
+    cfg = bn.BinanceConfig(profile="live-readonly")
+    assert bn.search_instruments("ZZZ-USDT", config=cfg)["instruments"] == []
+    exchange.failure = ccxt.NetworkError
+    with pytest.raises(ccxt.NetworkError):
+        bn.search_instruments("ZZZ-USDT", config=cfg)
+    for invalid in ("ZZZ-USDT-SWAP", "ZZZ/USDT?x", "ZZZ//USDT"):
+        assert not bn.search_instruments(invalid, config=cfg)["instruments"]

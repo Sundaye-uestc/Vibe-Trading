@@ -28,6 +28,7 @@ from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
+from src.live.mandate.sdk_accounts import consistent_live_read, live_account_ref
 from src.live import pending_action
 from src.live.audit import LiveActionEvent, write_live_action
 from src.live.daily_count import (
@@ -122,6 +123,17 @@ def execute_live_order(
             broker, session_id, "live trading halted", ["mandate", "expiry", "halt_flag"], mandate, intent=None
         )
 
+    mt5_ref = None
+    if broker == "mt5":
+        from src.trading.connectors.mt5._client import _account_scope
+
+        mt5_ref = mandate.consent.account_ref
+        if (not mt5_ref or mandate.consent.broker != broker or getattr(config, "profile", None) != "live"
+                or intent.symbol.upper() not in mandate.universe.allowed_symbols
+                or _account_scope(config) != mt5_ref):
+            return _deny(broker, session_id, "Select the authorized trading account",
+                         ["mandate", "account"], mandate, intent=intent, reauth=True)
+
     normalized = _normalize_notional(intent, connector_module, config)
     if normalized is None:
         return _deny(
@@ -134,8 +146,46 @@ def execute_live_order(
         )
     intent = normalized
 
+    scope_checked = broker == "alpaca" and getattr(config, "profile", None) == "live"
+    route = connector_module.credential_route() if scope_checked else None
+    outstanding = _safe_read(connector_module, "get_open_orders", config) if mt5_ref else None
     positions = _safe_read(connector_module, "get_positions", config)
     balance = _safe_read(connector_module, "get_account_snapshot", config)
+    account_digest = None
+    if mt5_ref:
+        if (not consistent_live_read(broker, outstanding, account_ref=mt5_ref)
+                or live_account_ref(broker, outstanding) != mt5_ref):
+            return _deny(broker, session_id, "Verify the outstanding orders for the authorized account",
+                         ["mandate", "account", "open_orders"], mandate, intent=intent)
+        if any(live_account_ref(broker, value) != mt5_ref for value in (positions, balance)):
+            return _deny(broker, session_id, "Trading account changed during verification",
+                         ["mandate", "account"], mandate, intent=intent)
+        try:
+            positions = _with_pending_commitments(broker, mt5_ref, positions, outstanding, intent)
+        except (KeyError, ValueError, TypeError, InvalidOperation):
+            return _deny(broker, session_id, "Cannot value outstanding commitments",
+                         ["mandate", "account", "open_orders"], mandate, intent=intent)
+    if scope_checked:
+        from src.trading.verification import alpaca_account_digest, consistent_live_scope
+
+        stable = route == connector_module.credential_route()
+        orders = _safe_read(connector_module, "get_open_orders", config) if stable else None
+        account = balance.get("account") if isinstance(balance, dict) else None
+        number = account.get("account_number") if isinstance(account, dict) else None
+        if (not isinstance(number, str) or not number or number.strip() != number
+                or number != mandate.consent.account_ref or not number.isprintable()
+                or balance.get("is_paper") is not False or account.get("status") != "ACTIVE"
+                or account.get("currency") != "USD"
+                or any(account.get(flag) is not False for flag in
+                       ("trading_blocked", "account_blocked", "trade_suspended_by_user"))
+                or not all(isinstance(row, dict) and row.get("status") == "ok"
+                           and consistent_live_scope(broker, row, account_ref=number)
+                           for row in (balance, positions, orders))
+                or route != connector_module.credential_route()):
+            return _deny(broker, session_id, "Live account eligibility could not be verified",
+                         ["mandate", "expiry", "halt_flag", "account"], mandate, intent=intent,
+                         reason_code="account_scope_mismatch")
+        account_digest = alpaca_account_digest(number)
 
     try:
         with daily_order_lock(broker):
@@ -157,6 +207,10 @@ def execute_live_order(
             )
 
             if breach is None:
+                if scope_checked and route != connector_module.credential_route():
+                    return _deny(broker, session_id, "Account changed during verification",
+                                 ["mandate", "account"], mandate, intent=intent,
+                                 reason_code="account_scope_mismatch")
                 return _allow(
                     broker,
                     session_id,
@@ -166,6 +220,7 @@ def execute_live_order(
                     place_kwargs,
                     mandate,
                     positions,
+                    account_digest=account_digest,
                 )
     except DailyOrderLockUnavailable as exc:
         return _deny(
@@ -431,7 +486,8 @@ def _execute_and_audit_live_action(
 # --------------------------------------------------------------------------- #
 
 
-def _allow(broker, session_id, connector_module, config, intent, place_kwargs, mandate, positions) -> dict[str, Any]:
+def _allow(broker, session_id, connector_module, config, intent, place_kwargs, mandate, positions,
+           *, account_digest: str | None = None) -> dict[str, Any]:
     """Execute the order; consume a count + audit only on a non-error result."""
     pending = None
     if broker == "alpaca":
@@ -464,6 +520,23 @@ def _allow(broker, session_id, connector_module, config, intent, place_kwargs, m
         logger.warning("live place_order raised for %s: %s", broker, exc)
         result = {"status": "error", "error": str(exc)}
 
+    rejected = False
+    uncertain = False
+    if pending is not None and account_digest is not None:
+        receipt = _matched_submission(pending, result, account_digest)
+        if (isinstance(result, dict) and result.get("status") == "error" and result.get("via") == "tap"
+                and result.get("tap_decision") == "denied" and result.get("client_order_id") == pending.client_order_id):
+            rejected = True
+        elif receipt is None:
+            uncertain = True
+            result = {"status": "error", "outcome": "unknown",
+                      "error": "Cannot verify the broker receipt. Check the pending order before retrying."}
+        else:
+            result = {**result, "order_evidence": receipt}
+            rejected = receipt["order_status"] == "rejected"
+            if rejected:
+                result = {**result, "status": "error", "order_status": "rejected",
+                          "error": "Order rejected by broker"}
     is_error = not isinstance(result, dict) or str(result.get("status", "")).lower() != "ok"
     accounting_failed = False
     checked = [
@@ -484,8 +557,8 @@ def _allow(broker, session_id, connector_module, config, intent, place_kwargs, m
         record = _audit(
             broker,
             session_id,
-            kind="order_rejected",
-            outcome="error",
+            kind="order_submit_unconfirmed" if uncertain else "order_rejected",
+            outcome="rejected" if rejected else "error",
             mandate=mandate,
             intent=intent,
             broker_request=dict(place_kwargs),
@@ -523,7 +596,7 @@ def _allow(broker, session_id, connector_module, config, intent, place_kwargs, m
             and result.get("client_order_id") == pending.client_order_id
             and bool(result.get("order_id"))
         )
-        if not is_error and not accounting_failed and exact_ack and record is not None:
+        if record is not None and (rejected or (not is_error and not accounting_failed and exact_ack)):
             try:
                 pending_action.clear_pending_action(broker, pending.action_id)
                 cleared = True
@@ -916,6 +989,7 @@ def _normalize_notional(intent: OrderIntent, connector_module: Any, config: Any)
         side=intent.side,
         notional_usd=enforced,
         quantity=intent.quantity,
+        limit_price=intent.limit_price,
         instrument_type=intent.instrument_type,
         asset_class=intent.asset_class,
     )
@@ -935,7 +1009,8 @@ def _implied_notional(intent: OrderIntent, connector_module: Any, config: Any) -
     sizer = getattr(connector_module, "quantity_notional_usd", None)
     if sizer is not None:
         try:
-            value = sizer(config, intent.symbol, intent.quantity)
+            limit = {"limit_price": intent.limit_price} if intent.limit_price is not None else {}
+            value = sizer(config, intent.symbol, intent.quantity, **limit)
         except Exception as exc:  # noqa: BLE001 - sizing failure → fail-closed
             logger.warning("connector notional sizing failed for %s: %s", intent.symbol, exc)
             return None
@@ -1114,3 +1189,102 @@ def _describe_intent(intent: OrderIntent | None) -> str | None:
         else "?"
     )
     return f"{intent.side} {size} {intent.symbol} ({intent.instrument_type.value})"
+
+
+def _matched_submission(action, result, account_digest: str) -> dict[str, Any] | None:
+    """Match a live Alpaca response against the pending request before acknowledging it."""
+    from src.trading.verification import consistent_live_scope
+
+    if not isinstance(result, dict) or result.get("status") != "ok":
+        return None
+    raw = result.get("order_evidence")
+    if (not isinstance(raw, dict) or raw.get("account_digest", account_digest) != account_digest
+            or result.get("client_order_id") != action.client_order_id
+            or not consistent_live_scope("alpaca", result, write=True)):
+        return None
+    clean = {key: value for key, value in raw.items() if key != "account_digest"}
+    evidence = _validate_recovery_evidence(action, {"status": "ok", "order": clean})
+    if not evidence or evidence.get("broker_order_id") != result.get("order_id"):
+        return None
+    try:
+        pending_action.RecoveredOrderEvidence.model_validate(evidence)
+    except ValueError:
+        return None
+    return evidence
+
+
+def _with_pending_commitments(broker, ref, positions, orders, intent):
+    """Add priced commitments and require full stock coverage for pending sales."""
+    from src.trading.equity_orders import alpaca_commitment
+
+    if broker == "alpaca":
+        if orders["status"] != "ok" or orders["is_paper"] is not False:
+            raise ValueError
+    elif live_account_ref(broker, orders) != ref:
+        raise ValueError
+    rows = orders["open_orders"]
+    if not isinstance(rows, list):
+        raise ValueError
+    seen = set()
+    sales = {}
+    reserves = []
+    for row in rows:
+        oid = row["order_id"]
+        if (type(oid) not in (int, str) or not oid or not str(oid).strip()
+                or str(oid) in seen or (broker == "alpaca" and not isinstance(oid, str))):
+            raise ValueError
+        seen.add(str(oid))
+        commitment = alpaca_commitment(row) if broker == "alpaca" else row
+        if "pending_sell_qty" in commitment:
+            side_key = {"alpaca": "side", "tiger": "action", "futu": "trd_side"}[broker]
+            symbol = row["code" if broker == "futu" else "symbol"]
+            qty = _exact_decimal(commitment["pending_sell_qty"])
+            if (not isinstance(symbol, str) or not symbol.strip() or symbol.strip() != symbol
+                    or row[side_key] not in ("sell", "SELL") or commitment.get("reserved_usd") is not None
+                    or qty is None or qty <= 0):
+                raise ValueError
+            key = symbol.upper()
+            sales[key] = sales.get(key, Decimal(0)) + qty
+        else:
+            value = commitment["reserved_usd"]
+            if type(value) not in (int, float) or not 0 < value < float("inf"):
+                raise ValueError
+            reserves.append(value)
+    if sales:
+        _check_stock_coverage(broker, positions["positions"], sales, intent)
+    return {**positions, "pending_usd": sum(reserves)}
+
+
+def _check_stock_coverage(broker, holdings, sales, intent):
+    """No credit for future fills. Available shares may already exclude frozen lots."""
+    if not isinstance(holdings, list) or not all(isinstance(row, dict) for row in holdings):
+        raise ValueError
+    symbol_key = "code" if broker == "futu" else "symbol"
+    for symbol, committed in sales.items():
+        holding, = [row for row in holdings if str(row.get(symbol_key, "")).upper() == symbol]
+        if broker == "alpaca":
+            if holding["asset_class"] != "us_equity" or holding["side"] != "long":
+                raise ValueError
+            owned = _exact_decimal(holding["exact_quantity"])
+            available = holding.get("qty_available")
+        else:
+            if holding["market"] != "US" or holding["currency"] != "USD":
+                raise ValueError
+            if broker == "futu":
+                if holding["position_side"] != "LONG":
+                    raise ValueError
+                owned = _exact_decimal(holding["qty"])
+                available = holding.get("can_sell_qty")
+            else:
+                if holding["sec_type"] != "STK":
+                    raise ValueError
+                owned = _exact_decimal(holding["quantity"])
+                available = holding.get("salable_qty")
+        if owned is None or committed > owned:
+            raise ValueError
+        if intent.side == "sell" and intent.symbol.upper() == symbol:
+            new_qty = _exact_decimal(intent.quantity)
+            if new_qty is None or new_qty <= 0 or committed + new_qty > owned:
+                raise ValueError
+            if available is not None and new_qty > _exact_decimal(available):
+                raise ValueError

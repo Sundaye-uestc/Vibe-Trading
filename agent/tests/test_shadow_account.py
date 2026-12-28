@@ -968,7 +968,7 @@ def test_weasyprint_import_is_probed_once_per_process(
     """
     from src.shadow_account import reporter
 
-    monkeypatch.setattr(reporter, "_WEASYPRINT_HTML", None)
+    monkeypatch.setattr("src.utils.pdf_backend._WEASYPRINT_HTML", None)
     attempts: list[str] = []
     real_import = builtins.__import__
 
@@ -993,7 +993,7 @@ def test_weasyprint_probe_is_cached_when_available(
     """A successful probe is reused, and still renders on every call."""
     from src.shadow_account import reporter
 
-    monkeypatch.setattr(reporter, "_WEASYPRINT_HTML", None)
+    monkeypatch.setattr("src.utils.pdf_backend._WEASYPRINT_HTML", None)
     attempts: list[str] = []
     real_import = builtins.__import__
 

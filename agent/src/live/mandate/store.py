@@ -95,11 +95,13 @@ def _parse_mandate(raw: object) -> Mandate:
         ),
         max_trades_per_day=int(caps["max_trades_per_day"]),
     )
+    from src.live.mandate.model import mandate_symbols
     universe_constraint = UniverseConstraint(
         asset_classes=tuple(AssetClass(value) for value in universe["asset_classes"]),
         min_market_cap_usd=_opt_float(universe["min_market_cap_usd"]),
         min_avg_daily_volume_usd=_opt_float(universe["min_avg_daily_volume_usd"]),
         exclude_symbols=tuple(str(value) for value in universe["exclude_symbols"]),
+        allowed_symbols=mandate_symbols(universe.get("allowed_symbols", [])),
     )
     consent_meta = ConsentMeta(
         created_at=str(consent["created_at"]),

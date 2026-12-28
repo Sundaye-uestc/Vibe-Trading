@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import Enum
+import re
 
 MANDATE_SCHEMA_VERSION = 1
 
@@ -94,6 +95,7 @@ class UniverseConstraint:
     min_market_cap_usd: float | None
     min_avg_daily_volume_usd: float | None
     exclude_symbols: tuple[str, ...]
+    allowed_symbols: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -146,3 +148,23 @@ class Mandate:
     universe: UniverseConstraint
     consent: ConsentMeta
     flatten_on_halt: bool = False
+
+
+def mandate_symbols(value: object) -> tuple[str, ...]:
+    """Normalize an explicit order allowlist without wildcard or alias expansion.
+
+    Args:
+        value: JSON array of broker order symbols.
+
+    Returns:
+        Unique uppercase symbols in display order.
+
+    Raises:
+        ValueError: An entry is missing, ambiguous or not a plain symbol.
+    """
+    if not isinstance(value, list) or any(
+        not isinstance(item, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/+-]*", item.strip())
+        for item in value
+    ):
+        raise ValueError("Provide universe as a list of exact broker symbols.")
+    return tuple(dict.fromkeys(item.strip().upper() for item in value))

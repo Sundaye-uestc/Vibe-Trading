@@ -22,8 +22,8 @@ MICRO_FRACTION = 0.8
 COLLAPSE_FRACTION = 0.9
 
 _LIMIT_RE = re.compile(
-    r"(?:maximum context length|context length|context window|token limit|maximum of)"
-    r"\s*(?:\(tokens?\)\s*)?(?:(?:is|of)\s+|[:=]\s*)?(\d[\d,]{3,})",
+    r"(?:maximum context length|context length|context window|token limit|maximum of|maximum number of tokens allowed)"
+    r"\s*(?:\(tokens?\)\s*)?(?:(?:is|of)\s+|[:=]\s*)?\(?(\d[\d,]{3,})",
     re.IGNORECASE,
 )
 
@@ -72,7 +72,7 @@ def resolve_window(
         return _token_count(learned_window, "learned_window"), "learned:context_length_error"
     catalog = _catalog()
     provider = (provider or "").strip().lower().replace("_", "-")
-    model = (model or "").strip()
+    model = (model or "").strip().replace("_", "-")
     for entry in catalog["models"]:
         if entry.get("provider") and entry["provider"] != provider:
             continue

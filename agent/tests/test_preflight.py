@@ -154,3 +154,19 @@ def test_content_filter_threshold_default(monkeypatch) -> None:
     assert result.name == "Content Filter Threshold"
     assert result.status == "ready"
     assert "5%" in result.message
+
+
+def test_preflight_only_contacts_the_configured_provider(monkeypatch):
+    """Market data must stay lazy, including when a token is present."""
+    _configure_llm_preflight(monkeypatch)
+    monkeypatch.setenv("TUSHARE_TOKEN", "test-token")
+    calls = []
+    monkeypatch.setattr(requests, "get", lambda url, **kw: calls.append(url))
+    for package in ("ccxt", "tushare", "yfinance", "akshare"):
+        monkeypatch.delitem(sys.modules, package, raising=False)
+    results = preflight.run_preflight()
+
+    assert calls == ["https://example.test"]
+    assert results[0].status == "ready"
+    assert not {"OKX API", "yfinance"}.intersection(row.name for row in results)
+    assert not {"ccxt", "tushare", "yfinance", "akshare"}.intersection(sys.modules)

@@ -7,8 +7,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-JSON_LIMIT_BYTES = 16 * 1024 * 1024
+from src.session.replay import diagnostic_records
+from src.session.thread_schema import ThreadItem
+
 TRACE_LIMIT_BYTES = 64 * 1024 * 1024
+JSON_LIMIT_BYTES = 16 * 1024 * 1024
 
 
 @dataclass(frozen=True)
@@ -25,6 +28,7 @@ class ArtifactBundle:
     trace: tuple[dict[str, Any], ...]
     present: frozenset[str]
     errors: dict[str, str] = field(default_factory=dict)
+    identity: dict[str, Any] | None = None
 
     @classmethod
     def load(cls, run_dir: Path, *, trace_dir: Path | None = None) -> "ArtifactBundle":
@@ -63,9 +67,17 @@ class ArtifactBundle:
         grounding = load_object(
             run_root, "artifacts/grounding_evidence.json", "grounding"
         )
+        identity = load_object(run_root, "artifacts/identity_evidence.json", "identity")
         llm_usage = load_object(run_root, "llm_usage.json", "llm_usage")
-        manifest = load_object(trace_root, "run_manifest.json", "manifest")
-        trace = _load_trace(trace_root, present, errors)
+        manifest = load_object(run_root, "run_manifest.json", "manifest")
+        if trace_dir is None:
+            try:
+                trace_root = thread_directory(run_root, req)
+            except (OSError, ValueError, TypeError) as exc:
+                errors["trace"] = str(exc)
+        context = (req or {}).get("context") or {}
+        turn_id = context.get("turn_id") if isinstance(context, dict) else None
+        trace = () if "trace" in errors else _load_thread_records(trace_root, present, errors, turn_id=turn_id)
         return cls(
             run_dir=run_root,
             trace_dir=trace_root,
@@ -77,7 +89,70 @@ class ArtifactBundle:
             trace=trace,
             present=frozenset(present),
             errors=errors,
+            identity=identity,
         )
+
+
+def _load_thread_records(
+    run_root: Path,
+    present: set[str],
+    errors: dict[str, str],
+    *, turn_id: str | None = None,
+) -> tuple[dict[str, Any], ...]:
+    """Project conversation thread items for evaluations. The thread is the sole
+    conversation record and includes diagnostics as event items.
+    """
+    try:
+        thread_path = _safe_known_path(run_root, "thread.jsonl")
+        if not thread_path.is_file():
+            return _load_trace(run_root, present, errors)
+        if thread_path.stat().st_size > 64 * 1024 * 1024:
+            raise ValueError("thread.jsonl exceeds the 64 MiB safety limit")
+        items = []
+        with thread_path.open(encoding="utf-8") as stream:
+            for number, line in enumerate(stream, 1):
+                if not line.strip():
+                    continue
+                try:
+                    items.append(ThreadItem.from_dict(json.loads(line, object_pairs_hook=_unique_fields)))
+                except (ValueError, TypeError, KeyError) as exc:
+                    raise ValueError(f"thread.jsonl:{number}: invalid thread record") from exc
+        starts = [item for item in items if item.type == "turn_start"]
+        if turn_id:
+            items = [item for item in items if item.turn_id == turn_id]
+            if not items:
+                raise ValueError("requested turn is absent from thread.jsonl")
+        elif starts:
+            items = [item for item in items if item.turn_id == starts[-1].turn_id]
+    except (OSError, ValueError, TypeError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        errors["trace"] = str(exc)
+        return ()
+    if not items:
+        return ()
+    records = diagnostic_records(items)
+    present.add("trace")
+    return tuple(records)
+
+
+def thread_directory(run_root: Path, request: dict | None = None) -> Path:
+    """Resolve local records or the session under the configured session root.
+
+    Request-supplied workspace paths never choose a filesystem read root.
+    """
+    if any(_safe_known_path(run_root, name).is_file() for name in ("thread.jsonl", "trace.jsonl")):
+        return run_root
+    if request is None and _safe_known_path(run_root, "req.json").is_file():
+        request = _read_json(run_root / "req.json")
+    context = request.get("context") if isinstance(request, dict) else None
+    session_id = context.get("session_id") if isinstance(context, dict) else None
+    if not isinstance(session_id, str) or not session_id:
+        return run_root
+    import re
+    from src.config.paths import get_sessions_dir
+    if re.fullmatch(r"[A-Za-z0-9_.-]+", session_id) is None or session_id in {".", ".."}:
+        raise ValueError("invalid session identifier")
+    sessions = get_sessions_dir().resolve()
+    return _safe_known_path(sessions, session_id)
 
 
 def _require_directory(path: Path, label: str) -> Path:
@@ -88,20 +163,39 @@ def _require_directory(path: Path, label: str) -> Path:
 
 
 def _safe_known_path(root: Path, relative: str) -> Path:
-    path = (root / relative).resolve()
+    """Require the original location, including every intermediate directory."""
+    path = root
+    name = Path(relative)
+    if name.anchor or ".." in name.parts or "\\" in relative:
+        raise ValueError("artifact path escaped the evidence directory")
     try:
-        path.relative_to(root)
-    except ValueError as exc:
-        raise ValueError(f"artifact path escaped {root}: {relative}") from exc
+        for part in name.parts:
+            path = path / part
+            if path.is_symlink() or getattr(path, "is_junction", lambda: False)():
+                raise ValueError("artifact path escaped its original location or was redirected")
+        if not path.resolve().is_relative_to(root):
+            raise ValueError("artifact path escaped the evidence directory")
+    except (RuntimeError, OSError) as exc:
+        raise ValueError("artifact path could not be verified") from exc
     return path
 
 
+def _unique_fields(pairs):
+    """Keep duplicate keys from silently replacing an earlier observation."""
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate JSON field in evidence")
+    return result
+
+
 def _read_json(path: Path) -> Any:
+    if not path.is_file():
+        raise ValueError("expected a regular JSON file")
     if path.stat().st_size > JSON_LIMIT_BYTES:
         raise ValueError(
             f"{path.name} exceeds the {JSON_LIMIT_BYTES}-byte safety limit"
         )
-    return json.loads(path.read_text(encoding="utf-8"))
+    return json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_unique_fields)
 
 
 def _load_trace(

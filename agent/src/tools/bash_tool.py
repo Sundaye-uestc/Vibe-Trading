@@ -2,12 +2,18 @@
 
 from __future__ import annotations
 
+from src.data_gateway.guidance import SHELL_DATA_GUIDANCE
+
 import json
 import os
 import re
 import signal
 import subprocess
 from typing import Any
+from stat import S_ISREG
+from pathlib import Path
+from src.utils.file_hash import file_sha256
+from src.tools.path_utils import is_runtime_path
 
 from src.agent.tools import BaseTool
 from src.tools._shell_safety import broad_python_kill_error
@@ -17,6 +23,62 @@ _DEFAULT_TIMEOUT = 120
 # How long to wait for output to drain after killing a timed-out process
 # tree before giving up (the pipes are held by grandchildren).
 _DRAIN_TIMEOUT = 5
+
+
+def _workspace_files(cwd: Any, *, require_request: bool = True) -> dict[str, tuple[int, int]] | None:
+    """Stat a run workspace's task files so a command's outputs can be told apart.
+
+    Args:
+        cwd: Command working directory.
+        require_request: Require req.json unless the host has already identified the workspace.
+
+    Returns:
+        Modification time and size per POSIX relative path, without runtime records, hidden paths
+        or symlinks; None when cwd is not a run workspace.
+    """
+    if not cwd or (require_request and not Path(str(cwd), "req.json").is_file()):
+        return None
+    found: dict[str, tuple[int, int]] = {}
+    pending = [("", os.fspath(cwd))]
+    while pending:
+        prefix, folder = pending.pop()
+        try:
+            entries = list(os.scandir(folder))
+        except OSError:
+            continue
+        for entry in entries:
+            relative = prefix + entry.name
+            try:
+                if entry.is_symlink() or is_runtime_path(relative):
+                    continue
+                if entry.is_dir():
+                    pending.append((relative + "/", entry.path))
+                else:
+                    stat = entry.stat()
+                    if S_ISREG(stat.st_mode):
+                        found[relative] = (stat.st_mtime_ns, stat.st_size)
+            except OSError:
+                continue
+    return found
+
+
+def _changed_files(
+    cwd: Any, before: dict[str, tuple[int, int]], *, after: dict[str, tuple[int, int]] | None = None,
+) -> list[dict[str, Any]]:
+    """List and hash the task files a command created or rewrote; a read changes nothing."""
+    changed = []
+    if after is None:
+        after = _workspace_files(cwd) or {}
+    for relative, stat in sorted(after.items()):
+        if before.get(relative) == stat:
+            continue
+        try:
+            # The hash is what lets a consumer bind a file to the command that wrote it.
+            digest = file_sha256(Path(str(cwd), relative))
+        except OSError:
+            continue
+        changed.append({"path": relative, "bytes": stat[1], "sha256": digest})
+    return changed
 
 
 def _kill_process_tree(proc: subprocess.Popen) -> None:
@@ -68,7 +130,7 @@ class BashTool(BaseTool):
         "by name; stop a background_run task with cancel_background. "
         "Heredocs (<<) are NOT supported on cmd.exe - write your script to "
         "a file with write_file first, then run it (e.g. python script.py)."
-    )
+    ) + SHELL_DATA_GUIDANCE
     parameters = {
         "type": "object",
         "properties": {

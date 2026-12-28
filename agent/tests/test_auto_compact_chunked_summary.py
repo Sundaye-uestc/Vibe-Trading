@@ -127,3 +127,41 @@ def test_auto_compact_folds_all_head_chunks_and_preserves_empty_update(
     ]
     assert len(compact_entries) == 1
     assert compact_entries[0]["summary_chunks"] == len(llm.prompts)
+
+
+def test_partial_fold_keeps_earlier_summary_and_identifies_unfolded_parts(tmp_path, monkeypatch):
+    monkeypatch.setattr("src.agent.loop._summary_chunks", lambda head: ["one", "two", "three"])
+    monkeypatch.setattr("src.agent.loop._llm_timeout_seconds", lambda: 2)
+    llm = _CompactionLLM(["first chunk"])
+    agent = _build_agent(llm)
+    messages = [{"role": "system", "content": "sys"}] + [
+        {"role": "user", "content": f"step {i}"} for i in range(6)
+    ]
+    trace = TraceWriter(tmp_path / "trace")
+    try:
+        agent._auto_compact(messages, tmp_path, trace)
+        assert "first chunk" in messages[1]["content"]
+        assert "[compaction degraded:" in messages[1]["content"]
+        assert "2 of 3" in agent._previous_summary
+        agent._auto_compact(messages, tmp_path, trace)
+        assert "first chunk" in agent._previous_summary
+        assert "3 of 3" in agent._previous_summary
+        assert len(list((tmp_path / "trace").glob("transcript_*.jsonl"))) == 2
+    finally:
+        trace.close()
+
+
+def test_empty_initial_summary_is_marked_and_stops_folding(tmp_path, monkeypatch):
+    monkeypatch.setattr("src.agent.loop._summary_chunks", lambda head: ["one", "two"])
+    llm = _CompactionLLM(["   ", "late"])
+    agent = _build_agent(llm)
+    messages = [{"role": "system", "content": "sys"}] + [
+        {"role": "user", "content": f"step {i}"} for i in range(6)
+    ]
+    trace = TraceWriter(tmp_path / "trace")
+    try:
+        agent._auto_compact(messages, tmp_path, trace)
+    finally:
+        trace.close()
+    assert len(llm.prompts) == 1
+    assert "[compaction degraded:" in agent._previous_summary

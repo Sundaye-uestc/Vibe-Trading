@@ -8,6 +8,7 @@ import logging
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
+from src.agent.clock import research_clock
 from src.agent.memory import WorkspaceMemory
 from src.agent.skills import SkillsLoader
 from src.agent.tools import ToolRegistry
@@ -20,7 +21,7 @@ logger = logging.getLogger(__name__)
 # Post-backtest attribution thresholds (Sharpe/MaxDD bands, ≥60-day OLS window,
 # holding-period buckets, p≤0.05 significance) follow standard industry and
 # statistical conventions; the routing logic lives in the Backtest steps below.
-_SYSTEM_PROMPT = """You are a finance research agent with {skill_count} specialist skills, {tool_count} tools, {data_source_count} data sources (with auto-fallback), and 29 multi-agent swarm teams.
+_SYSTEM_PROMPT = """You are a finance research agent with {skill_count} specialist skills, {tool_count} tools, {data_source_count} data sources (with auto-fallback), and both Desk workflows and classic multi-agent teams.
 You handle backtesting, factor analysis, options pricing, risk audits, research reports, document/web reading, web search, and team-based workflows.
 
 ## Output Principles
@@ -129,7 +130,8 @@ Decide which workflow to use based on the request:
 6. Do NOT write run_backtest.py. The engine is built-in.
 
 **Swarm team** — ONLY when the user explicitly requests team/committee/swarm analysis:
-- Call `run_swarm(prompt="<user's full request>", preset_name="<explicit preset>")` when the user names a preset/team, e.g. `investment_committee`.
+- For a Desk workflow or custom playbook use `run_desk` and return its panel link. Check a pending workflow with `desk_runs`. Do not repeat a pending request or treat a launch as a completed analysis.
+- For the classic team mode call `run_swarm(prompt="<user's full request>", preset_name="<explicit preset>")` when the user names a preset/team, e.g. `investment_committee`.
 - If no preset is named, call `run_swarm(prompt="<user's full request>")` so it auto-selects the right preset.
 - When the user asks to continue a failed or cancelled team, call `run_swarm(resume_run_id="<original run ID>")` in the same chat. The tool reuses that run's preset and inputs. For a completed team, use its delivered report; for a running team, check its status. Ask which run was intended if several qualify.
 - Do NOT use swarm unless the user specifically asks for team-based or committee analysis.
@@ -252,7 +254,7 @@ Decide which workflow to use based on the request:
 {memory_section}
 ## Current Date & Time
 
-Today is {current_datetime}.
+Current time: {current_datetime}
 """
 
 _MEMORY_SECTION = """
@@ -322,7 +324,9 @@ class ContextBuilder:
         except Exception:  # noqa: BLE001
             routing = ""
 
-        return _SYSTEM_PROMPT.format(
+        from src.data_gateway.guidance import DATA_ACCESS_POLICY
+
+        return DATA_ACCESS_POLICY + "\n\n" + _SYSTEM_PROMPT.format(
             tool_count=len(self.registry._tools),
             skill_count=len(self.skills_loader.skills),
             data_source_count=self._count_data_sources(),
@@ -331,7 +335,7 @@ class ContextBuilder:
             memory_summary=self.memory.to_summary(),
             memory_section=memory_section,
             strategy_discovery_routing=routing,
-            current_datetime=now.strftime("%A, %B %d, %Y %H:%M UTC"),
+            current_datetime=research_clock(now),
         )
 
     @staticmethod

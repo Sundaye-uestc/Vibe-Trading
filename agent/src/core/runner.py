@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -425,6 +426,41 @@ def _expand_artifacts_spec(spec: Dict[str, Any] | None) -> Dict[str, Dict[str, A
     return expanded
 
 
+def _run_cancellable(
+    cmd: list[str], options: dict[str, Any], stop: threading.Event,
+) -> subprocess.CompletedProcess[str]:
+    """Poll one isolated process, terminating its group on stop or deadline."""
+    from src.tools.background_tools import _terminate_process_tree
+
+    if stop.is_set():
+        return subprocess.CompletedProcess(cmd, -1, "", "Cancelled before launch")
+    kwargs = dict(options)
+    timeout = kwargs.pop("timeout")
+    if os.name == "nt":
+        kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+    else:
+        kwargs["start_new_session"] = True
+    credentials = _resolve_sandbox_credentials()
+    if credentials is not None:
+        kwargs["user"], kwargs["group"] = credentials
+    # Never retry after launching: even an interrupted run may have written
+    # artifacts. Keep the original sandbox argv, environment and grants.
+    with subprocess.Popen(cmd, **kwargs) as process:
+        deadline = time.monotonic() + timeout if timeout is not None else None
+        while True:
+            remaining = deadline - time.monotonic() if deadline is not None else 0.1
+            if stop.is_set() or remaining <= 0:
+                stdout, stderr = _terminate_process_tree(process)
+                if not stop.is_set():
+                    raise subprocess.TimeoutExpired(cmd, timeout, output=stdout, stderr=stderr)
+                return subprocess.CompletedProcess(cmd, -1, stdout, stderr)
+            try:
+                stdout, stderr = process.communicate(timeout=min(0.1, remaining))
+            except subprocess.TimeoutExpired:
+                continue
+            return subprocess.CompletedProcess(cmd, process.returncode, stdout, stderr)
+
+
 class Runner:
     """Execute entry scripts inside a run directory and collect outputs."""
 
@@ -563,6 +599,7 @@ class Runner:
         *,
         cwd: Path | None = None,
         cli_args: list[str] | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> RunResult:
         """Run entry script and collect logs and artifacts.
 
@@ -571,6 +608,7 @@ class Runner:
             run_dir: Current run directory.
             cwd: Working directory for subprocess (default: entry_script.parent).
             cli_args: Additional CLI arguments appended to subprocess command.
+            cancel_event: Optional host signal to terminate this process tree.
 
         Returns:
             RunResult object with process output and discovered artifacts.
@@ -639,7 +677,10 @@ class Runner:
             errors="ignore",
         )
         try:
-            process = self._run_sandboxed(cmd, run_kwargs)
+            process = (
+                self._run_sandboxed(cmd, run_kwargs) if cancel_event is None
+                else _run_cancellable(cmd, run_kwargs, cancel_event)
+            )
         finally:
             if sandbox_home is not None:
                 shutil.rmtree(sandbox_home, ignore_errors=True)

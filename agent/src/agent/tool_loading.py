@@ -44,6 +44,11 @@ class DeferredToolRegistry(ToolRegistry):
         self.register(self._loader)
         self.reset_exposure()
 
+    @property
+    def background(self):
+        """Follow the host's binding even when it changes after preparation."""
+        return self.source.background
+
     def _source_definitions(self) -> dict[str, dict[str, Any]]:
         # Respect schema customizations/filtering on source registries too.
         # Only schema exposure is deferred, not the source's public contract.

@@ -25,7 +25,6 @@ from src.agent.loop import (
     _archive_backtest_result,
     _llm_timeout_seconds,
     _stall_timeout_seconds,
-    _verification_ledger,
     _cleared_text,
 )
 
@@ -965,3 +964,46 @@ class TestMaxIterationsCeiling:
         )
 
         assert agent.max_iterations == 5
+
+
+@pytest.mark.parametrize("suffix", ["]", ". Transcript: /run/old.jsonl]"])
+def test_handoff_survives_later_context_collapse(suffix):
+    summary = "[Conversation compressed — handoff summary" + suffix + "\n" + "目标" * 3000
+    ordinary = "other old content" * 500
+    messages = [
+        {"role": "system", "content": "system"},
+        {"role": "user", "content": summary},
+        {"role": "assistant", "content": ordinary},
+        *[{"role": "user", "content": "next"} for _ in range(COLLAPSE_PRESERVE_RECENT)],
+    ]
+    _context_collapse(messages)
+    assert messages[1]["content"] == summary
+    assert "collapsed" in messages[2]["content"]
+
+
+def test_repeated_microcompact_sizes_only_replacement_candidates(monkeypatch):
+    monkeypatch.setenv(KEEP_RECENT_ENV, "1")
+    msgs = [{"role": "tool", "content": "result" * 100} for _ in range(8)]
+    measured = []
+    _microcompact(msgs)
+    _microcompact(msgs, target_tokens=30, measure=lambda _: measured.append(1) or 90)
+    assert not measured
+
+
+def test_tail_budget_includes_reasoning_and_non_ascii_text():
+    from src.agent.loop import _tail_cut_index
+
+    for field in ("reasoning_content", "content"):
+        assert _tail_cut_index([{"role": "assistant", field: "中" * 3000}], budget=1000) == 1
+
+
+def test_compaction_pairs_results_within_one_assistant_call_block():
+    call = {"role": "assistant", "tool_calls": [{"id": "same", "function": {"name": "read"}}]}
+    result = {"role": "tool", "tool_call_id": "same", "content": "second observation"}
+    followup = {"role": "user", "content": "additional detail"}
+    messages = [call, dict(call), followup, result, dict(result)]
+    _fix_tool_pairs(messages)
+    assert [msg["role"] for msg in messages] == ["assistant", "tool", "assistant", "tool", "user"]
+    assert "earlier context" in messages[1]["content"]
+    assert messages[3] is result
+    assert messages[4] is followup

@@ -42,6 +42,7 @@ dependencies = [
     "duckdb>=1.2.0",
     "scikit-learn>=1.3.0",
     "joblib>=1.3.0",
+    "exchange-calendars>=4.13.2,<5",
     "tushare>=1.2.89",
     "requests>=2.31.0",
     "beautifulsoup4>=4.11",
@@ -71,6 +72,8 @@ dependencies = [
     "mistune>=3.0.0",
     "nh3>=0.2.18",
     "reportlab>=4.0.0",
+    "arabic-reshaper>=3.0.1",
+    "python-bidi>=0.6.11",
     "pypdf>=5.0.0",
     "weasyprint>=60.0",
     "prompt_toolkit>=3.0.0",
@@ -97,6 +100,14 @@ include = ["src*", "backtest*", "cli*", "evals*"]
 [tool.setuptools.package-data]
 "src" = [
     "agent/*.json",
+    "desk/lead.yaml", "desk/template_labels.yaml",
+    "desk/desk.yaml", "desk/families.yaml", "desk/roles/*.yaml", "desk/templates/*.yaml",
+    "personal/*.yaml", "paper/*.yaml", "memory/*.yaml", "projects/*.yaml",
+    "product/*.json", "data_gateway/*.json", "data_gateway/*.yaml",
+    "factors/*.json", "factors/universes/*.json", "factors/universes/*.yaml",
+    "notifications/*.yaml",
+    "trading/*.json",
+    "skills/**/LICENSE",
     "tools/paper_trade/*.json",
     "tools/paper_trade/*.md",
     "channels/fonts/*.ttf",
@@ -114,7 +125,9 @@ include = ["src*", "backtest*", "cli*", "evals*"]
     "shadow_account/templates/*.css",
 ]
 "evals.harness" = ["README.md", "cases/**/*.json"]
+"evals.desk_ab" = ["*.yaml", "*.md"]
 "backtest" = ["*.py"]
+"backtest.loaders" = ["sec_filer_lineage.json"]
 "src.factors" = ["zoo/**/*.yaml", "zoo/**/*.md", "zoo/**/NOTICE"]
 
 [project.optional-dependencies]

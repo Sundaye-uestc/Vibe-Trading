@@ -22,7 +22,9 @@ from __future__ import annotations
 import os
 from enum import Enum
 
-from typing import Annotated, Any, Literal
+import types
+from typing import Annotated, Any, Literal, Union, get_args, get_origin
+from src.config.limits import MAX_WAIT_SECONDS
 
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, model_validator
 
@@ -88,6 +90,28 @@ ContextTokenLimit = Annotated[int, BeforeValidator(_reject_boolean_context_limit
 # ---------------------------------------------------------------------------
 
 
+def _numeric_type(annotation: Any) -> Any:
+    """Return ``int``/``float`` for that type or an ``Optional`` of it, else ``None``.
+
+    Handles both ``typing.Optional[int]`` and the ``int | None`` spelling,
+    which produce different ``get_origin`` results (``typing.Union`` vs.
+    ``types.UnionType``).
+
+    Args:
+        annotation: The field annotation resolved by Pydantic.
+
+    Returns:
+        Its numeric type, or ``None`` for annotations needing normal validation.
+    """
+    if annotation is int or annotation is float:
+        return annotation
+    if get_origin(annotation) in (Union, types.UnionType):
+        args = [a for a in get_args(annotation) if a is not type(None)]
+        if len(args) == 1 and args[0] in (int, float):
+            return args[0]
+    return None
+
+
 class _EnvBase(BaseModel):
     """Base for environment-variable-backed config sub-models.
 
@@ -146,6 +170,23 @@ class LLMConfig(_EnvBase):
     ``src/providers/openai_codex.py``, ``src/preflight.py``.
     """
 
+    langchain_max_tokens: int | None = Field(
+        alias="LANGCHAIN_MAX_TOKENS", default=None, gt=0
+    )
+    claude_cli_path: str = Field(alias="CLAUDE_CLI_PATH", default="")
+    vibe_trading_deny_tool_prefixes: str | None = Field(
+        alias="VIBE_TRADING_DENY_TOOL_PREFIXES", default=None
+    )
+    vibe_trading_bash_policy: str | None = Field(
+        alias="VIBE_TRADING_BASH_POLICY", default=None
+    )
+    claude_cli_deny_tool_prefixes: str = Field(
+        alias="CLAUDE_CLI_DENY_TOOL_PREFIXES", default="trading_,etoro_"
+    )
+    claude_cli_bash_policy: str = Field(
+        alias="CLAUDE_CLI_BASH_POLICY", default="python-only"
+    )
+
     langchain_provider: str = Field(alias="LANGCHAIN_PROVIDER", default="openai")
     langchain_model_name: str = Field(alias="LANGCHAIN_MODEL_NAME", default="")
     langchain_temperature: float = Field(alias="LANGCHAIN_TEMPERATURE", default=0.0)
@@ -187,6 +228,28 @@ class DataConfig(_EnvBase):
     Sources: ``backtest/loaders/*.py``, ``src/tools/web_search_tool.py``,
     ``src/tools/iwencai_tool.py``, ``src/tools/fred_macro_tool.py``.
     """
+
+    gildata_features: str = Field(alias="VIBE_TRADING_GILDATA_FEATURES", default="")
+    gildata_token: str = Field(alias="GILDATA_TOKEN", default="", repr=False, exclude=True)
+    gildata_base_url: str = Field(
+        alias="GILDATA_BASE_URL",
+        default="https://api.gildata.com/mcp-servers/aidata-assistant-srv-rawapi",
+    )
+    gildata_srv_tool_url: str = Field(alias="GILDATA_SRV_TOOL_URL", default="")
+    vibe_br_data_db: str = Field(alias="VIBE_BR_DATA_DB", default="")
+    vibe_br_cotahist_start_year: int = Field(alias="VIBE_BR_COTAHIST_START_YEAR", default=2015)
+    vibe_br_cvm_start_year: int = Field(alias="VIBE_BR_CVM_START_YEAR", default=2022)
+    vibe_br_sync_time: str = Field(alias="VIBE_BR_SYNC_TIME", default="21:30")
+    vibe_br_sync_enabled: EnvBool = Field(
+        default=False, alias="VIBE_BR_SYNC_ENABLED",
+        description="Enable the daily br-data sync system job",
+    )
+    market_data_order_jp_equity: str = Field(alias="MARKET_DATA_ORDER_JP_EQUITY", default="")
+    market_data_order_ar_equity: str = Field(alias="MARKET_DATA_ORDER_AR_EQUITY", default="")
+    market_data_order_br_equity: str = Field(alias="MARKET_DATA_ORDER_BR_EQUITY", default="")
+    market_data_order_uk_equity: str = Field(alias="MARKET_DATA_ORDER_UK_EQUITY", default="")
+    market_data_order_taiwan_equity: str = Field(alias="MARKET_DATA_ORDER_TAIWAN_EQUITY", default="")
+    market_data_order_europe_equity: str = Field(alias="MARKET_DATA_ORDER_EUROPE_EQUITY", default="")
 
     tushare_token: str = Field(alias="TUSHARE_TOKEN", default="")
     hithink_finance_api_key: str = Field(alias="HITHINK_FINANCE_API_KEY", default="", repr=False, exclude=True)
@@ -312,6 +375,26 @@ class APIConfig(_EnvBase):
     ``mcp_server.py``, ``src/tools/path_utils.py``.
     """
 
+    vibe_trading_sandbox_enabled: EnvBool = Field(
+        alias="VIBE_TRADING_SANDBOX_ENABLED", default=False,
+    )
+    vibe_trading_sandbox_network: EnvBool = Field(
+        alias="VIBE_TRADING_SANDBOX_NETWORK", default=False,
+    )
+    vibe_trading_sandbox_backend: str = Field(
+        alias="VIBE_TRADING_SANDBOX_BACKEND", default="",
+    )
+    vibe_trading_swarm_shell_sandbox: Annotated[
+        Literal["auto", "required", "off"],
+        BeforeValidator(lambda value: value.strip().lower() if isinstance(value, str) else value),
+    ] = Field(alias="VIBE_TRADING_SWARM_SHELL_SANDBOX", default="auto")
+    vibe_trading_hook_timeout_seconds: float = Field(
+        alias="VIBE_TRADING_HOOK_TIMEOUT_SECONDS", allow_inf_nan=False, le=MAX_WAIT_SECONDS, default=10.0, gt=0,
+    )
+    vibe_trading_hooks_file: str = Field(
+        alias="VIBE_TRADING_HOOKS_FILE", default="",
+    )
+
     api_auth_key: str = Field(alias="API_AUTH_KEY", default="")
     vibe_trading_api_key: str = Field(alias="VIBE_TRADING_API_KEY", default="")
     cors_origins: str = Field(alias="CORS_ORIGINS", default="")
@@ -369,6 +452,10 @@ class SwarmConfig(_EnvBase):
     ``src/swarm/runtime.py``, ``src/swarm/grounding.py``.
     """
 
+    swarm_handoff_max_file_bytes: int = Field(
+        alias="SWARM_HANDOFF_MAX_FILE_BYTES", default=64 * 1024 * 1024, ge=0
+    )
+
     swarm_worker_timeout: int = Field(alias="SWARM_WORKER_TIMEOUT", default=300)
     swarm_worker_max_iter: int = Field(alias="SWARM_WORKER_MAX_ITER", default=50)
     swarm_max_workers: int = Field(alias="SWARM_MAX_WORKERS", default=4)
@@ -415,10 +502,44 @@ class AgentTuningConfig(_EnvBase):
     ``src/tools/web_search_tool.py``, ``api_server.py``.
     """
 
+    vibe_trading_agent_max_iterations: int = Field(
+        alias="VIBE_TRADING_AGENT_MAX_ITERATIONS", default=50, ge=1,
+    )
+    subagent_max_iter: int = Field(alias="SUBAGENT_MAX_ITER", default=50, ge=1)
+    subagent_timeout: float = Field(alias="SUBAGENT_TIMEOUT", default=300.0, ge=0)
+    vibe_trading_instructions_max_bytes: int = Field(
+        alias="VIBE_TRADING_INSTRUCTIONS_MAX_BYTES", default=32_768, gt=0,
+    )
+    vibe_trading_research_mcp_tools: str = Field(
+        alias="VIBE_TRADING_RESEARCH_MCP_TOOLS", default="",
+    )
+    vibe_trading_managed_worker: EnvBool = Field(
+        alias="VIBE_TRADING_MANAGED_WORKER", default=False,
+    )
+    vibe_trading_mid_turn_nudge_rounds: int = Field(
+        alias="VIBE_TRADING_MID_TURN_NUDGE_ROUNDS", default=0, ge=0,
+    )
+    vibe_trading_wrap_up_nudge_remaining: int = Field(
+        alias="VIBE_TRADING_WRAP_UP_NUDGE_REMAINING", default=0, ge=0,
+    )
+    vibe_trading_paper_auto_settle: EnvBool = Field(
+        alias="VIBE_TRADING_PAPER_AUTO_SETTLE", default=False,
+    )
+    vibe_trading_research_concurrency: int = Field(
+        alias="VIBE_TRADING_RESEARCH_CONCURRENCY", default=2, ge=1,
+    )
+    vibe_trading_research_grace_ms: int = Field(
+        alias="VIBE_TRADING_RESEARCH_GRACE_MS", default=3600000, ge=0,
+    )
+    vibe_trading_research_timeout_ms: int = Field(
+        alias="VIBE_TRADING_RESEARCH_TIMEOUT_MS", default=86400000, ge=1,
+    )
+
     token_threshold: int = Field(alias="TOKEN_THRESHOLD", default=40000)
     vibe_trading_tool_loading: Literal["lazy", "eager"] = Field(
         alias="VIBE_TRADING_TOOL_LOADING", default="lazy",
     )
+    vibe_trading_user_timezone: str = Field(alias="VIBE_TRADING_USER_TIMEZONE", default="")
     vibe_trading_context_window: ContextTokenLimit | None = Field(
         alias="VIBE_TRADING_CONTEXT_WINDOW", default=None, gt=0,
     )
@@ -426,6 +547,11 @@ class AgentTuningConfig(_EnvBase):
     vibe_trading_context_max_tokens: ContextTokenLimit = Field(
         alias="VIBE_TRADING_CONTEXT_MAX_TOKENS", default=200_000, gt=0,
     )
+    vibe_trading_background_after_seconds: float = Field(
+        alias="VIBE_TRADING_BACKGROUND_AFTER_SECONDS", default=5, ge=0, allow_inf_nan=False,
+    )
+    vibe_trading_background_limit: int = Field(alias="VIBE_TRADING_BACKGROUND_LIMIT", default=4, ge=1, le=32)
+    vibe_trading_background_wake: bool = Field(alias="VIBE_TRADING_BACKGROUND_WAKE", default=True)
     vt_heartbeat_interval_s: float = Field(alias="VT_HEARTBEAT_INTERVAL_S", default=3.0)
     vt_reasoning_delta_min_interval_s: float = Field(
         alias="VT_REASONING_DELTA_MIN_INTERVAL_S", default=1.0,
@@ -505,6 +631,10 @@ class PathConfig(_EnvBase):
     Sources: ``src/hypotheses/registry.py``, ``src/goal/store.py``,
     ``src/config/loader.py``.
     """
+
+    vibe_trading_research_artifact_db_path: str = Field(
+        alias="VIBE_TRADING_RESEARCH_ARTIFACT_DB_PATH", default="",
+    )
 
     vibe_trading_hypotheses_path: str = Field(alias="VIBE_TRADING_HYPOTHESES_PATH", default="")
     vibe_trading_goal_db_path: str = Field(alias="VIBE_TRADING_GOAL_DB_PATH", default="")

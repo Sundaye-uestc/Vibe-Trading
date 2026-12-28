@@ -33,6 +33,7 @@ from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 from src.market_data import FIAT_CODES, canonical_fx_pair
 from src.instrument_query import TREASURY_TENORS as _TREASURY_TENORS, exact_candidate_match, matches_instrument_kind, qualified_symbol
+from src.market_observations import observed_rows, receipt_bars
 from src.agent.daily_move import named_indices, render_daily_moves, requested_daily_move
 from src.agent.deal_terms import reported_deal_prices, separate_deal_prices
 from src.agent.team_excerpt import team_decision_excerpt
@@ -1875,6 +1876,7 @@ class GroundingLedger:
         """
         self.run_dir = Path(run_dir)
         self.user_message = user_message
+        self._contextual_identity_constraints = contextual_identity_constraints
         self._pages = RequestedPages(user_message)
         self._request_time = datetime.now(timezone.utc)
         self._daily_bar_calls: set[str] = set()
@@ -1912,6 +1914,47 @@ class GroundingLedger:
 
         self._seed_symbols(user_message, source="user_message")
         self.persist()
+
+    def add_user_input(self, text: str, history: Sequence[Mapping[str, Any]]) -> None:
+        """Apply a delivered correction without converting chat text into market evidence."""
+        self.resolution_context = ResolutionContext.from_messages(
+            text, history, enabled=self._contextual_identity_constraints,
+        )
+        self.user_message += "\n" + text
+        self._pages.add_request(text)
+        if _ACTIONABLE_MARKET_RE.search(text):
+            self._identity_required = self._buffer_output = True
+        self._session_symbols.update(_scan_symbols(text))
+        self._seed_symbols(text, source="user_message")
+        self.persist()
+
+    def ingest_background_observations(self, observations: Sequence[Any]) -> bool:
+        """Record host-delivered results without authorizing new instruments."""
+        from src.agent.recovery_evidence import PriorToolObservation
+
+        has_results = False
+        for item in observations:
+            if (not isinstance(item, PriorToolObservation) or not isinstance(item.result, str)
+                    or not item.result.strip() or item.tool in {_RESOLVER_TOOL, "run_swarm"}):
+                continue
+            # Even a result outside today's symbol scope is real background
+            # work, but only a matching one can support a quantitative claim.
+            has_results = True
+            if item.success:
+                allowed = self.authorized_symbols
+                requested = self._extract_symbol_arguments(item.arguments)
+                if any(not self._match_authorized_symbol(symbol, allowed) for symbol in requested):
+                    continue
+                if item.tool == "get_market_data":
+                    payload = receipt_bars(_json_object(item.result) or {}, item.arguments.get("codes"))
+                    symbols = {_normalize_symbol(key) for key in payload if not key.startswith("_")}
+                    if not symbols or not symbols.issubset(allowed.intersection(requested)):
+                        continue
+            self.ingest_tool_result(
+                tool_name=item.tool, arguments=item.arguments, result=item.result,
+                call_id=item.call_id, success=item.success, background=True,
+            )
+        return has_results
 
     def restore_prior_observations(self, observations: Sequence[Any]) -> tuple[Any, ...]:
         """Replay a server-only side channel for the explicitly same instrument.
@@ -2018,6 +2061,7 @@ class GroundingLedger:
                 continue
             payload = _json_object(item.result)
             if item.tool == "get_market_data" and payload is not None:
+                payload = receipt_bars(payload, item.arguments.get("codes"))
                 scoped_payload = {
                     key: value for key, value in payload.items()
                     if not str(key).startswith("_") and _normalize_symbol(key) in symbols
@@ -2347,6 +2391,7 @@ class GroundingLedger:
         result: str,
         call_id: str,
         success: bool,
+        background: bool = False,
     ) -> None:
         """Consume the full untruncated tool result and persist its evidence.
 
@@ -2356,6 +2401,7 @@ class GroundingLedger:
             result: Full raw result, before model-context truncation.
             call_id: Provider tool-call identity.
             success: Result-envelope success classification.
+            background: Detached results cannot add new instrument permissions.
         """
         payload = _json_object(result)
         if tool_name == "read_url":
@@ -2392,10 +2438,12 @@ class GroundingLedger:
 
         # A team's report and task summaries are model prose; even mentioning
         # a ticker in that prose cannot grant the parent new symbol authority.
-        if tool_name != "run_swarm" and not (tool_name == _RESOLVER_TOOL and payload and payload.get("_require_exact_identity")):
+        if not background and tool_name != "run_swarm" and not (
+            tool_name == _RESOLVER_TOOL and payload and payload.get("_require_exact_identity")
+        ):
             self._track_session_symbols(arguments, result)
         if tool_name in _ANALYSIS_TOOLS:
-            self._ingest_analysis_result(tool_name, arguments, payload, call_id)
+            self._ingest_analysis_result(tool_name, arguments, payload, call_id, background=background)
         if tool_name == _RESOLVER_TOOL:
             self._ingest_resolution(arguments, payload, call_id)
             self._apply_pending_team_quotes()
@@ -2557,6 +2605,8 @@ class GroundingLedger:
         arguments: Mapping[str, Any],
         payload: dict[str, Any] | None,
         call_id: str,
+        *,
+        background: bool = False,
     ) -> None:
         """Record metric numbers a completed analysis result actually produced.
 
@@ -2572,7 +2622,14 @@ class GroundingLedger:
                 "exit_code"
             ) not in (0, "0"):
                 return
-            recorded = self._record_backtest_metrics(arguments, payload, call_id)
+            if background:
+                # A detached run has its own workspace. Read the host's
+                # structured run card, never similarly named local files.
+                summary = payload.get("summary")
+                metrics = summary.get("metrics") if isinstance(summary, dict) else None
+                recorded = self._record_leaf_metrics(metrics, call_id, tool_name, "summary.metrics")
+            else:
+                recorded = self._record_backtest_metrics(arguments, payload, call_id)
         elif tool_name == "factor_analysis":
             if str(payload.get("status") or "").casefold() != "ok":
                 return
@@ -3789,6 +3846,7 @@ class GroundingLedger:
         if payload is None:
             self._record_tool_failure("get_market_data", call_id, "malformed JSON result")
             return
+        payload = receipt_bars(payload, arguments.get("codes"))
         requested_source = str(arguments.get("source") or "auto")
         if str(arguments.get("interval", "1D")).strip().upper() == "1D":
             self._daily_bar_calls.add(call_id)
@@ -3798,7 +3856,7 @@ class GroundingLedger:
             if str(raw_symbol).startswith("_"):
                 continue
             symbol = _normalize_symbol(raw_symbol)
-            rows = raw_rows.get("data") if isinstance(raw_rows, dict) else raw_rows
+            rows = observed_rows(raw_rows)
             if not isinstance(rows, list):
                 continue
             symbol_provenance = provenance.get(raw_symbol)

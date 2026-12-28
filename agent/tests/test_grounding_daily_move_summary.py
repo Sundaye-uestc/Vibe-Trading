@@ -151,3 +151,17 @@ def test_requires_verified_pair_in_requested_session(tmp_path, change):
     ingest(book, rows, interval={"wrong_interval": "5m", "weekly": "1W"}.get(change, "1D"),
            symbol="^GSPC" if change == "unhandled" else "^IXIC", success=change != "failed")
     assert not book.daily_move_summary()
+
+
+def test_yesterday_resolves_on_reader_clock_without_shifting_exchange_dates(tmp_path, monkeypatch):
+    from src.config.accessor import get_env_config
+
+    tuning = get_env_config().agent_tuning
+    monkeypatch.setattr(tuning, "vibe_trading_user_timezone", "Asia/Shanghai")
+    book = ledger(tmp_path, "昨天 600123.SH 涨了多少？")
+    # It is already Tuesday in Shanghai, still Monday in UTC.
+    book._request_time = datetime(2026, 11, 23, 17, tzinfo=timezone.utc)
+    ingest(book, [FRIDAY, MONDAY], symbol="600123.SH")
+    assert "2026-11-23" in book.daily_move_summary()
+    monkeypatch.setattr(tuning, "vibe_trading_user_timezone", "UTC")
+    assert not book.daily_move_summary()

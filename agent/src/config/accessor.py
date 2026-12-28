@@ -17,13 +17,14 @@ from __future__ import annotations
 
 import os
 import threading
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, overload
 
 if TYPE_CHECKING:
     from src.config.env_schema import EnvConfig
 
 __all__ = [
     "get_env_config",
+    "env_config_generation",
     "reset_env_config",
     "_parse_bool",
     "get_env_or",
@@ -35,6 +36,7 @@ __all__ = [
 # ---------------------------------------------------------------------------
 
 _instance: EnvConfig | None = None
+_generation = 0
 _lock = threading.Lock()
 
 # ---------------------------------------------------------------------------
@@ -76,6 +78,12 @@ def get_env_config() -> EnvConfig:
     return _instance
 
 
+def env_config_generation() -> int:
+    """Return a process-local reset counter without loading any settings."""
+    with _lock:
+        return _generation
+
+
 def reset_env_config() -> None:
     """Clear the cached :class:`EnvConfig` singleton.
 
@@ -87,9 +95,10 @@ def reset_env_config() -> None:
     Typical caller: ``settings_routes.py`` after writing new values to
     ``agent/.env`` and patching ``os.environ``.
     """
-    global _instance  # noqa: PLW0603
+    global _instance, _generation  # noqa: PLW0603
     with _lock:
         _instance = None
+        _generation += 1
 
 
 def _parse_bool(value: str | None) -> bool:
@@ -138,11 +147,26 @@ def get_env_or(primary: str, fallback: str, default: str = "") -> str:
     return default
 
 
-def get_env_value(name: str, default: str = "") -> str:
+@overload
+def get_env_value(name: str, default: str = "") -> str: ...
+
+
+@overload
+def get_env_value(name: str, default: None) -> str | None: ...
+
+
+def get_env_value(name: str, default: str | None = "") -> str | None:
     """Read a dynamically named environment value through the config layer.
 
     Most application settings should use typed :class:`EnvConfig` fields.
     This narrow accessor exists for data-driven registries whose environment
     aliases are loaded at runtime, such as provider credential metadata.
+
+    Args:
+        name: Environment variable to read without caching or coercion.
+        default: Value returned only when the variable is absent.
+
+    Returns:
+        The exact environment value, including an empty string, or the default.
     """
     return os.getenv(name, default)

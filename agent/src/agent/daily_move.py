@@ -9,6 +9,7 @@ from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Sequence
 from zoneinfo import ZoneInfo
 
+from src.agent.clock import user_time
 from src.us_indices import US_INDEX_NAMES
 
 if TYPE_CHECKING:
@@ -33,7 +34,7 @@ _FUTURES_ZONES = {
 
 
 def _session_window(symbol: str, identity: IdentityRecord, as_of: datetime) -> tuple[str, str, bool] | None:
-    target = as_of.astimezone(timezone.utc).date() - timedelta(days=1)
+    target = as_of.date() - timedelta(days=1)
     kind = identity.instrument_type
     listing_zone = _LISTING_ZONES.get(symbol.rsplit(".", 1)[1]) if "." in symbol else None
     if symbol in US_INDEX_NAMES:
@@ -92,6 +93,7 @@ def render_daily_moves(question: str, as_of: datetime, records: Sequence[Evidenc
     """
     if not daily_calls or not requested:
         return ""
+    as_of = user_time(as_of)
     windows = {symbol: window for symbol, identity in identities.items()
                if (window := _session_window(symbol, identity, as_of)) is not None}
     groups = defaultdict(lambda: defaultdict(list))

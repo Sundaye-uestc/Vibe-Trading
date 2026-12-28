@@ -298,6 +298,11 @@ def _fetch_leg(
     for symbol in symbols:
         if production_market is not None:
             caliber = frame_caliber(served.get(symbol), loader.name, production_market, symbol)
+            # The original account service requires affirmative raw
+            # endpoint evidence from Tencent, including HK. Its registry
+            # default describes research reads, not this settlement receipt.
+            if loader.name == "tencent" and getattr(served.get(symbol), "attrs", {}).get("adjustment") != "raw":
+                caliber = "unverified"
             if caliber != "raw":
                 warnings.append(
                     f"paper matching requires raw prices for {symbol}; "

@@ -31,10 +31,16 @@ class RequestedPages:
     """A failed extra source must not make the requested article appear inaccessible."""
 
     def __init__(self, prompt: str):
-        self._requested = {_key(match[0]) for match in _URL.finditer(prompt)}
+        self._requested: set[str] = set()
         self._read: set[str] = set()
         self._failed: dict[str, str] = {}
-        self._zh = bool(re.search(r"[\u3400-\u9fff]", prompt))
+        self._zh = False
+        self.add_request(prompt)
+
+    def add_request(self, prompt: str) -> None:
+        """Track additional user links without clearing prior access failures."""
+        self._requested.update(_key(match[0]) for match in _URL.finditer(prompt))
+        self._zh = self._zh or bool(re.search(r"[\u3400-\u9fff]", prompt))
 
     def record(self, url: str, payload: dict, success: bool) -> None:
         key = _key(url)

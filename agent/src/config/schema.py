@@ -349,6 +349,7 @@ class MCPOAuthConfig(ConfigBase):
 class MCPServerConfig(ConfigBase):
     """Single external MCP server definition."""
 
+    readonly_tools: list[str] = Field(default_factory=list)
     type: Literal["stdio", "sse", "streamableHttp"] | None = None
     command: str = ""
     args: list[str] = Field(default_factory=list)
@@ -414,6 +415,7 @@ class MCPServerConfig(ConfigBase):
 class MCPServerConfigOverride(ConfigBase):
     """Partial MCP server override used for runtime config layering."""
 
+    readonly_tools: list[str] | None = None
     type: Literal["stdio", "sse", "streamableHttp"] | None = None
     command: str | None = None
     args: list[str] | None = None
@@ -433,6 +435,7 @@ class DeliveryTargetConfig(ConfigBase):
     channel: str = Field(min_length=1, max_length=64)
     target: str = Field(min_length=1, max_length=512)
     enabled: bool = True
+    send_only: bool = False
 
 
 class ChannelsConfig(ConfigBase):

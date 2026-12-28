@@ -205,3 +205,10 @@ def test_new_environment_controls_and_defaults(monkeypatch):
 def test_bad_context_configuration_is_rejected(values):
     with pytest.raises(ValidationError):
         AgentTuningConfig(**values)
+
+
+def test_gemini_overflow_uses_actual_limit_and_accepts_normalized_model():
+    message = "Input token count (140000) exceeds the maximum number of tokens allowed (131072)."
+    assert is_context_overflow(message)
+    assert parse_context_limit(message) == 131072
+    assert resolve_window("deepseek", "deepseek_v4_1_flash")[0] == 1_048_576

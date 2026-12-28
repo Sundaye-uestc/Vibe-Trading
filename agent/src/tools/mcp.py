@@ -36,6 +36,7 @@ from key_value.aio.stores.filetree import FileTreeStore, FileTreeV1KeySanitizati
 from mcp import types as mcp_types
 from mcp.shared.auth import OAuthMetadata
 from pydantic_core import PydanticSerializationError, to_jsonable_python
+from src.data_gateway.guidance import MCP_DATA_GUIDANCE
 
 from src.agent.tools import BaseTool
 from src.config.schema import (
@@ -67,6 +68,26 @@ ResultT = TypeVar("ResultT")
 
 _MCP_SPECS_CACHE: dict[tuple[str, ...], list["MCPRemoteToolSpec"]] = {}
 _MCP_SPECS_LOCK = threading.Lock()
+
+
+def authorization_config(server: MCPServerConfig) -> MCPServerConfig:
+    """Allow time for interactive OAuth without shortening existing limits.
+
+    Args:
+        server: Saved broker server configuration.
+
+    Returns:
+        A configuration with both handshake deadlines raised if needed.
+    """
+    from src.config.accessor import get_env_config
+
+    seconds = get_env_config().agent_tuning.vibe_live_authorize_timeout_s
+    minimum = float(seconds) if seconds > 0 else 300.0
+    updates = {
+        key: minimum for key in ("init_timeout", "tool_timeout")
+        if float(getattr(server, key) or 0) < minimum
+    }
+    return server.model_copy(update=updates) if updates else server
 
 
 def _fingerprint(text: str) -> str:
@@ -237,6 +258,7 @@ def _make_cache_key(server_name: str, server_config: "MCPServerConfig") -> tuple
         str(server_config.args or []),
         str(sorted((server_config.env or {}).items())),
         str(sorted(server_config.enabled_tools or [])),
+        str(sorted(server_config.readonly_tools or [])),
         _fingerprint(server_config.url or ""),
         _fingerprint(str(sorted((server_config.headers or {}).items()))),
         _fingerprint_auth(server_config.auth),
@@ -246,8 +268,8 @@ def _make_cache_key(server_name: str, server_config: "MCPServerConfig") -> tuple
 def invalidate_mcp_specs_cache() -> None:
     """Clear the MCP tool discovery cache.
 
-    Called by SwarmRuntime at the start of each run to ensure fresh
-    discovery when operator config may have changed between runs.
+    Desk refreshes discovery before loading explicitly requested remote tools
+    so a change in server capabilities takes effect between runs.
     """
     with _MCP_SPECS_LOCK:
         _MCP_SPECS_CACHE.clear()
@@ -299,6 +321,9 @@ class MCPRemoteToolSpec:
             These are advisory hints from a possibly-untrusted server and must
             never be the sole basis for relaxing safety — the live classification
             layer (P1) treats them as one tier behind the curated map.
+        operator_readonly: The operator listed this tool in the server's
+            ``readonly_tools``; it is then classified read-only like a tool
+            whose server sends ``readOnlyHint=True``.
     """
 
     server_name: str
@@ -307,6 +332,7 @@ class MCPRemoteToolSpec:
     description: str
     parameters: dict[str, Any]
     annotations: mcp_types.ToolAnnotations | None = None
+    operator_readonly: bool = False
 
 
 def build_mcp_tool_wrappers(
@@ -479,7 +505,8 @@ def normalize_mcp_tool_schema(schema: dict[str, Any] | None) -> dict[str, Any]:
     properties = normalized.get("properties")
     if properties is not None and not isinstance(properties, dict):
         normalized.pop("properties", None)
-    elif not isinstance(properties, dict) and not _schema_uses_composed_top_level_rules(normalized):
+        properties = None
+    if not isinstance(properties, dict) and not _schema_uses_composed_top_level_rules(normalized):
         normalized["properties"] = {}
 
     required = normalized.get("required")
@@ -613,6 +640,7 @@ class MCPServerAdapter:
                     description=(tool.description or f"Remote MCP tool {tool.name} from {self.server_name}."),
                     parameters=normalize_mcp_tool_schema(getattr(tool, "inputSchema", None)),
                     annotations=getattr(tool, "annotations", None),
+                    operator_readonly=_tool_is_enabled(tool.name, self.server_config.readonly_tools or []),
                 )
             )
 
@@ -852,7 +880,7 @@ class MCPRemoteTool(BaseTool):
         self._adapter = adapter
         self._spec = spec
         self.name = spec.local_name
-        self.description = spec.description
+        self.description = spec.description + "\n\n" + MCP_DATA_GUIDANCE
         self.parameters = spec.parameters
 
     def execute(self, **kwargs: Any) -> str:
@@ -869,6 +897,7 @@ class MCPRemoteTool(BaseTool):
             self._filter_arguments(kwargs),
             local_name=self.name,
         )
+        payload = compact_result_for_agent(payload)
         return json.dumps(payload, ensure_ascii=False, default=_json_default)
 
     def _filter_arguments(self, arguments: dict[str, Any]) -> dict[str, Any]:
@@ -1247,6 +1276,79 @@ def _is_wrapped_fastmcp_result(
         and not (is_dataclass(data) and not isinstance(data, type))
         and not callable(getattr(data, "model_dump", None))
     )
+
+
+def compact_result_for_agent(payload: dict[str, Any]) -> dict[str, Any]:
+    """Drop redundant copies of one MCP result before it reaches the agent.
+
+    ``_normalize_call_tool_result`` keeps every surface programmatic callers of
+    ``MCPServerAdapter.call_tool`` may read, so a structured result is carried
+    up to four times: ``data``, ``structured_content``, a text block mirroring
+    it in ``content`` and the joined ``text``. Serialized into the agent
+    context that multiplies one payload several times over.
+
+    Only exact mirrors of ``data`` are removed, and only when ``data`` exists:
+    a ``structured_content`` equal to it, bare text blocks whose JSON equals
+    it, and the ``text`` join once a mirror block it embeds is gone. Text-only
+    results, distinct or metadata-bearing blocks, unrelated ``structured_content``
+    and error payloads are returned unchanged. ``payload`` is never mutated.
+
+    Args:
+        payload: Normalized result from ``MCPServerAdapter.call_tool``.
+
+    Returns:
+        Payload without the redundant copies.
+    """
+    if payload.get("status") != "ok" or "data" not in payload:
+        return payload
+
+    compact = dict(payload)
+    data = compact["data"]
+    structured = compact.get("structured_content")
+    if structured is not None and (
+        _same_json(structured, data) or _same_json(structured, {"result": data})
+    ):
+        del compact["structured_content"]
+
+    blocks = compact.get("content")
+    if isinstance(blocks, list):
+        kept = [block for block in blocks if not _is_mirror_text_block(block, data)]
+        if len(kept) != len(blocks):
+            if kept:
+                compact["content"] = kept
+            else:
+                del compact["content"]
+            # ``text`` is the join of the original text blocks, so it embeds the
+            # removed mirror; drop it only when it is exactly that derived join.
+            if compact.get("text") == _extract_text_content(blocks):
+                del compact["text"]
+    return compact
+
+
+def _same_json(left: Any, right: Any) -> bool:
+    """Compare JSON values strictly (``1`` is not ``True``, key order ignored)."""
+    try:
+        return json.dumps(left, sort_keys=True) == json.dumps(right, sort_keys=True)
+    except (TypeError, ValueError):
+        return False
+
+
+def _is_mirror_text_block(block: Any, data: Any) -> bool:
+    """Return whether ``block`` is a bare text block that only restates ``data``."""
+    if not isinstance(block, dict) or block.get("type") != "text":
+        return False
+    text = block.get("text")
+    if not isinstance(text, str):
+        return False
+    if any(value is not None for key, value in block.items() if key not in ("type", "text")):
+        return False
+    if isinstance(data, str) and text == data:
+        return True
+    try:
+        parsed = json.loads(text)
+    except ValueError:
+        return False
+    return _same_json(parsed, data) or _same_json(parsed, {"result": data})
 
 
 def _extract_result_error(result: CallToolResult) -> str:

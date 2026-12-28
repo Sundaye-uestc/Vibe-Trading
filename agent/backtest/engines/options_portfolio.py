@@ -21,6 +21,8 @@ the per-leg vol every pricing site must agree on.
 import json
 import math
 import sys
+from copy import deepcopy
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -28,7 +30,11 @@ import numpy as np
 import pandas as pd
 
 from backtest.engines.base import evaluation_start_index
+from backtest.loaders.base import is_intraday_interval
+from backtest.metric_keys import validate_metric_keys
 from backtest.metrics import effective_bars_per_year, period_returns
+from backtest.signal_timing import verified_signals
+from src.quantlib.option_margin import Exposure, PortfolioMargin, stress_margin
 from src.quantlib.options import bs_greeks, bs_price, normalise_option_type
 
 
@@ -36,7 +42,10 @@ from src.quantlib.options import bs_greeks, bs_price, normalise_option_type
 
 
 def historical_volatility(
-    close: pd.Series, window: int = 30, default_iv: float = 0.3
+    close: pd.Series,
+    window: int = 30,
+    default_iv: float = 0.3,
+    bars_per_year: int | None = 252,
 ) -> pd.Series:
     """Calculate annualised historical volatility from a close price series.
 
@@ -47,12 +56,25 @@ def historical_volatility(
             (the leading warm-up and NaN gaps). Backfilling the first computed
             window here would price bars before it with information from the
             window's own end (#1293).
+        bars_per_year: Known annual bar count, or ``None`` for a cross-market
+            run. With ``None``, estimate each bar's cadence from return
+            intervals observed up to that bar, using elapsed seconds so
+            intraday bars retain their frequency. Future timestamps must not
+            affect historical prices; end-of-run metric annualisation is a
+            separate calculation.
 
     Returns:
         Annualised historical volatility Series.
     """
+    if bars_per_year is None:
+        # An expanding mean of elapsed return intervals is causal, including
+        # weekends and market closures already observed. Count intervals, not
+        # prices: n prices contain n - 1 returns. Preserve fractional days.
+        spacing = pd.Series(close.index, index=close.index).diff().dt.total_seconds()
+        mean_spacing = spacing.expanding().mean()
+        bars_per_year = pd.Timedelta(days=365.25).total_seconds() / mean_spacing.where(mean_spacing > 0)
     log_ret = np.log(close / close.shift(1))
-    hv = log_ret.rolling(window=window).std() * np.sqrt(252)
+    hv = log_ret.rolling(window=window).std() * np.sqrt(bars_per_year)
     return hv.fillna(default_iv)
 
 
@@ -110,6 +132,24 @@ def leg_iv(S: float, K: float, base_iv: float, skew: float, curvature: float) ->
 # --- Option positions ---
 
 
+def _time_until_expiry(
+    expiry: pd.Timestamp, current_date: pd.Timestamp, calendar_tz: Any = None,
+) -> pd.Timedelta:
+    """Use local calendar time for unzoned expiries, instants for zoned ones.
+
+    An unzoned bar time is local calendar time: against a zoned expiry it is
+    placed in ``calendar_tz`` (or the expiry's own zone when none is given).
+    """
+    current_date = pd.Timestamp(current_date)
+    if expiry.tz is None:
+        if calendar_tz is not None and current_date.tz is not None:
+            current_date = current_date.tz_convert(calendar_tz)
+        current_date = current_date.tz_localize(None)
+    elif current_date.tz is None:
+        current_date = current_date.tz_localize(calendar_tz if calendar_tz is not None else expiry.tz)
+    return expiry - current_date
+
+
 class OptionPosition:
     """A single option leg position.
 
@@ -123,6 +163,7 @@ class OptionPosition:
         entry_price: Theoretical option price at entry.
         entry_date: Entry date string.
         underlying_code: Underlying instrument code.
+        calendar_tz: Underlying calendar zone for expiries without a zone.
 
     Raises:
         ValueError: If ``option_type`` is neither call nor put.
@@ -130,7 +171,7 @@ class OptionPosition:
 
     def __init__(self, option_type: str, strike: float, expiry: str,
                  qty: int, entry_price: float, entry_date: str,
-                 underlying_code: str):
+                 underlying_code: str, *, calendar_tz: Any = None):
         self.option_type = normalise_option_type(option_type)
         self.strike = strike
         self.expiry = pd.Timestamp(expiry)
@@ -138,6 +179,7 @@ class OptionPosition:
         self.entry_price = entry_price
         self.entry_date = entry_date
         self.underlying_code = underlying_code
+        self.calendar_tz = calendar_tz
 
     def time_to_expiry(self, current_date: pd.Timestamp) -> float:
         """Calculate time remaining to expiry in years.
@@ -148,7 +190,7 @@ class OptionPosition:
         Returns:
             Time to expiry in years.
         """
-        days = (self.expiry - current_date).days
+        days = _time_until_expiry(self.expiry, current_date, self.calendar_tz).days
         return max(days / 365.0, 0.0)
 
     def is_expired(self, current_date: pd.Timestamp) -> bool:
@@ -160,7 +202,7 @@ class OptionPosition:
         Returns:
             True if expired.
         """
-        return current_date >= self.expiry
+        return _time_until_expiry(self.expiry, current_date, self.calendar_tz) <= pd.Timedelta(0)
 
     def intrinsic_value(self, spot: float) -> float:
         """Calculate intrinsic value.
@@ -171,9 +213,7 @@ class OptionPosition:
         Returns:
             Intrinsic value.
         """
-        if self.option_type == "call":
-            return max(spot - self.strike, 0.0)
-        return max(self.strike - spot, 0.0)
+        return bs_price(spot, self.strike, 0.0, 0.0, 0.0, self.option_type)
 
 
 # --- Backtest driver ---
@@ -207,13 +247,17 @@ def run_options_backtest(
         Metrics dictionary.
 
     Raises:
+        ValueError: Invalid option inputs or a missing settlement price.
         SystemExit: When no data is fetched.
     """
+    trace_started_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
     codes = config.get("codes", [])
     start_date = config.get("start_date", "")
     end_date = config.get("end_date", "")
     initial_cash = config.get("initial_cash", 1_000_000)
-    commission = config.get("commission", 0.001)
+    commission = config.get("commission", 0.001) * config.get("execution_cost_multiplier", 1.0)
+    if config.get("extra_slippage_bps", 0):
+        raise ValueError("Options simulations do not model option execution slippage; use zero extra_slippage_bps")
     options_cfg = config.get("options_config", {})
     risk_free_rate = options_cfg.get("risk_free_rate", 0.05)
     contract_multiplier = options_cfg.get("contract_multiplier", 1.0)
@@ -221,6 +265,8 @@ def run_options_backtest(
     iv_skew = options_cfg.get("iv_skew", 0.0)         # v2: smile skew param (0 = flat)
     iv_curvature = options_cfg.get("iv_curvature", 0.0)  # v2: smile curvature
     same_day_fill = options_cfg.get("same_day_fill", False)
+    if not isinstance(same_day_fill, bool):
+        raise ValueError("options_config.same_day_fill must be a boolean")
     default_iv = options_cfg.get("default_iv", 0.3)
     if not math.isfinite(default_iv) or default_iv <= 0.0:
         raise ValueError("options_config.default_iv must be a finite, positive float")
@@ -230,44 +276,64 @@ def run_options_backtest(
     margin_rate = float(options_cfg.get("margin_rate", 0.20))
     margin_floor_rate = float(options_cfg.get("margin_floor_rate", 0.10))
 
+    model = options_cfg.get("margin_model", "strategy")
+    if model not in {"strategy", "portfolio"} or ("portfolio_margin" in options_cfg and model != "portfolio"):
+        raise ValueError("Select margin_model=portfolio to supply portfolio_margin parameters")
+    if model == "portfolio" and (not margin_enabled or not math.isfinite(contract_multiplier) or contract_multiplier <= 0):
+        raise ValueError("Portfolio margin requires enabled margin and a positive multiplier")
+    portfolio = None
+    if model == "portfolio":
+        params = options_cfg.get("portfolio_margin", {})
+        if not isinstance(params, dict):
+            raise ValueError("Supply portfolio_margin as a scenario parameter object")
+        portfolio = PortfolioMargin.model_validate({"risk_free_rate": risk_free_rate, **params})
+        if "risk_free_rate" in options_cfg and risk_free_rate != portfolio.risk_free_rate:
+            raise ValueError("Use one risk_free_rate for margin and valuation")
+        risk_free_rate = portfolio.risk_free_rate
+    liquidating = False
+
     # Load underlying data
     data_map = loader.fetch(codes, start_date, end_date)
     if not data_map:
         print(json.dumps({"error": "No data fetched"}))
         sys.exit(1)
 
-    # Compute implied volatility (approximated by historical volatility)
+    # Each cross-market underlying estimates its cadence using only timestamps
+    # known at each bar. Reporting metrics may inspect the whole finished run;
+    # the volatility used to price historical trades may not.
     iv_map: Dict[str, pd.Series] = {}
     for code, df in data_map.items():
-        iv_map[code] = historical_volatility(df["close"], default_iv=default_iv)
-
-    # Generate trade signals
-    signals = engine.generate(data_map)
+        iv_map[code] = historical_volatility(
+            df["close"], default_iv=default_iv, bars_per_year=bars_per_year
+        )
 
     # Build trading date sequence
+    if len({frame.index.tz is None for frame in data_map.values()}) > 1:
+        raise ValueError("Cannot align option bars with and without time zones")
+    intraday = is_intraday_interval(config.get("interval", "1D"))
     all_dates = set()
     for df in data_map.values():
         all_dates.update(df.index)
     full_dates = sorted(all_dates)
 
-    # Warm-up bars primed the signal engine above; from here they do not exist,
-    # so nothing they contain reaches a fill, the equity curve or a metric. The
-    # full range stays available for the previous-bar lookup, so a signal dated
-    # the last warm-up bar fills on the first evaluated bar -- the equity
-    # engines' convention (the warm-up cut is applied after the signal shift).
-    warmup_end = evaluation_start_index(config, pd.DatetimeIndex(full_dates))
+    # The last warmup decision can fill on the first evaluated bar. Use
+    # instants to align mixed clocks, keeping local dates for each decision.
+    mixed_zones = len({str(frame.index.tz) for frame in data_map.values()}) > 1
+    clock = pd.to_datetime(full_dates, utc=True) if mixed_zones else pd.DatetimeIndex(full_dates)
+    warmup_end = evaluation_start_index(config, clock)
     dates = full_dates[warmup_end:]
 
-    # Index signals by date
-    signal_by_date: Dict[str, List[Dict[str, Any]]] = {}
-    for sig in signals:
-        d = sig.get("date", "")
-        signal_by_date.setdefault(d, []).append(sig)
+    fills_by_bar, unpriced_by_bar = _schedule_instructions(
+        engine, data_map, codes[0] if codes else "", dates, full_dates, same_day_fill
+    )
 
     # Day-by-day simulation
     cash = float(initial_cash)
     positions: List[OptionPosition] = []
     trade_records: List[Dict[str, Any]] = []
+    # Reject rows that refused an open leg; a refused close is a reject row
+    # too but must not count as a rejected open.
+    rejected_opens = 0
     greeks_records: List[Dict[str, Any]] = []
     equity_records: List[Dict[str, Any]] = []
 
@@ -298,25 +364,54 @@ def run_options_backtest(
             ) * abs(pos.qty) * contract_multiplier
         return total
 
-    for idx, current_date in enumerate(dates):
-        full_idx = idx + warmup_end
-        ts = pd.Timestamp(current_date)
-        date_str = str(ts.date()) if hasattr(ts, "date") else str(ts)
-        # Signals are dated the bar they were computed on and priced/filled on
-        # the next bar's close, executed end-of-day on the bar after the
-        # decision (#1293). Equity engines fill the next bar's open; the
-        # options engine deliberately fills the next close because signals are
-        # computed on end-of-day data. A signal dated the last warm-up bar
-        # fills on the first evaluated bar, matching the equity convention;
-        # only signals dated before the very first loaded bar can never fill.
-        # Set options_config.same_day_fill to price a signal on its own date.
-        if same_day_fill:
-            signal_date = date_str
-        elif full_idx > 0:
-            prev = pd.Timestamp(full_dates[full_idx - 1])
-            signal_date = str(prev.date()) if hasattr(prev, "date") else str(prev)
+    def trade_label(stamp: pd.Timestamp, zone: Any) -> str:
+        # A simultaneous bar can have different calendar dates in different
+        # venues. Report fills on the underlying's clock, independent of which
+        # symbol supplied this instant to the union first.
+        local = stamp.tz_convert(zone) if zone is not None else stamp
+        return local.isoformat() if intraday else local.date().isoformat()
+
+    def close_lot(pos, price, expiry, requested=None, *, reason=None):
+        """Use identical cash, commission and P&L accounting on both exit paths."""
+        nonlocal cash
+        magnitude = abs(pos.qty) if requested is None else min(abs(requested), abs(pos.qty))
+        if magnitude <= 0:
+            return
+        closed = magnitude if pos.qty > 0 else -magnitude
+        remaining = pos.qty - closed
+        gross = price * closed * contract_multiplier
+        cash += gross * (1 - commission if closed > 0 else 1 + commission)
+        record = dict(
+            timestamp=trade_label(ts, pos.calendar_tz), code=pos.underlying_code, option_type=pos.option_type,
+            strike=pos.strike, expiry=expiry, side="close", price=round(price, 4), qty=closed,
+            pnl=round((price - pos.entry_price) * closed * contract_multiplier, 4),
+            entry_date=pos.entry_date,
+        )
+        if reason:
+            record["reason"] = reason
+        trade_records.append(record)
+        if abs(remaining) < 1e-9:
+            positions.remove(pos)
         else:
-            signal_date = None
+            positions[positions.index(pos)] = OptionPosition(
+                pos.option_type, pos.strike, pos.expiry, remaining, pos.entry_price,
+                pos.entry_date, pos.underlying_code, calendar_tz=pos.calendar_tz,
+            )
+
+    def risk(ts):
+        legs = []
+        for pos in positions:
+            code = pos.underlying_code
+            spot = spot_prices[code]
+            vol = leg_iv(spot, pos.strike, ivs[code], iv_skew, iv_curvature)
+            legs.append(Exposure(code, pos.option_type, pos.strike, pos.time_to_expiry(ts),
+                                 spot, vol, pos.qty * contract_multiplier))
+        value, hold = stress_margin(legs, portfolio)
+        return cash + value, hold
+
+    for current_date in dates:
+        ts = pd.Timestamp(current_date)
+        date_str = trade_label(ts, clock.tz)
 
         # 1. Get underlying price and IV for the current day
         spot_prices: Dict[str, float] = {}
@@ -341,11 +436,17 @@ def run_options_backtest(
                         else default_iv
                     )
 
+        # Previous marks are fine for intervening NAVs, never for expiry.
+        # Check before close orders can remove a contract with a missing fixing.
+        for pos in positions:
+            if pos.is_expired(ts):
+                _validate_expiry_bar(pos, ts, data_map[pos.underlying_code])
+
         # 2a. American early exercise (v2): exercise if intrinsic > continuation
         if exercise_style == "american":
             for pos in list(positions):
-                if pos.is_expired(ts):
-                    continue  # handled below
+                if pos.is_expired(ts) or ts not in data_map[pos.underlying_code].index:
+                    continue
                 spot = spot_prices.get(pos.underlying_code, 0.0)
                 iv_val_ex = ivs.get(pos.underlying_code, default_iv)
                 T_ex = pos.time_to_expiry(ts)
@@ -362,7 +463,7 @@ def run_options_backtest(
                     cash += settlement
                     pnl = (intrinsic - pos.entry_price) * pos.qty * contract_multiplier
                     trade_records.append({
-                        "timestamp": date_str,
+                        "timestamp": trade_label(ts, pos.calendar_tz),
                         "code": pos.underlying_code,
                         "option_type": pos.option_type,
                         "strike": pos.strike,
@@ -375,16 +476,60 @@ def run_options_backtest(
                     })
                     positions.remove(pos)
 
-        # 3. Execute the prior bar's signals at today's prices
-        day_signals = signal_by_date.get(signal_date, []) if signal_date else []
-        for sig in day_signals:
+        # 3. Refuse instructions dated this bar that their underlying did not
+        # trade, then execute those whose underlying closes on this bar
+        for sig in unpriced_by_bar.get(ts, []):
+            underlying = sig.get("underlying", codes[0] if codes else "")
+            for leg in sig.get("legs", []):
+                if sig.get("action", "") == "open":
+                    rejected_opens += 1
+                trade_records.append({
+                    "timestamp": date_str,
+                    "code": underlying,
+                    "option_type": normalise_option_type(leg.get("type", "call")),
+                    "strike": leg.get("strike"),
+                    "expiry": leg.get("expiry", ""),
+                    "side": "reject",
+                    "price": 0.0,
+                    "qty": leg.get("qty", 1),
+                    "pnl": 0.0,
+                    "entry_date": date_str,
+                    "reason": "underlying has no bar on the signal date",
+                })
+        # A breach on the previous close has priority. Do not sell a
+        # hedge against a stale mark on another exchange's holiday.
+        forced = liquidating
+        if forced:
+            for pos in list(positions):
+                code = pos.underlying_code
+                if pos.is_expired(ts) or ts not in data_map[code].index:
+                    continue
+                if "volume" in data_map[code] and not data_map[code].at[ts, "volume"] > 0:
+                    continue
+                spot = spot_prices[code]
+                vol = leg_iv(spot, pos.strike, ivs[code], iv_skew, iv_curvature)
+                price = bs_price(spot, pos.strike, pos.time_to_expiry(ts), risk_free_rate, vol, pos.option_type)
+                close_lot(pos, price, str(pos.expiry.date()), reason="margin_liquidation")
+
+        for sig in fills_by_bar.get(ts, []):
             action = sig.get("action", "")
             legs = sig.get("legs", [])
             underlying = sig.get("underlying", codes[0] if codes else "")
+            calendar_tz = data_map[underlying].index.tz if underlying in data_map else None
 
+            fill_label = trade_label(ts, calendar_tz)
             spot = spot_prices.get(underlying, 0.0)
             iv_val = ivs.get(underlying, default_iv)
 
+            if forced:
+                for leg in legs:
+                    rejected_opens += int(action == "open")
+                    trade_records.append(dict(timestamp=fill_label, code=underlying, option_type=leg.get("type"),
+                                              strike=leg.get("strike"), expiry=leg.get("expiry"), side="reject",
+                                              qty=leg.get("qty", 1), reason="margin_liquidation"))
+                continue
+            if portfolio and action == "open":
+                initial = cash, len(positions), len(trade_records), rejected_opens
             for leg in legs:
                 # Fold before it is priced, matched and recorded: config comes
                 # from the user, and a raw "Call" would price as a call and
@@ -395,15 +540,34 @@ def run_options_backtest(
                 qty = leg.get("qty", 1)
 
                 expiry_ts = pd.Timestamp(expiry)
-                T = max((expiry_ts - ts).days / 365.0, 0.001)
+                T = max(_time_until_expiry(expiry_ts, ts, calendar_tz).days / 365.0, 0.001)
 
                 adj_iv = leg_iv(spot, strike, iv_val, iv_skew, iv_curvature)
                 opt_price = bs_price(spot, strike, T, risk_free_rate, adj_iv, leg_type)
 
+                if action == "open" and _time_until_expiry(expiry_ts, ts, calendar_tz) < pd.Timedelta(0):
+                    # The underlying's next close came after expiry: the
+                    # contract no longer exists to be bought or written.
+                    rejected_opens += 1
+                    trade_records.append({
+                        "timestamp": fill_label,
+                        "code": underlying,
+                        "option_type": leg_type,
+                        "strike": strike,
+                        "expiry": expiry,
+                        "side": "reject",
+                        "price": 0.0,
+                        "qty": qty,
+                        "pnl": 0.0,
+                        "entry_date": fill_label,
+                        "reason": "option expired before the fill bar",
+                    })
+                    continue
+
                 if action == "open":
                     # Open: long pays premium, short receives premium
                     abs_cost = opt_price * abs(qty) * contract_multiplier
-                    if margin_enabled:
+                    if margin_enabled and not portfolio:
                         # Buying power: cash already posted as short margin is
                         # not spendable. Longs need the premium; shorts need
                         # the new leg's margin net of the premium it brings in.
@@ -419,8 +583,9 @@ def run_options_backtest(
                                 >= posted + leg_margin
                             )
                         if not affordable:
+                            rejected_opens += 1
                             trade_records.append({
-                                "timestamp": date_str,
+                                "timestamp": fill_label,
                                 "code": underlying,
                                 "option_type": leg_type,
                                 "strike": strike,
@@ -429,7 +594,7 @@ def run_options_backtest(
                                 "price": round(opt_price, 4),
                                 "qty": qty,
                                 "pnl": 0.0,
-                                "entry_date": date_str,
+                                "entry_date": fill_label,
                                 "reason": "insufficient buying power",
                             })
                             continue
@@ -444,12 +609,13 @@ def run_options_backtest(
                         expiry=expiry,
                         qty=qty,
                         entry_price=opt_price,
-                        entry_date=date_str,
+                        entry_date=fill_label,
                         underlying_code=underlying,
+                        calendar_tz=calendar_tz,
                     ))
 
                     trade_records.append({
-                        "timestamp": date_str,
+                        "timestamp": fill_label,
                         "code": underlying,
                         "option_type": leg_type,
                         "strike": strike,
@@ -458,7 +624,7 @@ def run_options_backtest(
                         "price": round(opt_price, 4),
                         "qty": qty,
                         "pnl": 0.0,
-                        "entry_date": date_str,
+                        "entry_date": fill_label,
                     })
 
                 elif action == "close":
@@ -466,62 +632,27 @@ def run_options_backtest(
                     matched = _find_matching_position(
                         positions, underlying, leg_type, strike, expiry)
                     if matched:
-                        # An explicit leg ``qty`` closes only that many contracts
-                        # (clamped to the open size); a close leg with no ``qty``
-                        # closes the whole lot (legacy behavior). Cash/PnL and the
-                        # remaining position all scale to the amount actually closed
-                        # so a partial close no longer flattens the lot (#577).
-                        requested = leg.get("qty")
-                        full_mag = abs(matched.qty)
-                        close_mag = full_mag if requested is None else min(abs(requested), full_mag)
-                        if close_mag <= 0:
-                            continue
-                        sign = 1 if matched.qty > 0 else -1
-                        closed_qty = sign * close_mag
-                        remaining_qty = matched.qty - closed_qty
+                        close_lot(matched, opt_price, expiry, leg.get("qty"))
 
-                        pnl = (opt_price - matched.entry_price) * closed_qty * contract_multiplier
-                        abs_close = opt_price * close_mag * contract_multiplier
-                        if matched.qty > 0:
-                            # Long close: sell to recover
-                            cash += abs_close * (1 - commission)
-                        else:
-                            # Short close: buy back
-                            cash -= abs_close * (1 + commission)
-
-                        trade_records.append({
-                            "timestamp": date_str,
-                            "code": underlying,
-                            "option_type": leg_type,
-                            "strike": strike,
-                            "expiry": expiry,
-                            "side": "close",
-                            "price": round(opt_price, 4),
-                            "qty": closed_qty,
-                            "pnl": round(pnl, 4),
-                            "entry_date": matched.entry_date,
-                        })
-                        if abs(remaining_qty) < 1e-9:
-                            positions.remove(matched)
-                        else:
-                            # Reduce the open lot to its remainder instead of
-                            # removing it (new object; positions stay immutable).
-                            positions[positions.index(matched)] = OptionPosition(
-                                option_type=matched.option_type,
-                                strike=matched.strike,
-                                expiry=matched.expiry,
-                                qty=remaining_qty,
-                                entry_price=matched.entry_price,
-                                entry_date=matched.entry_date,
-                                underlying_code=matched.underlying_code,
-                            )
+            if portfolio and action == "open":
+                # An instruction is atomic. Evaluate all legs together so a
+                # credit spread does not depend on which leg was listed first.
+                previous_cash, npos, ntrades, nreject = initial
+                equity, required = risk(ts)
+                if rejected_opens != nreject or cash < 0 or equity < required * portfolio.initial_factor:
+                    cash = previous_cash
+                    del positions[npos:]
+                    rejected_opens = nreject + len(legs)
+                    for trade in trade_records[ntrades:]:
+                        if trade["side"] != "reject":
+                            trade.update(side="reject", reason="portfolio buying power or invalid companion leg")
 
         # 4. Handle expiry. Runs after signal execution so a fill dated the
         # bar before expiry settles on the expiry bar itself: an option is
         # never carried past its expiry and never settled a bar late (#1293).
-        expired = [p for p in positions if p.is_expired(ts)]
+        expired = [p for p in positions if p.is_expired(ts) and ts in data_map[p.underlying_code].index]
         for pos in expired:
-            spot = spot_prices.get(pos.underlying_code, 0.0)
+            spot = spot_prices[pos.underlying_code]
             intrinsic = pos.intrinsic_value(spot)
 
             # Expiry: recover intrinsic value (entry_price already deducted at open)
@@ -531,7 +662,7 @@ def run_options_backtest(
 
             side = "exercise" if intrinsic > 0 else "expire"
             trade_records.append({
-                "timestamp": date_str,
+                "timestamp": trade_label(ts, pos.calendar_tz),
                 "code": pos.underlying_code,
                 "option_type": pos.option_type,
                 "strike": pos.strike,
@@ -569,12 +700,22 @@ def run_options_backtest(
             total_vega += greeks["vega"] * pos.qty * contract_multiplier
             total_rho += greeks["rho"] * pos.qty * contract_multiplier
 
+        risk_fields = {}
+        if portfolio:
+            marked, hold = risk(ts)
+            if not math.isclose(marked, portfolio_value, abs_tol=1e-7):
+                raise ValueError("Margin and NAV marks disagree")
+            liquidating = bool(positions) and (forced or marked < hold or cash < 0)
+            risk_fields = dict(margin_excess=round(marked - hold, 4), liquidation_pending=liquidating)
+        else:
+            hold = current_short_margin(ts) if margin_enabled else 0.0
         equity_records.append({
             "timestamp": date_str,
             "equity": round(portfolio_value, 4),
             "cash": round(cash, 4),
             "positions_value": round(portfolio_value - cash, 4),
-            "margin_hold": round(current_short_margin(ts), 4) if margin_enabled else 0.0,
+            "margin_hold": round(hold, 4),
+            **risk_fields,
         })
 
         greeks_records.append({
@@ -587,21 +728,29 @@ def run_options_backtest(
             "num_positions": len(positions),
         })
 
+    # A missing last day gives the union loop no later bar to trigger the
+    # expiry check. A date-only end includes that entire local session.
+    if end_date:
+        end = pd.Timestamp(end_date)
+        if len(str(end_date)) == 10:
+            end += pd.Timedelta(days=1) - pd.Timedelta(nanoseconds=1)
+        for pos in positions:
+            if pos.is_expired(end):
+                raise ValueError(f"Missing valid expiry close for {pos.underlying_code} on {pos.expiry.date()}")
+
     # Compute metrics
     equity_df = pd.DataFrame(equity_records)
     if equity_df.empty:
         print(json.dumps({"error": "No equity data generated"}))
         sys.exit(1)
 
-    equity_series = equity_df.set_index("timestamp")["equity"]
+    equity_series = pd.Series(equity_df["equity"].to_numpy(), index=clock[warmup_end:])
     metrics = _calc_options_metrics(equity_series, initial_cash, trade_records, bars_per_year)
     if margin_enabled:
         metrics["options_margin_hold"] = round(
             float(equity_df["margin_hold"].iloc[-1]), 4
         )
-        metrics["options_rejected_opens"] = sum(
-            1 for record in trade_records if record.get("side") == "reject"
-        )
+        metrics["options_rejected_opens"] = rejected_opens
 
     # Write artifacts
     out = run_dir / "artifacts"
@@ -618,16 +767,40 @@ def run_options_backtest(
         out / "trades.csv", index=False)
 
     pd.DataFrame(greeks_records).to_csv(out / "greeks.csv", index=False)
+    validate_metric_keys(metrics)
     pd.DataFrame([metrics]).to_csv(out / "metrics.csv", index=False)
 
+    from backtest.frozen import serialize_calendar_timezone
     from backtest.run_card import write_run_card
+
+    calendar_timezones = {
+        f"artifacts/ohlcv_{code}.csv": serialize_calendar_timezone(frame.index.tz)
+        for code, frame in data_map.items()
+        if frame.index.tz is not None
+    }
+    warnings = list(config.get("content_filter_warnings") or [])
+    if same_day_fill:
+        warnings.append("same_day_fill uses the decision close and IV for execution. "
+                        "Close-based signals may overstate achievable performance.")
     write_run_card(
         run_dir,
         config,
         metrics,
         data_sources=[str(getattr(loader, "name", config.get("source", "")))],
         strategy_path=run_dir / "code" / "signal_engine.py",
-        warnings=config.get("content_filter_warnings") or None,
+        warnings=warnings or None,
+        calendar_timezones={path: zone for path, zone in calendar_timezones.items() if zone is not None},
+        unsupported_calendar_timezones=[path for path, zone in calendar_timezones.items() if zone is None],
+        tool_traces=[
+            {
+                "tool": "backtest",
+                "args": config,
+                "started_at": trace_started_at,
+                "ended_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+                "status": "ok",
+                "result": metrics,
+            }
+        ],
     )
 
     print(json.dumps(metrics, indent=2, allow_nan=False))
@@ -635,6 +808,68 @@ def run_options_backtest(
 
 
 # ─── Helpers ─────────────────────────────────────────────────────────────────
+
+
+def _validate_expiry_bar(pos: OptionPosition, ts: pd.Timestamp, frame: pd.DataFrame) -> None:
+    """Allow a later own bar on the expiry date, never a stale or next-day spot."""
+    index = frame.index
+    i = index.searchsorted(ts)
+    expiry = pos.expiry
+    if expiry.tz is not None and index.tz is not None:
+        expiry = expiry.tz_convert(index.tz)
+    if i < len(index) and index[i].date() == expiry.date():
+        if index[i] != ts:
+            return  # Another exchange traded first. Wait for the actual fixing.
+        spot = float(frame.at[ts, "close"])
+        if math.isfinite(spot) and spot > 0:
+            return
+    raise ValueError(f"Missing valid expiry close for {pos.underlying_code} on {expiry.date()}")
+
+
+def _schedule_instructions(engine, frames, default_code, dates, timeline, same_day):
+    """Accept each dated decision only at its underlying's own last bar that day.
+
+    Use future timestamps only to route a committed instruction to a fill.
+    The strategy sees private, completed prefixes, including warmup. A later
+    invocation cannot add, revise or cancel an earlier decision.
+    """
+    fills, missing = {}, {}
+    if not dates:
+        return fills, missing
+    closes = {}
+    cutoffs = set()
+    for code, frame in frames.items():
+        index = frame.index
+        if not index.is_monotonic_increasing or not index.is_unique or index.hasnans:
+            raise ValueError(f"Option history needs unique increasing bar times for {code}")
+        local = {bar.date().isoformat(): i for i, bar in enumerate(index)}
+        closes[code] = local
+        cutoffs.update(index[i] for i in local.values())
+    # Preserve explicit refusals on days only another underlying traded.
+    union_close = {bar.date().isoformat(): bar for bar in timeline}
+    cutoffs.update(union_close.values())
+    for cutoff in sorted(cutoffs):
+        history = {}
+        for code, frame in frames.items():
+            end = frame.index.searchsorted(cutoff, side="right")
+            prefix = frame.iloc[:end].copy()
+            prefix.index = prefix.index.copy(deep=True)
+            history[code] = prefix
+        for sig in verified_signals(engine, history, options=True):
+            code = sig.get("underlying", default_code)
+            day = sig.get("date", "")
+            i = closes.get(code, {}).get(day)
+            if i is None:
+                if cutoff >= dates[0] and union_close.get(day) == cutoff:
+                    missing.setdefault(cutoff, []).append(deepcopy(sig))
+                continue
+            index = frames[code].index
+            if index[i] != cutoff:
+                continue
+            j = i if same_day else i + 1
+            if j < len(index) and index[j] >= dates[0]:
+                fills.setdefault(index[j], []).append(deepcopy(sig))
+    return fills, missing
 
 
 def _find_matching_position(
@@ -695,7 +930,12 @@ def _calc_options_metrics(
     # comparison below (<= 0 / > 0) raises TypeError instead of returning
     # metrics.
     if bars_per_year is None:
-        bars_per_year = effective_bars_per_year(equity_vals.index)
+        span_index = equity_vals.index
+        if span_index.dtype == object:
+            # run_options_backtest labels equity rows with "YYYY-MM-DD" strings,
+            # whose span cannot be measured until they are parsed back to dates.
+            span_index = pd.to_datetime(span_index)
+        bars_per_year = effective_bars_per_year(span_index)
 
     final_raw: float | None = None
     final_value: float | None = None
@@ -739,7 +979,7 @@ def _calc_options_metrics(
         growth = final_raw / float(initial_cash)
         # Explosive paths (e.g. 1m bars) can OverflowError before isfinite.
         try:
-            candidate = float(growth ** (bars_per_year / (n - 1)) - 1)
+            candidate = float(growth ** (bars_per_year / n) - 1)
         except OverflowError:
             candidate = float("inf")
         if np.isfinite(candidate):
@@ -749,6 +989,9 @@ def _calc_options_metrics(
 
     returns: pd.Series | None = None
     if n >= 2 and path_is_finite:
+        # Seeded with the pre-first-bar cash mark, same convention as
+        # calc_metrics: the drawdown path below already counts that bar's
+        # loss, so the risk ratios must see it too.
         candidate_returns = period_returns(equity_vals, initial_cash)
         if np.isfinite(candidate_returns.to_numpy()).all():
             returns = candidate_returns
@@ -764,6 +1007,12 @@ def _calc_options_metrics(
     max_dd: float | None = None
     if path_is_finite:
         peak = equity_vals.cummax()
+        # The account holds initial_cash before the first recorded bar, so
+        # that cash is the real high-water mark; without the seed a first-bar
+        # loss (commission alone causes one) never shows up in the drawdown.
+        # Same convention as backtest.metrics.calc_metrics.
+        if valid_initial_cash:
+            peak = peak.clip(lower=float(initial_cash))
         if bool((peak > 0).all()):
             dd = (equity_vals - peak) / peak
             max_dd = float(dd.min())
@@ -797,14 +1046,14 @@ def _calc_options_metrics(
     sortino: float | None = None
     if returns is not None and bars_per_year > 0:
         downside = returns[returns < 0]
-        if len(downside) > 1:
-            downside_std = float(downside.std())
-            if np.isfinite(downside_std) and downside_std > 1e-12:
-                sortino = float(returns.mean() / downside_std * np.sqrt(bars_per_year))
-        if sortino is None:
-            warnings.append(
-                "Sortino ratio requires at least two varying downside returns."
+        # Zero-target downside RMS includes every return period in the divisor.
+        downside_deviation = float(np.sqrt((downside**2).sum() / len(returns)))
+        if np.isfinite(downside_deviation) and downside_deviation > 1e-12:
+            sortino = float(
+                returns.mean() / downside_deviation * np.sqrt(bars_per_year)
             )
+        if sortino is None:
+            warnings.append("Sortino ratio requires nonzero downside deviation.")
     elif bars_per_year <= 0:
         warnings.append("Sortino ratio requires a positive bars_per_year value.")
     else:
@@ -838,8 +1087,14 @@ def _calc_options_metrics(
     losses = [p for p in closed_pnl if p < 0]
     win_rate = len(wins) / len(closed_pnl) if closed_pnl else 0.0
     avg_win = np.mean(wins) if wins else 0.0
-    avg_loss = abs(np.mean(losses)) if losses else 1e-10
-    pl_ratio = avg_win / avg_loss if avg_loss > 1e-10 else 0.0
+    avg_loss = abs(np.mean(losses)) if losses else 0.0
+    # Closed trades with no loss leave the ratio without a denominator: None,
+    # as in backtest.metrics.win_rate_and_stats, since 0.0 would rank the run
+    # below every other one. No closed trade at all keeps 0.0.
+    if avg_loss > 1e-10:
+        pl_ratio = avg_win / avg_loss
+    else:
+        pl_ratio = None if closed_pnl else 0.0
 
     return {
         "final_value": final_value,
@@ -853,6 +1108,6 @@ def _calc_options_metrics(
         # options_rejected_opens and must not inflate the trade count.
         "trade_count": sum(1 for t in trades if t.get("side") != "reject"),
         "win_rate": round(win_rate, 4),
-        "profit_loss_ratio": round(pl_ratio, 4),
+        "profit_loss_ratio": round(pl_ratio, 4) if pl_ratio is not None else None,
         "warnings": warnings,
     }

@@ -1,10 +1,10 @@
 """Correlation-regime timeline: edge density + hysteresis over time.
 
 Implements Mode 1 of the ``correlation-regime`` skill on top of the same
-price data the /correlation endpoint uses: rolling pairwise correlations are
+price data the /correlation/analysis endpoint uses: rolling pairwise correlations are
 reduced to an edge-density scalar per bar, the density series is smoothed
 with a trailing (causal) window, and a two-threshold hysteresis state
-machine labels each bar FUSED or not. Used by the /correlation/regime API
+machine labels each bar FUSED or not. Used by the /correlation/analysis API
 endpoint. Descriptive risk context — not a trading signal.
 """
 
@@ -16,14 +16,19 @@ from typing import Dict, Optional
 import numpy as np
 import pandas as pd
 
-from backtest.correlation import _close_series, _fetch_price_series
+from backtest.correlation import (
+    REGIME_CORR_WINDOW,
+    _close_series,
+    _fetch_price_series,
+    calendar_days_for_bars,
+)
 
 logger = logging.getLogger(__name__)
 
 
 def compute_edge_density(
     returns: pd.DataFrame,
-    corr_window: int = 60,
+    corr_window: int = REGIME_CORR_WINDOW,
     edge_threshold: float = 0.5,
 ) -> pd.Series:
     """Reduce rolling correlation matrices to an edge-density series.
@@ -49,7 +54,11 @@ def compute_edge_density(
     density = pd.Series(np.nan, index=returns.index)
     for i in range(corr_window, len(returns) + 1):
         corr = returns.iloc[i - corr_window:i].corr().abs().to_numpy()
-        density.iloc[i - 1] = float((corr[upper_mask] >= edge_threshold).sum()) / n_pairs
+        pair_corr = corr[upper_mask]
+        # Undefined pairs (e.g. a constant asset) are missing evidence, not
+        # non-edges. Keep density unknown until the whole basket is measurable.
+        if np.isfinite(pair_corr).all():
+            density.iloc[i - 1] = float((pair_corr >= edge_threshold).sum()) / n_pairs
     return density
 
 
@@ -78,7 +87,8 @@ def detect_regimes(
         raise ValueError("exit_threshold must be below enter_threshold")
 
     # Trailing mean = causal. A centered window here silently reads the future.
-    smoothed = density.rolling(smooth_window, min_periods=1).mean()
+    # Do not let older observations supply a value for an unknown current bar.
+    smoothed = density.rolling(smooth_window, min_periods=1).mean().where(density.notna())
 
     fused = False
     states = np.zeros(len(smoothed), dtype=int)
@@ -108,15 +118,18 @@ def _aligned_returns(price_series: Dict[str, pd.DataFrame]) -> pd.DataFrame:
     pandas>=2,<3 pin the ``pct_change`` default forward-fills missing
     prices, silently manufacturing 0% returns.
     """
-    returns_frames = []
+    close_frames = []
     for code in sorted(price_series):
         ts = _close_series(code, price_series[code])
-        ts.index = ts.index.normalize()
-        rets = ts.pct_change(fill_method=None).dropna()
-        rets.name = code
-        returns_frames.append(rets)
+        ts.index = ts.index.tz_localize(None).normalize()
+        ts.name = code
+        close_frames.append(ts)
 
-    aligned = pd.concat(returns_frames, axis=1).dropna()
+    aligned = (
+        pd.concat(close_frames, axis=1, join="inner")
+        .pct_change(fill_method=None)
+        .dropna()
+    )
     if aligned.empty:
         raise ValueError("No overlapping return data between assets")
     return aligned
@@ -147,16 +160,18 @@ def _fused_episodes(dates: list[str], fused: list[int]) -> list[Dict[str, Option
 def compute_regime_timeline(
     codes: list[str],
     days: int = 90,
-    corr_window: int = 60,
+    corr_window: int = REGIME_CORR_WINDOW,
     edge_threshold: float = 0.5,
     smooth_window: int = 5,
     enter_threshold: float = 0.65,
     exit_threshold: float = 0.45,
+    *,
+    price_series: Dict[str, pd.DataFrame] | None = None,
 ) -> Dict[str, object]:
     """Fetch price data and compute the correlation-regime timeline.
 
     Args:
-        codes: List of asset codes, as for :func:`compute_correlation_matrix`.
+        codes: List of asset codes, as for :func:`compute_correlation_analysis`.
         days: Number of trailing timeline bars to return.
         corr_window: Rolling window (bars) for pairwise correlation.
         edge_threshold: |ρ| level at which a pair counts as an "edge".
@@ -176,16 +191,16 @@ def compute_regime_timeline(
     if exit_threshold >= enter_threshold:
         raise ValueError("exit_threshold must be below enter_threshold")
 
-    # Each returned bar needs a full corr_window of history behind it, so the
-    # warmup falls outside the returned window: extend /correlation's +60
-    # calendar-day fetch buffer by the correlation window (and a margin for
-    # non-trading days).
+    # Each returned bar needs a full corr_window of returns behind it, so the
+    # warm-up falls outside the returned window. Both counts are bars, so the
+    # calendar span is sized from them (#2505).
     end_date = datetime.now().strftime("%Y-%m-%d")
     start_date = (
-        datetime.now() - timedelta(days=days + corr_window + 90)
+        datetime.now() - timedelta(days=calendar_days_for_bars(days + corr_window + 1))
     ).strftime("%Y-%m-%d")
 
-    price_series = _fetch_price_series(codes, start_date, end_date)
+    if price_series is None:
+        price_series = _fetch_price_series(codes, start_date, end_date)
 
     if len(price_series) < 2:
         raise ValueError(

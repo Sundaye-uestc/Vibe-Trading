@@ -23,9 +23,9 @@ Three structural limits, in order of what they rule out:
    are callable. A private helper, a re-exported third-party symbol, or a
    dunder is not reachable.
 3. **No file-writing entry points.** Names matching :data:`_WRITER_PREFIXES` are
-   refused even when exported, because they take a destination path. Everything
-   left is pure computation: no filesystem, no network, no process. Use
-   ``write_file`` if a file is what you want.
+   refused even when exported, because they take a destination path. The functions remain computation-only. The adapter can read JSON/CSV
+   observations inside existing file boundaries and persist full results; it
+   cannot run code, import arbitrary modules, or fetch network data.
 
 WHAT THIS DOES NOT DO
 ---------------------
@@ -43,11 +43,17 @@ anywhere in ``kwargs``::
     {"__series__": {"index": [...], "values": [...]}}
     {"__dataframe__": {"index": [...], "columns": [...], "data": [[...], ...]}}
 
+A valuation judgement travels as an envelope too, so ``valuation.dcf.run_dcf``
+can take its ``terminal_growth`` / ``exit_multiple``::
+
+    {"__assumption__": {"name": "terminal_growth", "value": 0.03, "basis": "...", "source": "..."}}
+
 A plain list stays a plain list, because most functions accept a sequence and
 coercing every list into a Series would break the ones that do not.
 """
 
 from __future__ import annotations
+
 
 import dataclasses
 import inspect
@@ -56,13 +62,15 @@ import math
 from enum import Enum
 from typing import Any
 
-from src.agent.tools import BaseTool
+from src.tools.tool_errors import tool_error
+from src.agent.tools import BaseTool, FileBoundTool
 
 __all__ = ["ALLOWED_MODULES", "QuantlibCallTool"]
 
 #: Short name -> dotted module path. A caller names the short form; nothing a
 #: caller sends is ever handed to ``importlib``.
 ALLOWED_MODULES: dict[str, str] = {
+    "units": "src.quantlib.units",
     "options": "src.quantlib.options",
     "fixedincome": "src.quantlib.fixedincome",
     "credit": "src.quantlib.credit",
@@ -71,10 +79,13 @@ ALLOWED_MODULES: dict[str, str] = {
     "var_backtest": "src.quantlib.var_backtest",
     "attribution": "src.quantlib.attribution",
     "impact": "src.quantlib.impact",
+    "indicators": "src.quantlib.indicators",
     "fundmath": "src.quantlib.fundmath",
     "performance": "src.quantlib.performance",
     "eventstudy": "src.quantlib.eventstudy",
     "factormodel": "src.quantlib.factormodel",
+    "neutralization": "src.quantlib.neutralization",
+    "combination": "src.quantlib.combination",
     "multipletesting": "src.quantlib.multipletesting",
     "crossvalidation": "src.quantlib.crossvalidation",
     "valuation.dcf": "src.quantlib.valuation.dcf",
@@ -139,11 +150,11 @@ def _decode(value: Any) -> Any:
     """Turn JSON envelopes into the pandas objects some functions require.
 
     Args:
-        value: A decoded-JSON value, possibly a ``__series__`` or
-            ``__dataframe__`` envelope, possibly nested inside a container.
+        value: A decoded-JSON value, possibly a ``__series__``, ``__dataframe__``
+            or ``__assumption__`` envelope, possibly nested inside a container.
 
     Returns:
-        The value with any envelope replaced by the pandas object it describes.
+        The value with any envelope replaced by the object it describes.
 
     Raises:
         ValueError: If an envelope is malformed.
@@ -163,6 +174,13 @@ def _decode(value: Any) -> Any:
             return pd.DataFrame(
                 spec["data"], index=spec.get("index"), columns=spec.get("columns")
             )
+        if "__assumption__" in value:
+            from src.quantlib.valuation.contracts import Assumption
+
+            spec = value["__assumption__"]
+            if not isinstance(spec, dict) or not {"name", "value", "basis"} <= set(spec):
+                raise ValueError("__assumption__ needs 'name', 'value' and 'basis'")
+            return Assumption(name=spec["name"], value=spec["value"], basis=spec["basis"], source=spec.get("source"))
         return {k: _decode(v) for k, v in value.items()}
     if isinstance(value, list):
         return [_decode(v) for v in value]
@@ -172,7 +190,8 @@ def _decode(value: Any) -> Any:
 class _Budget:
     """Mutable leaf counter shared across one serialization pass."""
 
-    def __init__(self) -> None:
+    def __init__(self, limit: float = _MAX_RESULT_LEAVES) -> None:
+        self.limit = limit
         self.leaves = 0
         self.truncated = False
 
@@ -195,7 +214,7 @@ def _encode(value: Any, budget: _Budget) -> Any:
     import numpy as np
     import pandas as pd
 
-    if budget.leaves >= _MAX_RESULT_LEAVES:
+    if budget.leaves >= budget.limit:
         budget.truncated = True
         return "<truncated>"
 
@@ -214,38 +233,56 @@ def _encode(value: Any, budget: _Budget) -> Any:
         return value.value
     if isinstance(value, (np.integer, np.floating, np.bool_)):
         return _encode(value.item(), budget)
+
+    def sequence(values):
+        encoded = []
+        for item in values:
+            if budget.leaves >= budget.limit:
+                budget.truncated = True
+                break
+            encoded.append(_encode(item, budget))
+        return encoded
+
+    def mapping(items):
+        encoded = {}
+        for key, item in items:
+            if budget.leaves >= budget.limit:
+                budget.truncated = True
+                break
+            encoded[str(key)] = _encode(item, budget)
+        return encoded
+
     if isinstance(value, np.ndarray):
-        return [_encode(v, budget) for v in value.tolist()]
+        return sequence(value)
     if isinstance(value, pd.Series):
         return {
             "__series__": {
-                "index": [_encode(i, budget) for i in value.index.tolist()],
-                "values": [_encode(v, budget) for v in value.tolist()],
+                "index": sequence(value.index),
+                "values": sequence(value),
             }
         }
     if isinstance(value, pd.DataFrame):
         return {
             "__dataframe__": {
-                "index": [_encode(i, budget) for i in value.index.tolist()],
-                "columns": [str(c) for c in value.columns],
-                "data": [[_encode(v, budget) for v in row] for row in value.to_numpy().tolist()],
+                "index": sequence(value.index),
+                "columns": sequence(str(c) for c in value.columns),
+                "data": sequence(value.itertuples(index=False, name=None)),
             }
         }
     if dataclasses.is_dataclass(value) and not isinstance(value, type):
-        return {
-            f.name: _encode(getattr(value, f.name), budget)
-            for f in dataclasses.fields(value)
-        }
+        return mapping(
+            (f.name, getattr(value, f.name)) for f in dataclasses.fields(value)
+        )
     if isinstance(value, dict):
-        return {str(k): _encode(v, budget) for k, v in value.items()}
+        return mapping(value.items())
     if isinstance(value, (list, tuple, set, frozenset)):
-        return [_encode(v, budget) for v in value]
+        return sequence(value)
 
     budget.leaves += 1
     return str(value)
 
 
-class QuantlibCallTool(BaseTool):
+class QuantlibCallTool(FileBoundTool, BaseTool):
     """Call any public function of the tested finance-math layer."""
 
     name = "quantlib_call"
@@ -256,15 +293,21 @@ class QuantlibCallTool(BaseTool):
         "VaR/CVaR/EVT and VaR backtesting (Kupiec/Christoffersen/Basel), "
         "Brinson-Fachler attribution, market impact, fund maths "
         "(XIRR/MOIC/DPI/TVPI/PME/waterfalls), TWR/Dietz/MWR, event studies "
-        "(CAR/CAAR/Patell/BMP), style factor models, deflated Sharpe and PBO, "
+        "(CAR/CAAR/Patell/BMP), style factor models, cross-sectional OLS/WLS "
+        "factor neutralization and PCA at any observation frequency, "
+        "multi-factor combination with walk-forward IC weights, "
+        "deflated Sharpe and PBO, "
         "purged cross-validation, and the valuation engine (DCF / comps / "
-        "three-statement). Read-only and pure-compute: it fetches no data and "
-        "writes no files. Start with action='list' to see modules, then "
-        "action='list' with a module to see its functions, then "
-        "action='describe' for a signature. "
+        "three-statement). Load the `quantlib-index` skill for the complete function index. "
+        "Computes from supplied values or saved JSON/CSV observations; "
+        "no network or shell. Use action='call' with the indexed module and function. "
+        "Use action='describe' only when the loaded index lacks a signature. "
+        "For named rate comparisons, units.compare_rates returns higher/lower/equal and signed differences in explicit units; "
+        "use left_label/right_label and file references for saved values. "
         'Example: quantlib_call(action="call", module="risk", '
         'function="historical_var", kwargs={"returns": [0.01, -0.02], "confidence": 0.95}).'
     )
+    catalog_summary = "Run tested finance-math functions: options, bonds, VaR, attribution, event studies, factor models, fund returns, DCF."
     is_readonly = True
     repeatable = True
     parameters = {
@@ -291,13 +334,20 @@ class QuantlibCallTool(BaseTool):
                 "type": "string",
                 "description": "Public function name. Required for 'describe' and 'call'.",
             },
+            "run_dir": {"type": "string", "description": "Calculation workspace for saved inputs/results; supplied automatically in agent sessions."},
             "kwargs": {
                 "type": "object",
                 "description": (
                     "Keyword arguments. Pass an indexed pandas Series as "
                     '{"__series__": {"index": [...], "values": [...]}} and a '
                     'DataFrame as {"__dataframe__": {"index": [...], '
-                    '"columns": [...], "data": [[...]]}}; a plain list stays a list.'
+                    '"columns": [...], "data": [[...]]}}; a plain list stays a list. '
+                    'Or use {"__data_ref__": {"path": "<result_file.path>", '
+                    '"pointer": "/NVDA.US", "column": "close", '
+                    '"index": "trade_date", "transform": "pct_change"}}. '
+                    'JSON pointer selects records/values; CSV needs no pointer. '
+                    'Fetch max_rows=0 for consecutive returns. Omit transform for levels; '
+                    'select=last returns the final scalar. Optional sha256 verifies file identity.'
                 ),
                 "default": {},
             },
@@ -335,7 +385,7 @@ class QuantlibCallTool(BaseTool):
 
             if action == "describe":
                 return self._describe(str(module_name), str(function_name), func)
-            return self._call(str(module_name), str(function_name), func, kwargs.get("kwargs") or {})
+            return self._call(str(module_name), str(function_name), func, kwargs.get("kwargs") or {}, kwargs.get("run_dir"))
         except Exception as exc:  # noqa: BLE001 - envelope, never raise to the loop
             return self._error(f"{type(exc).__name__}: {exc}")
 
@@ -408,12 +458,15 @@ class QuantlibCallTool(BaseTool):
             ensure_ascii=False,
         )
 
-    def _call(self, module_name: str, function_name: str, func: Any, raw_kwargs: Any) -> str:
+    def _call(self, module_name: str, function_name: str, func: Any, raw_kwargs: Any, run_dir: str | None = None) -> str:
         """Run the function and serialize its result."""
         if not isinstance(raw_kwargs, dict):
             return self._error("'kwargs' must be an object")
         try:
-            decoded = {str(k): _decode(v) for k, v in raw_kwargs.items()}
+            from src.tools.data_refs import resolve_data_refs
+            sources: list[dict] = []
+            resolved = resolve_data_refs(raw_kwargs, run_dir, sources, roots=self.roots)
+            decoded = {str(k): _decode(v) for k, v in resolved.items()}
         except ValueError as exc:
             return self._error(f"bad argument envelope: {exc}")
 
@@ -432,12 +485,13 @@ class QuantlibCallTool(BaseTool):
             # change) is information, not a crash: surface it verbatim.
             return self._error(f"{type(exc).__name__}: {exc}")
 
-        budget = _Budget()
+        budget = _Budget(limit=math.inf if run_dir else _MAX_RESULT_LEAVES)
         payload = {
             "ok": True,
             "module": module_name,
             "function": function_name,
             "result": _encode(result, budget),
+            "input_sources": sources,
         }
         if budget.truncated:
             payload["truncated"] = True
@@ -445,9 +499,7 @@ class QuantlibCallTool(BaseTool):
                 f"result exceeded {_MAX_RESULT_LEAVES} values and was truncated; "
                 "narrow the inputs or request a summary statistic instead"
             )
-        return json.dumps(payload, ensure_ascii=False)
+        from src.product.result_artifacts import persist_calculation_result
+        return persist_calculation_result(json.dumps(payload, ensure_ascii=False), run_dir, roots=self.roots)
 
-    @staticmethod
-    def _error(message: str, **extra: Any) -> str:
-        """Build a uniform failure envelope."""
-        return json.dumps({"ok": False, "error": message, **extra}, ensure_ascii=False)
+    _error = staticmethod(tool_error)

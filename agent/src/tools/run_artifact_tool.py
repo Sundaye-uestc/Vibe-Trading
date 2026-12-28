@@ -32,8 +32,8 @@ import re
 from pathlib import Path
 from typing import Any
 
-from src.agent.tools import BaseTool
-from src.tools.path_utils import safe_run_dir
+from src.agent.tools import BaseTool, FileBoundTool
+from src.tools.path_utils import FileRoots, safe_run_dir
 
 # Serialized-envelope budget in UTF-8 bytes. MCP clients truncate large tool
 # results (50KB is a common default; raised harness limits reach 256KB); 120K
@@ -543,6 +543,7 @@ def read_run_artifact(
     offset: int = 0,
     max_rows: int = 1000,
     columns: list[str] | None = None,
+    *, roots: FileRoots | None = None,
 ) -> str:
     """Read one run artifact as structured, budget-bounded JSON.
 
@@ -575,7 +576,7 @@ def read_run_artifact(
         )
 
     try:
-        run_root = safe_run_dir(run_dir)
+        run_root = safe_run_dir(run_dir, roots=roots)
     except ValueError as exc:
         return _error(str(exc), "Pass the run_dir a backtest/tool call returned.")
 
@@ -652,7 +653,7 @@ def read_run_artifact(
     return _fit_rows_payload(envelope_base, page, offset, total_rows, budget)
 
 
-class RunArtifactTool(BaseTool):
+class RunArtifactTool(FileBoundTool, BaseTool):
     """Chunked/downsampled reader for backtest run artifacts."""
 
     name = "read_run_artifact"
@@ -723,4 +724,5 @@ class RunArtifactTool(BaseTool):
             offset=kwargs.get("offset", 0),
             max_rows=kwargs.get("max_rows", 1000),
             columns=kwargs.get("columns"),
+            roots=self.roots,
         )

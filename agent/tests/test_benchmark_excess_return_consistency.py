@@ -12,10 +12,13 @@ from __future__ import annotations
 
 import pandas as pd
 import pytest
+import yaml
 
 from backtest.benchmark import BenchmarkResult
 from backtest.engines.china_a import ChinaAEngine
+from backtest.loaders import local_loader
 from backtest.metrics import bar_returns, buy_and_hold_return
+from backtest.runner import _AutoLoader, fetch_data_map
 
 
 class _FakeLoader:
@@ -97,8 +100,7 @@ def test_excess_return_matches_corrected_benchmark_return(monkeypatch, tmp_path)
 
 
 def test_excess_return_unaffected_when_no_external_benchmark(tmp_path):
-    """No config["benchmark"] set: benchmark_metadata stays empty, so the fix
-    must not touch excess_return at all on the ordinary, unconfigured path."""
+    """Only the loaded symbol contributes to the unconfigured reference."""
     dates = pd.bdate_range("2026-01-05", periods=3)
     bars = pd.DataFrame(
         {
@@ -111,7 +113,7 @@ def test_excess_return_unaffected_when_no_external_benchmark(tmp_path):
         index=dates,
     )
     config = {
-        "codes": ["000001.SZ"],
+        "codes": ["000002.SZ", "000001.SZ"],
         "start_date": str(dates[0].date()),
         "end_date": str(dates[-1].date()),
         "source": "tushare",
@@ -121,5 +123,94 @@ def test_excess_return_unaffected_when_no_external_benchmark(tmp_path):
     engine = ChinaAEngine({"initial_cash": 1_000_000.0})
     metrics = engine.run_backtest(config, _FakeLoader(bars), _FlatSignal(), tmp_path)
 
-    assert "benchmark_return" not in metrics or metrics.get("benchmark_ticker") is None
+    assert metrics["benchmark_kind"] == "equal_weight"
+    assert "benchmark_ticker" not in metrics
+    assert metrics["benchmark_label"] == "equal-weight basket (000001.SZ)"
     assert metrics["excess_return"] == pytest.approx(0.0)
+
+
+def test_signed_price_policy_applies_to_the_lazily_loaded_benchmark(monkeypatch, tmp_path):
+    dates = pd.bdate_range("2026-01-05", periods=4)
+    sources = []
+    for symbol, prices in (("000001.SZ", [10.0] * 4), ("BENCH", [10.0, -2.0, -3.0, -5.0])):
+        csv_path = tmp_path / f"{symbol}.csv"
+        pd.DataFrame(
+            {
+                "date": dates,
+                "open": prices,
+                "high": prices,
+                "low": prices,
+                "close": prices,
+                "volume": [1_000] * 4,
+            }
+        ).to_csv(csv_path, index=False)
+        sources.append({"symbol": symbol, "type": "csv", "path": str(csv_path)})
+    config_path = tmp_path / "data.yaml"
+    config_path.write_text(yaml.safe_dump({"sources": sources}), encoding="utf-8")
+    monkeypatch.setattr(local_loader, "_CONFIG_PATH", config_path)
+
+    def run(label: str, allow: bool):
+        run_dir = tmp_path / label
+        run_dir.mkdir()
+        config = _config(run_dir, dates) | {"source": "local", "allow_nonpositive_prices": allow}
+        fetched = fetch_data_map(config)
+        assert set(fetched.data_map) == {"000001.SZ"}
+        loader = _AutoLoader(fetched.data_map, inner=fetched.loader, name="local")
+        return ChinaAEngine(config).run_backtest(config, loader, _FlatSignal(), run_dir)
+
+    assert run("strict-before", False)["benchmark_kind"] == "equal_weight"
+    signed = run("signed", True)
+    assert signed["benchmark_kind"] == "external"
+    assert signed["benchmark_ticker"] == "BENCH"
+    assert signed["benchmark_return"] == pytest.approx(-1.5)
+    assert signed["excess_return"] == pytest.approx(1.5)
+    assert run("strict-after", False)["benchmark_kind"] == "equal_weight"
+
+
+@pytest.mark.parametrize(
+    "opens,closes,warmup,expected",
+    [
+        # #2548: bought at the first open (10), marked at 12, although the
+        # first close of the fetch is negative.
+        ([10.0, 8.0, 10.0, 12.0], [-2.0, 8.0, 10.0, 12.0], 0, 0.2),
+        # A negative close inside the warm-up never reaches the scored window.
+        ([1.0, 1.0, 10.0, 11.0], [-1.0, 5.0, 10.0, 12.0], 2, 0.2),
+    ],
+)
+def test_signed_benchmark_with_a_negative_first_close_is_kept(
+    monkeypatch, tmp_path, opens, closes, warmup, expected
+):
+    dates = pd.bdate_range("2026-01-05", periods=4)
+    sources = []
+    for symbol, open_, close in (
+        ("000001.SZ", [10.0] * 4, [10.0] * 4),
+        ("BENCH", opens, closes),
+    ):
+        csv_path = tmp_path / f"{symbol}.csv"
+        pd.DataFrame(
+            {
+                "date": dates,
+                "open": open_,
+                "high": [max(pair) for pair in zip(open_, close)],
+                "low": [min(pair) for pair in zip(open_, close)],
+                "close": close,
+                "volume": [1_000] * 4,
+            }
+        ).to_csv(csv_path, index=False)
+        sources.append({"symbol": symbol, "type": "csv", "path": str(csv_path)})
+    config_path = tmp_path / "data.yaml"
+    config_path.write_text(yaml.safe_dump({"sources": sources}), encoding="utf-8")
+    monkeypatch.setattr(local_loader, "_CONFIG_PATH", config_path)
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    config = _config(run_dir, dates) | {"source": "local", "allow_nonpositive_prices": True}
+    if warmup:
+        config["warmup_bars"] = warmup
+    fetched = fetch_data_map(config)
+    loader = _AutoLoader(fetched.data_map, inner=fetched.loader, name="local")
+
+    metrics = ChinaAEngine(config).run_backtest(config, loader, _FlatSignal(), run_dir)
+
+    assert metrics["benchmark_kind"] == "external"
+    assert metrics["benchmark_return"] == pytest.approx(expected)
+    assert metrics["excess_return"] == pytest.approx(-expected)

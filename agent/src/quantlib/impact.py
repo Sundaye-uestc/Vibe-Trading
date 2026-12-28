@@ -34,6 +34,12 @@ is: a square-root impact function.
 
 from __future__ import annotations
 
+from decimal import Decimal
+from fractions import Fraction
+from math import ceil, floor
+from numbers import Real
+from typing import Any
+
 import numpy as np
 import pandas as pd
 from numpy.typing import ArrayLike
@@ -68,24 +74,74 @@ DEFAULT_DELAY_BARS = 1
 _BPS_PER_UNIT = 10_000.0
 
 
+def _execution_tick(price, direction, bps, size, volume, coefficient, tick: Decimal,
+                    *, bands: tuple[tuple[int, Decimal], ...] = ()) -> Decimal:
+    """Apply both impacts on validated bar inputs, rounding only the final tick.
+
+    The scalar research API returns floats. For a directed exchange rounding
+    even a one-ulp error at a grid boundary changes the execution by one tick.
+    Keep participation rational, including when size / volume repeats.
+    """
+    units = Fraction(str(price))
+    units *= 1 + direction * Fraction(str(bps)) / int(_BPS_PER_UNIT)
+    units *= 1 + direction * Fraction(str(coefficient)) * size / volume
+    # Select the grid after impact, before directed rounding. A boundary
+    # price belongs to both grids, so neither side needs a second rounding.
+    if bands:
+        if units < Fraction(1, 100) or units > bands[-1][0]:
+            raise ValueError("Execution price outside the exchange spread table")
+        tick = next(step for upper, step in bands if units <= upper)
+    units /= Fraction(tick)
+    return tick * (ceil(units) if direction > 0 else floor(units))
+
+
+def _scalar(value: Any, name: str) -> float:
+    """Return ``value`` as a float, refusing any container.
+
+    This module is scalar-only (see the module docstring). Broadcasting would
+    return an array of fills from a function documented to return one ``float``,
+    and a :class:`pandas.Series` would lose its index on the way out, so the
+    container is refused here rather than silently reshaped.
+
+    Args:
+        value: Candidate scalar.
+        name: Argument name, for the error message.
+
+    Returns:
+        ``value`` as a ``float``.
+
+    Raises:
+        TypeError: If ``value`` is not a real scalar -- a list, tuple, numpy
+            array (0-d included), or pandas object. ``bool`` is refused too: it
+            is a :class:`numbers.Real` by inheritance, but a price or a size
+            given as ``True`` is a caller error, not a 1.0.
+    """
+    if isinstance(value, bool) or not isinstance(value, Real):
+        raise TypeError(
+            f"{name} must be a real scalar, got {type(value).__name__}; "
+            "this module is scalar-only and does not broadcast"
+        )
+    return float(value)
+
+
 def _check_order(price: ArrayLike, direction: int) -> np.ndarray:
     """Validate the price and side shared by every price-impact model.
 
     Args:
-        price: Reference price before impact; scalar or array-like.
+        price: Reference price before impact; a scalar.
         direction: 1 to buy, -1 to sell.
 
     Returns:
-        ``price`` as a float array (0-d for a scalar input).
+        ``price`` as a 0-d float array.
 
     Raises:
-        ValueError: If any ``price`` is not strictly positive, or if
-            ``direction`` is anything other than 1 or -1. Direction multiplies
-            the impact, so a value such as 2 would silently double the modelled
-            cost.
+        TypeError: If ``price`` is not a real scalar.
+        ValueError: If ``price`` is not strictly positive, or if ``direction``
+            is anything other than 1 or -1. Direction multiplies the impact, so
+            a value such as 2 would silently double the modelled cost.
     """
-    prices = np.asarray(price, dtype=float)
-    if not np.all(prices > 0.0):
+    prices = np.asarray(_scalar(price, "price"), dtype=float)
+    if not np.all(np.isfinite(prices)) or not np.all(prices > 0.0):
         raise ValueError(f"price must be strictly positive, got {price!r}")
     if direction not in (1, -1):
         raise ValueError(f"direction must be 1 (buy) or -1 (sell), got {direction!r}")
@@ -100,18 +156,19 @@ def _participation_rate(volume_traded: ArrayLike, adv: ArrayLike) -> np.ndarray:
         adv: Average daily volume, strictly positive.
 
     Returns:
-        ``volume_traded / adv``, broadcast over both arguments.
+        ``volume_traded / adv`` as a 0-d float array.
 
     Raises:
-        ValueError: If any ``volume_traded`` is negative or any ``adv`` is not
-            strictly positive. A zero ``adv`` means the instrument does not
-            trade, for which no impact model has an answer.
+        TypeError: If either argument is not a real scalar.
+        ValueError: If ``volume_traded`` is negative or ``adv`` is not strictly
+            positive. A zero ``adv`` means the instrument does not trade, for
+            which no impact model has an answer.
     """
-    volumes = np.asarray(volume_traded, dtype=float)
-    advs = np.asarray(adv, dtype=float)
-    if not np.all(volumes >= 0.0):
+    volumes = np.asarray(_scalar(volume_traded, "volume_traded"), dtype=float)
+    advs = np.asarray(_scalar(adv, "adv"), dtype=float)
+    if not np.all(np.isfinite(volumes)) or not np.all(volumes >= 0.0):
         raise ValueError(f"volume_traded must be non-negative, got {volume_traded!r}")
-    if not np.all(advs > 0.0):
+    if not np.all(np.isfinite(advs)) or not np.all(advs > 0.0):
         raise ValueError(f"adv must be strictly positive, got {adv!r}")
     return volumes / advs
 
@@ -162,12 +219,14 @@ def fixed_slippage(price: float, direction: int, bps: float = DEFAULT_SLIPPAGE_B
         The fill price after slippage: worse than ``price`` for both sides.
 
     Raises:
+        TypeError: If any argument is not a real scalar; this model does not
+            broadcast.
         ValueError: If ``price`` is not strictly positive, ``direction`` is not 1
             or -1, or ``bps`` is negative.
     """
     prices = _check_order(price, direction)
-    rates = np.asarray(bps, dtype=float)
-    if not np.all(rates >= 0.0):
+    rates = np.asarray(_scalar(bps, "bps"), dtype=float)
+    if not np.all(np.isfinite(rates)) or not np.all(rates >= 0.0):
         raise ValueError(f"bps must be non-negative, got {bps!r}")
     return _fill(prices, direction, rates / _BPS_PER_UNIT)
 
@@ -197,13 +256,15 @@ def linear_impact(
         The fill price after impact.
 
     Raises:
+        TypeError: If any argument is not a real scalar; this model does not
+            broadcast.
         ValueError: If ``price`` is not strictly positive, ``direction`` is not 1
             or -1, ``volume_traded`` is negative, ``adv`` is not strictly
             positive, or ``impact_coeff`` is negative.
     """
     prices = _check_order(price, direction)
-    coeffs = np.asarray(impact_coeff, dtype=float)
-    if not np.all(coeffs >= 0.0):
+    coeffs = np.asarray(_scalar(impact_coeff, "impact_coeff"), dtype=float)
+    if not np.all(np.isfinite(coeffs)) or not np.all(coeffs >= 0.0):
         raise ValueError(f"impact_coeff must be non-negative, got {impact_coeff!r}")
     return _fill(prices, direction, coeffs * _participation_rate(volume_traded, adv))
 
@@ -238,16 +299,18 @@ def sqrt_impact(
         The fill price after impact.
 
     Raises:
+        TypeError: If any argument is not a real scalar; this model does not
+            broadcast.
         ValueError: If ``price`` is not strictly positive, ``direction`` is not 1
             or -1, ``volume_traded`` is negative, ``adv`` is not strictly
             positive, or ``volatility`` or ``eta`` is negative.
     """
     prices = _check_order(price, direction)
-    vols = np.asarray(volatility, dtype=float)
-    etas = np.asarray(eta, dtype=float)
-    if not np.all(vols >= 0.0):
+    vols = np.asarray(_scalar(volatility, "volatility"), dtype=float)
+    etas = np.asarray(_scalar(eta, "eta"), dtype=float)
+    if not np.all(np.isfinite(vols)) or not np.all(vols >= 0.0):
         raise ValueError(f"volatility must be non-negative, got {volatility!r}")
-    if not np.all(etas >= 0.0):
+    if not np.all(np.isfinite(etas)) or not np.all(etas >= 0.0):
         raise ValueError(f"eta must be non-negative, got {eta!r}")
     impact = etas * vols * np.sqrt(_participation_rate(volume_traded, adv))
     return _fill(prices, direction, impact)

@@ -59,7 +59,7 @@ from typing import Optional
 
 import pandas as pd
 
-from backtest.engines.base import BaseEngine
+from backtest.engines.base import BaseEngine, _historical_close, _tick_size
 
 logger = logging.getLogger(__name__)
 
@@ -99,13 +99,7 @@ def hose_tick_size(price: float) -> float:
     Returns:
         The tick unit in VND. Prices at or below zero take the finest tick.
     """
-    tick = HOSE_TICK_TABLE[0][1]
-    for lower, unit in HOSE_TICK_TABLE:
-        if price >= lower:
-            tick = unit
-        else:
-            break
-    return tick
+    return _tick_size(price, HOSE_TICK_TABLE)
 
 
 def hose_round_down(price: float) -> float:
@@ -241,21 +235,7 @@ def hose_base_price(
         The reference price in VND, or ``None`` when no historical close is
         reachable (first bar of a run, or a rule book with no panel).
     """
-    candidate: Optional[float] = None
-    if "pre_close" in bar.index:
-        raw = bar["pre_close"]
-        if pd.notna(raw) and float(raw) > 0:
-            candidate = float(raw)
-
-    if candidate is None:
-        close_arr = getattr(state, "_close_arr", None)
-        col = getattr(state, "_code_to_col", {}).get(symbol)
-        row = getattr(state, "_bar_idx", 0) - 1
-        if close_arr is not None and col is not None and row >= 0:
-            raw = close_arr[row, col]
-            if pd.notna(raw) and float(raw) > 0:
-                candidate = float(raw)
-
+    candidate = _historical_close(state, symbol, bar)
     return None if candidate is None else hose_round_down(candidate)
 
 
@@ -313,12 +293,11 @@ def hose_can_execute(
             )
         return True
 
-    open_price = float(bar.get("open", bar.get("close", 0.0)) or 0.0)
-    if open_price <= 0:
+    fill_price = rules.prospective_fill_price(bar, direction or -1)
+    if fill_price is None:
         return True  # order sizing rejects non-positive prices downstream
 
     upper, lower = hose_price_limits(base_price, float(rules.price_limit))
-    fill_price = rules.apply_slippage(open_price, direction if direction else -1)
     if direction == 1 and fill_price >= upper - _PRICE_EPS:
         return False  # giá trần: no ask to buy from
     if direction == 0 and fill_price <= lower + _PRICE_EPS:
@@ -418,17 +397,6 @@ class VietnamEquityEngine(BaseEngine):
         # This engine owns both the run state and the rule parameters. A
         # composite run splits them; see :func:`hose_can_execute`.
         return hose_can_execute(self, self, symbol, direction, bar)
-
-    def _is_settled(self, symbol: str) -> bool:
-        """Return whether *symbol*'s open position has cleared settlement.
-
-        Args:
-            symbol: Symbol whose position is being closed.
-
-        Returns:
-            True when the position may be sold on this bar.
-        """
-        return hose_settlement_ok(self, self, symbol)
 
     def _base_price(self, symbol: str, bar: pd.Series) -> Optional[float]:
         """Resolve this run's reference price (giá tham chiếu) for *symbol*.

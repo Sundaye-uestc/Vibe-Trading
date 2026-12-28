@@ -22,7 +22,7 @@ from backtest.validation import (
     monte_carlo_test,
     run_validation,
     walk_forward_analysis,
-    write_validation_json,
+    write_report_json,
 )
 
 
@@ -106,7 +106,7 @@ class TestMonteCarlo:
         trades = _make_trades([100, -50, 200, -30, 150])
         result = monte_carlo_test(trades, 1_000_000, n_simulations=n_simulations)
         assert "error" in result
-        assert result["p_value_sharpe"] == 1.0
+        assert "p_value_sharpe" not in result
 
     @pytest.mark.parametrize("seed", [-1, 1.5, "42", True])
     def test_invalid_seed_errors(self, seed: object) -> None:
@@ -120,6 +120,22 @@ class TestMonteCarlo:
         r1 = monte_carlo_test(trades, 1_000_000, n_simulations=100, seed=42)
         r2 = monte_carlo_test(trades, 1_000_000, n_simulations=100, seed=42)
         assert r1["p_value_sharpe"] == r2["p_value_sharpe"]
+
+    def test_actual_sharpe_respects_bars_per_year(self) -> None:
+        # actual_sharpe must annualise with the caller's bars_per_year, not a
+        # hardcoded 252 -- otherwise it silently disagrees with
+        # bootstrap_sharpe_ci's Sharpe on a crypto (365) or forex (260) run
+        # in the same validation report.
+        trades = _make_trades([100, -50, 200, -30, 150, -80, 120, -40, 90, -20])
+        default = monte_carlo_test(trades, 1_000_000, n_simulations=50, seed=1)
+        crypto = monte_carlo_test(
+            trades, 1_000_000, n_simulations=50, seed=1, bars_per_year=365
+        )
+        assert default["actual_sharpe"] != crypto["actual_sharpe"]
+        expected_ratio = (365 / 252) ** 0.5
+        assert crypto["actual_sharpe"] == pytest.approx(
+            default["actual_sharpe"] * expected_ratio, abs=1e-3
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -291,6 +307,20 @@ class TestRunValidation:
         assert "bootstrap" in result
         assert "monte_carlo" not in result
 
+    def test_monte_carlo_respects_run_validations_bars_per_year(self) -> None:
+        # run_validation resolves bars_per_year once and threads it into
+        # bootstrap/walk_forward already; monte_carlo must receive the same
+        # value instead of silently annualising at a hardcoded 252.
+        eq = _make_equity(100)
+        trades = _make_trades([100, -50, 200, -30, 150, -80, 120, -40, 90, -20])
+        config = {"validation": {"monte_carlo": {"n_simulations": 50, "seed": 1}}}
+        default = run_validation(config, eq, trades, 1_000_000, bars_per_year=252)
+        crypto = run_validation(config, eq, trades, 1_000_000, bars_per_year=365)
+        expected_ratio = (365 / 252) ** 0.5
+        assert crypto["monte_carlo"]["actual_sharpe"] == pytest.approx(
+            default["monte_carlo"]["actual_sharpe"] * expected_ratio, abs=1e-3
+        )
+
     @pytest.mark.parametrize(
         ("section", "field", "value"),
         [
@@ -340,7 +370,7 @@ class TestWriteValidationJson:
                 "n_trades": 3,
             }
         }
-        written = write_validation_json(out, results)
+        written = write_report_json(out, results)
 
         text = out.read_text(encoding="utf-8")
         assert "NaN" not in text
@@ -353,7 +383,7 @@ class TestWriteValidationJson:
 
     def test_creates_parent_dir(self, tmp_path: Path) -> None:
         out = tmp_path / "does" / "not" / "exist" / "validation.json"
-        write_validation_json(out, {"ok": 1.0})
+        write_report_json(out, {"ok": 1.0})
         assert out.is_file()
         assert _strict_json_load(out.read_text(encoding="utf-8")) == {"ok": 1.0}
 
@@ -381,7 +411,7 @@ class TestWriteValidationJson:
         }
         out = tmp_path / "validation.json"
 
-        written = write_validation_json(out, results)
+        written = write_report_json(out, results)
 
         parsed = _strict_json_load(out.read_text(encoding="utf-8"))
         assert parsed["monte_carlo"]["n_simulations"] == 2
@@ -452,3 +482,36 @@ class TestBarsPerYearNone:
             bars_per_year=None,
         )
         assert "bootstrap" in result
+
+
+@pytest.mark.parametrize("pnls", [[-150, -25, -25], [100, -150, 100], [float('nan'), 10, 20]])
+def test_unmeasurable_monte_carlo_has_no_numeric_result(tmp_path, pnls):
+    from evals.grounding.evidence import _summary_scalars
+
+    result = monte_carlo_test(_make_trades(pnls), 100, n_simulations=50, seed=42)
+    assert set(result) == {"error"}
+    path = tmp_path / "validation.json"
+    write_report_json(path, {"monte_carlo": result})
+    assert _summary_scalars(path) == []
+
+
+@pytest.mark.parametrize("kwargs", [{"n_simulations": 0}, {"seed": -1}, {}])
+def test_invalid_monte_carlo_request_has_no_p_value(kwargs):
+    result = monte_carlo_test(_make_trades([10, -5]), 100, **kwargs)
+    assert set(result) == {"error"}
+
+
+@pytest.mark.parametrize("bad", [0.0, -50.0, float("inf"), -float("inf")])
+def test_validation_rejects_nonpositive_or_infinite_observed_equity(bad):
+    equity = pd.Series([100, 110, 105, bad, 115, 120, 125, 130],
+                       index=pd.bdate_range("2026-01-01", periods=8))
+    for result in (bootstrap_sharpe_ci(equity, n_bootstrap=20),
+                   walk_forward_analysis(equity, [], n_windows=2)):
+        assert set(result) == {"error"}
+
+
+@pytest.mark.parametrize("initial", [0, -1, float("nan"), float("inf")])
+def test_validation_requires_positive_finite_starting_capital(initial):
+    equity = _make_equity(20)
+    assert set(bootstrap_sharpe_ci(equity, n_bootstrap=20, initial_capital=initial)) == {"error"}
+    assert set(monte_carlo_test(_make_trades([10, 20, 30]), initial, n_simulations=20)) == {"error"}

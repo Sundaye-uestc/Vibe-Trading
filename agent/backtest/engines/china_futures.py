@@ -12,18 +12,13 @@ Market rules (exchange-level, CFFEX / SHFE / DCE / ZCE / INE / GFEX):
 
 from __future__ import annotations
 
-import logging
 import re
-from typing import Any, Dict, Hashable, Mapping, TypeVar
+from typing import Any, Dict
 
 import pandas as pd
 
 from backtest.engines.china_a import _blocked_by_limit
 from backtest.engines.futures_base import FuturesBaseEngine
-
-logger = logging.getLogger(__name__)
-
-_T = TypeVar("_T")
 
 
 # ── Contract multiplier lookup ──
@@ -95,6 +90,7 @@ _COMMISSION: dict[str, tuple[str, float]] = {
     "IH": ("rate", 0.000023), "IM": ("rate", 0.000023),
     # CFFEX bonds
     "T": ("fixed", 3.0), "TF": ("fixed", 3.0), "TS": ("fixed", 3.0),
+    "TL": ("fixed", 3.0),
     # Metals
     "au": ("fixed", 10.0), "ag": ("fixed", 3.0), "cu": ("fixed", 5.0),
     "al": ("fixed", 3.0), "zn": ("fixed", 3.0), "ni": ("fixed", 3.0),
@@ -160,7 +156,8 @@ class ChinaFuturesEngine(FuturesBaseEngine):
     Config keys:
       - slippage: default 0.0005
       - margin_rate_override: override margin rate for all products
-      - commission_override: override commission for all products
+      - commission_override: commission rate on notional (price x contract
+        multiplier) for all products, replacing the product table
     """
 
     #: (product, field) -> the generic constant this run was priced on. A
@@ -168,6 +165,8 @@ class ChinaFuturesEngine(FuturesBaseEngine):
     #: (#1393), so the run has to say which numbers were assumed rather than
     #: looked up. Recording, not changing: every number stays what it was.
     _pricing_defaults: Dict[tuple[str, str], Any]
+
+    _pricing_region = "China"
 
     def __init__(self, config: dict):
         self._pricing_defaults = {}
@@ -190,56 +189,6 @@ class ChinaFuturesEngine(FuturesBaseEngine):
         self.slippage_rate: float = config.get("slippage", 0.0005)
         self._margin_rate_override = margin_override if margin_override else None
         self._commission_override = config.get("commission_override")
-
-    def _priced(
-        self,
-        table: Mapping[str, _T],
-        product: str,
-        default: _T,
-        field: str,
-    ) -> _T:
-        """Look a product up, recording the miss when it falls back.
-
-        A product absent from one of the tables is priced on a generic
-        constant that looks exactly like data in the output. This returns the
-        same value the plain ``table.get(product, default)`` returned before
-        and additionally remembers the miss, so the run can state which of its
-        numbers were assumed.
-
-        Args:
-            table: One of the product tables in this module.
-            product: Product code as ``_extract_product`` spells it.
-            default: The generic constant used when the product is absent.
-            field: Name of the field, as reported in ``pricing_assumptions``.
-
-        Returns:
-            The table entry, or ``default`` when the product is not listed.
-        """
-        if product in table:
-            return table[product]
-        key = (product, field)
-        if key not in self._pricing_defaults:
-            self._pricing_defaults[key] = default
-            logger.warning(
-                "China futures product %r has no %s entry; pricing it on the "
-                "generic default %r. The backtest reports this under "
-                "pricing_assumptions.",
-                product,
-                field,
-                default,
-            )
-        return default
-
-    def _engine_diagnostics(self) -> Dict[str, Any]:
-        """Report every table lookup this run priced on a generic default."""
-        if not self._pricing_defaults:
-            return {}
-        return {
-            "pricing_assumptions": [
-                {"product": product, "field": field, "value": value}
-                for (product, field), value in sorted(self._pricing_defaults.items())
-            ]
-        }
 
     def can_execute(self, symbol: str, direction: int, bar: pd.Series) -> bool:
         """China futures: T+0, both directions, price-limit enforced.
@@ -281,7 +230,12 @@ class ChinaFuturesEngine(FuturesBaseEngine):
         asymmetry (some products charge different rates for close-today).
         """
         if self._commission_override is not None:
-            return size * price * self._commission_override
+            # ``size`` counts contracts, so the rate applies to the contract's
+            # notional, the same as a table rate (#2502).
+            return (
+                size * price * self.get_contract_multiplier(self._active_symbol)
+                * self._commission_override
+            )
         return self.calc_commission_for_symbol(self._active_symbol, size, price, is_open)
 
     def calc_commission_for_symbol(

@@ -54,7 +54,7 @@ from typing import Optional
 
 import pandas as pd
 
-from backtest.engines.base import BaseEngine
+from backtest.engines.base import BaseEngine, _historical_close, _tick_size
 
 logger = logging.getLogger(__name__)
 
@@ -87,13 +87,7 @@ def krx_tick_size(price: float) -> float:
         The tick unit (KRW) for the band containing *price*; bands are
         lower-bound inclusive (``이상`` / ``미만``), so 2,000 KRW -> 5 KRW.
     """
-    tick = KRX_TICK_TABLE[0][1]
-    for lower, unit in KRX_TICK_TABLE:
-        if price >= lower:
-            tick = unit
-        else:
-            break
-    return tick
+    return _tick_size(price, KRX_TICK_TABLE)
 
 
 def krx_round_down(price: float) -> float:
@@ -215,12 +209,11 @@ class KoreaEquityEngine(BaseEngine):
                 )
             return True
 
-        open_price = float(bar.get("open", bar.get("close", 0.0)) or 0.0)
-        if open_price <= 0:
+        fill_price = self.prospective_fill_price(bar, direction or -1)
+        if fill_price is None:
             return True  # order sizing rejects non-positive prices downstream
 
         upper, lower = krx_price_limits(base_price, float(self.price_limit))
-        fill_price = self.apply_slippage(open_price, direction if direction else -1)
         if direction == 1 and fill_price >= upper - _PRICE_EPS:
             return False  # limit-up (상한가): no ask to buy from
         if direction == 0 and fill_price <= lower + _PRICE_EPS:
@@ -249,21 +242,7 @@ class KoreaEquityEngine(BaseEngine):
             The base price in KRW, or ``None`` when no historical close is
             reachable (first bar of a run, or a composite sub-engine).
         """
-        candidate: Optional[float] = None
-        if "pre_close" in bar.index:
-            raw = bar["pre_close"]
-            if pd.notna(raw) and float(raw) > 0:
-                candidate = float(raw)
-
-        if candidate is None:
-            close_arr = getattr(self, "_close_arr", None)
-            col = getattr(self, "_code_to_col", {}).get(symbol)
-            row = getattr(self, "_bar_idx", 0) - 1
-            if close_arr is not None and col is not None and row >= 0:
-                raw = close_arr[row, col]
-                if pd.notna(raw) and float(raw) > 0:
-                    candidate = float(raw)
-
+        candidate = _historical_close(self, symbol, bar)
         return None if candidate is None else krx_round_up(candidate)
 
     def round_size(self, raw_size: float, price: float) -> float:

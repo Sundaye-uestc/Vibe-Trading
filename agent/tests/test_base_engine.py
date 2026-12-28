@@ -6,7 +6,7 @@ Uses ChinaAEngine as a concrete implementation since BaseEngine is abstract.
 from __future__ import annotations
 
 import json
-from dataclasses import FrozenInstanceError
+from dataclasses import FrozenInstanceError, replace
 
 import numpy as np
 import pandas as pd
@@ -269,7 +269,9 @@ def test_rebalance_rejects_same_direction_adjustment_with_changed_leverage():
     with pytest.raises(ValueError, match="leverage"):
         _run_adjustments(engine, {"A": [0.25, 0.50]})
     assert engine.capital == 750.0
-    assert engine.bar_positions == [{"A": _position(size=2.5)}]
+    assert engine.bar_positions == [
+        {"A": replace(_position(size=2.5), open_price=100.0, open_size=2.5)}
+    ]
 
 
 def test_rebalance_reduces_short_with_correct_signed_pnl():
@@ -962,3 +964,40 @@ def test_rebalance_scaled_away_sleeve_is_recorded_as_plan_rejection():
     assert sizes == {"A": 9.0}  # scaled to fit; B's leg dropped entirely
     assert engine.plan_rejections[("B", "zero_size")] == 1
     assert engine.bar_capitals[0] >= 0.0
+
+
+def test_mixed_exchange_alignment_preserves_instants_and_rejects_missing_clock():
+    ny = pd.date_range("2026-03-09 09:30", periods=3, freq="h", tz="America/New_York")
+    london = ny.tz_convert("Europe/London").as_unit("us")
+    frames = {code: pd.DataFrame({"open": 10., "close": 12.}, index=index)
+              for code, index in (("A", ny), ("B", london))}
+    signals = {code: frame.close * 0 for code, frame in frames.items()}
+    dates, close, _, _, _ = _align(frames, signals, ["A", "B"])
+    assert dates.equals(ny.tz_convert("UTC"))
+    assert close.eq(12.).all().all()
+    frames["B"].index = london.tz_localize(None)
+    with pytest.raises(ValueError, match="with and without a timezone"):
+        _align(frames, signals, ["A", "B"])
+
+
+@pytest.mark.parametrize("intraday", [False, True])
+def test_trade_and_equity_csv_preserve_the_same_session_or_instant(tmp_path, intraday):
+    dates, bars, close, targets = _fractional_fixture([0.2, 0.8, 0.8])
+    if intraday:
+        dates = pd.date_range("2026-03-09 09:30", periods=3, freq="h", tz="America/New_York")
+        bars.index = close.index = targets.index = dates
+    engine = _FractionalEngine()
+    engine._execute_bars(dates, {"AAPL.US": bars}, close, targets, ["AAPL.US"])
+    equity = pd.Series([999., 1000., 1001.], index=dates)
+    engine._write_artifacts(
+        tmp_path, {"AAPL.US": bars}, dates, equity, equity,
+        pd.Series(0., index=dates), targets, {}, ["AAPL.US"],
+    )
+    expected = [stamp.isoformat() if intraday else stamp.date().isoformat() for stamp in dates]
+    for name in ("equity", "positions", "target_positions", "ohlcv_AAPL.US"):
+        frame = pd.read_csv(tmp_path / "artifacts" / f"{name}.csv")
+        assert frame.iloc[:, 0].tolist() == expected
+    trades = pd.read_csv(tmp_path / "artifacts" / "trades.csv")
+    assert set(trades.timestamp) == {expected[0], expected[-1]}
+    first = pd.read_csv(tmp_path / "artifacts" / "equity.csv").iloc[0]
+    assert first.drawdown == pytest.approx(-0.001)

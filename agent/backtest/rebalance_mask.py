@@ -20,11 +20,13 @@ def validate_rebalance_mask(value: RebalanceMask) -> RebalanceMask:
         if not value.strip():
             raise ValueError("rebalance_mask offset alias must not be empty")
         try:
-            _ = to_offset(value)
+            offset = to_offset(value)
         except ValueError:
             raise ValueError(
                 f"rebalance_mask must be a pandas offset alias or ISO date list, got {value!r}"
             ) from None
+        if offset.n <= 0:
+            raise ValueError(f"rebalance_mask offset must be positive, got {value!r}")
         return value
     if not isinstance(value, list) or not value:
         raise ValueError(
@@ -57,9 +59,11 @@ def resolve_rebalance_dates(
 
     if isinstance(validated, str):
         offset = to_offset(validated)
-        # ``Timestamp.value`` and ``offset.nanos`` are always nanoseconds, so the
-        # bound array must be too. ``asi8`` is in the index's native unit --
-        # microseconds on pandas 3 -- which made every comparison off by 1000x.
+        # as_unit("ns"): asi8 is in the index's own storage unit (ns/us/ms/s
+        # since pandas 2.0), not always nanoseconds, while offset_nanos and
+        # Timestamp.value below are always nanoseconds. A non-ns index (the
+        # loader cache's duckdb/parquet round-trip can produce one) silently
+        # defeated this guard by comparing mismatched units.
         bounds: list[int] = dates.as_unit("ns").asi8.tolist()
         spacings = [
             current - previous
@@ -86,6 +90,8 @@ def resolve_rebalance_dates(
             selected.append(timestamp)
     else:
         selected = []
+        # See the as_unit("ns") note above: bisect_left below compares
+        # against Timestamp.value, which is always nanoseconds.
         bounds: list[int] = dates.as_unit("ns").asi8.tolist()
         for item in validated:
             requested = cast(pd.Timestamp, pd.Timestamp(item))

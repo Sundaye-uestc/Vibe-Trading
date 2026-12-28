@@ -1,6 +1,7 @@
-"""``/history``, ``/search``, ``/export`` — session lifecycle commands.
+"""Session lifecycle commands.
 
 * ``/history`` lists recent sessions (legacy ``cmd_sessions``).
+* ``/fork [turn_id] [title]`` creates an independent branch through the local API.
 * ``/search <query>`` runs FTS5 across the session store via
   :class:`src.session.search.SessionSearchIndex`.
 * ``/export`` is a placeholder — the rich export lives in the Web bubble.
@@ -8,6 +9,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 
 from rich.console import Console
@@ -33,6 +35,23 @@ def cmd_history(ctx: Any = None, *args: str) -> int:  # noqa: ARG001
     except Exception as exc:  # noqa: BLE001
         console.print(Text(f"/history failed: {exc}", style="bold red"))
         return 1
+
+
+def cmd_fork(ctx: Any = None, *args: str) -> int:
+    """Create the branch on the Web host, keeping the current REPL in place."""
+    from cli.commands.duplex import DuplexError, fork_current
+
+    console = _resolve_console()
+    if not getattr(ctx, "session_id", None):
+        console.print(Text("No active conversation to fork.", style="bold red"))
+        return 1
+    try:
+        sid = asyncio.run(fork_current(ctx.session_id, " ".join(args)))
+    except DuplexError as exc:
+        console.print(Text(str(exc), style="bold red"))
+        return 1
+    console.print(Text(f"Continue in the new branch with vibe-trading duplex --session {sid}"))
+    return 0
 
 
 def cmd_search(ctx: Any = None, *args: str) -> int:  # noqa: ARG001
@@ -80,6 +99,7 @@ def cmd_export(ctx: Any = None, *args: str) -> int:  # noqa: ARG001
 
 _DISPATCH = {
     "history": cmd_history,
+    "fork": cmd_fork,
     "search": cmd_search,
     "export": cmd_export,
 }
@@ -95,4 +115,4 @@ def run(ctx: Any = None, command: str = "history", *args: str) -> int:
     return handler(ctx, *args)
 
 
-__all__ = ["run", "cmd_history", "cmd_search", "cmd_export"]
+__all__ = ["run", "cmd_history", "cmd_fork", "cmd_search", "cmd_export"]

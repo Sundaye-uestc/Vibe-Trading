@@ -109,6 +109,7 @@ from src.api.state import (  # noqa: F401, E402
     _channel_runtime,
     _get_channel_runtime,
     _get_session_service,
+    _shutdown_services,
     _session_service,
 )
 
@@ -122,6 +123,7 @@ from src.api.channels_routes import (  # noqa: E402
 from src.api.scheduled_routes import (  # noqa: E402
     _start_scheduled_research_executor,
     _stop_scheduled_research_executor,
+    _stop_scheduled_research_on_shutdown,  # noqa: F401
 )
 
 
@@ -136,19 +138,12 @@ async def _run_startup_preflight() -> None:
     except Exception:  # pragma: no cover — best-effort
         logging.getLogger(__name__).warning("Legacy state migration failed", exc_info=True)
     run_preflight(console)
+    start_services()
     _start_scheduled_research_executor()
     from src.config.accessor import get_env_config
 
     if get_env_config().agent_tuning.vibe_trading_channels_auto_start:
         await _start_channel_runtime()
-
-
-async def _stop_scheduled_research_on_shutdown() -> None:
-    """Stop the scheduled research executor on server shutdown."""
-    try:
-        await _stop_channel_runtime()
-    finally:
-        await _stop_scheduled_research_executor()
 
 
 @asynccontextmanager
@@ -158,7 +153,7 @@ async def _lifespan(_: FastAPI) -> AsyncIterator[None]:
         await _run_startup_preflight()
         yield
     finally:
-        await _stop_scheduled_research_on_shutdown()
+        await _shutdown_services(_stop_channel_runtime, _stop_scheduled_research_executor)
 
 
 app = FastAPI(
@@ -296,7 +291,9 @@ from src.api.live_routes import (  # noqa: F401, E402
 
 # --- Alpha Zoo ---
 from src.api.alpha_routes import register_alpha_routes  # noqa: E402
-register_alpha_routes(app)
+from src.api.research_routes import register_research_routes, start_services  # noqa: E402
+register_alpha_routes(app, require_write_auth=require_settings_write_auth)
+register_research_routes(app)
 
 # --- Options analysis ---
 from src.api.options_routes import register_options_routes  # noqa: E402

@@ -17,9 +17,22 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Deque, Dict, Generator, List, Optional, Tuple
 
-from fastapi import Depends, FastAPI, HTTPException, Query, status
+from fastapi import Depends, FastAPI, HTTPException, Query
 from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
+
+from src.api._compat import _api_host, _host_validate_path_param
+from src.utils.json_values import finite_float, finite_json
+from src.api.run_artifacts import (
+    EQUITY_CURVE_MAX_POINTS,
+    build_run_preview,
+    equity_curve_from_rows,
+    load_backtest_metrics,
+)
+from src.reports import backtest as reports
+from src.reports.backtest import personal_summary as _personal_summary
+from src.tools.redaction import redact_text
+from src.ui_services import load_csv_records, load_json_file
 
 
 # ---------------------------------------------------------------------------
@@ -36,63 +49,6 @@ _FACTOR_MAX_ROWS_PER_CSV = 5000
 _FACTOR_MAX_TOTAL_ROWS = 20_000
 _FACTOR_MAX_GROUP_COLUMNS = 100
 
-
-def _load_json_file(path: Path) -> Optional[Dict[str, Any]]:
-    """Load JSON from disk if present."""
-    try:
-        if path.exists():
-            return json.loads(path.read_text(encoding="utf-8"))
-    except Exception:
-        pass
-    return None
-
-
-def _load_csv_to_dict(path: Path, limit: Optional[int] = None) -> List[Dict[str, Any]]:
-    """Load CSV rows into a list of dictionaries."""
-    try:
-        if not path.exists():
-            return []
-        with path.open("r", encoding="utf-8", newline="") as handle:
-            rows = [dict(row) for row in csv.DictReader(handle)]
-        if limit is not None:
-            rows = rows[:limit]
-        return rows
-    except Exception:
-        return []
-
-
-def _finite_float(value: Any) -> Optional[float]:
-    """Parse a finite float, returning ``None`` for invalid values.
-
-    Args:
-        value: Candidate numeric value.
-
-    Returns:
-        Parsed finite float, or ``None``.
-    """
-    try:
-        parsed = float(value)
-    except (TypeError, ValueError, OverflowError):
-        return None
-    return parsed if math.isfinite(parsed) else None
-
-
-def _sanitize_finite_json(value: Any) -> Any:
-    """Replace non-finite JSON numeric leaves with ``None`` recursively.
-
-    Args:
-        value: Parsed JSON value.
-
-    Returns:
-        JSON-compatible value without NaN or infinities.
-    """
-    if isinstance(value, float):
-        return value if math.isfinite(value) else None
-    if isinstance(value, dict):
-        return {key: _sanitize_finite_json(item) for key, item in value.items()}
-    if isinstance(value, list):
-        return [_sanitize_finite_json(item) for item in value]
-    return value
 
 
 def _claim_factor_artifact(
@@ -161,7 +117,7 @@ def _load_ic_series_csv(path: Path, row_limit: int) -> Tuple[List[Dict[str, Any]
                 date_value = row.get(date_col)
                 if date_value is None:
                     continue
-                ic_value = _finite_float(row.get("IC"))
+                ic_value = finite_float(row.get("IC"))
                 if ic_value is None:
                     continue
                 rows.append({"date": date_value, "ic": ic_value})
@@ -208,7 +164,7 @@ def _load_group_equity_csv(
                     continue
                 parsed: Dict[str, Any] = {"date": date_value}
                 for col in value_cols:
-                    numeric_value = _finite_float(row.get(col))
+                    numeric_value = finite_float(row.get(col))
                     if numeric_value is not None:
                         parsed[col] = numeric_value
                 rows.append(parsed)
@@ -230,7 +186,7 @@ def _load_factor_summary(path: Path) -> Tuple[Optional[Dict[str, Any]], bool]:
         payload = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(payload, dict):
             return None, True
-        return _sanitize_finite_json(payload), False
+        return finite_json(payload, stringify_keys=False), False
     except (OSError, UnicodeError, ValueError, RecursionError):
         return None, True
 
@@ -257,6 +213,7 @@ def _iter_factor_series_files(
     if not artifacts_dir.is_dir() or artifacts_dir.is_symlink() or max_results <= 0:
         return
 
+    published = reports.published_files(load_json_file(run_dir / "run_card.json"))
     pending: Deque[Tuple[Path, int]] = deque([(artifacts_dir, 0)])
     entries_seen = 0
     yielded = 0
@@ -278,7 +235,10 @@ def _iter_factor_series_files(
                         if entry.is_symlink():
                             continue
                         if entry.name == "ic_series.csv" and entry.is_file(follow_symlinks=False):
-                            yield Path(entry.path)
+                            marker = Path(entry.path)
+                            if published is not None and marker.relative_to(artifacts_dir).as_posix() not in published:
+                                continue
+                            yield marker
                             yielded += 1
                             if yielded >= max_results:
                                 return
@@ -316,6 +276,13 @@ def _scan_factor_results(run_dir: Path) -> List[Dict[str, Any]]:
     """
     artifacts_dir = run_dir / "artifacts"
     results: List[Dict[str, Any]] = []
+    published = reports.published_files(load_json_file(run_dir / "run_card.json"))
+
+    def claim(path, max_file_bytes, remaining_bytes):
+        if published is not None and path.relative_to(artifacts_dir).as_posix() not in published:
+            return False, 0, False
+        return _claim_factor_artifact(path, max_file_bytes=max_file_bytes, remaining_bytes=remaining_bytes)
+
     remaining_bytes = _FACTOR_MAX_TOTAL_ARTIFACT_BYTES
     remaining_rows = _FACTOR_MAX_TOTAL_ROWS
     for csv_path in _iter_factor_series_files(run_dir, max_results=_FACTOR_MAX_RESULTS):
@@ -328,7 +295,7 @@ def _scan_factor_results(run_dir: Path) -> List[Dict[str, Any]]:
 
         truncated: Dict[str, bool] = {}
         ic_rows: List[Dict[str, Any]] = []
-        ic_readable, ic_size, ic_degraded = _claim_factor_artifact(
+        ic_readable, ic_size, ic_degraded = claim(
             csv_path,
             max_file_bytes=_FACTOR_MAX_FILE_BYTES,
             remaining_bytes=remaining_bytes,
@@ -347,7 +314,7 @@ def _scan_factor_results(run_dir: Path) -> List[Dict[str, Any]]:
 
         summary: Optional[Dict[str, Any]] = None
         summary_path = directory / "ic_summary.json"
-        summary_readable, summary_size, summary_degraded = _claim_factor_artifact(
+        summary_readable, summary_size, summary_degraded = claim(
             summary_path,
             max_file_bytes=_FACTOR_MAX_SUMMARY_BYTES,
             remaining_bytes=remaining_bytes,
@@ -363,7 +330,7 @@ def _scan_factor_results(run_dir: Path) -> List[Dict[str, Any]]:
         equity_rows: List[Dict[str, Any]] = []
         equity_cols: List[str] = []
         equity_path = directory / "group_equity.csv"
-        equity_readable, equity_size, equity_degraded = _claim_factor_artifact(
+        equity_readable, equity_size, equity_degraded = claim(
             equity_path,
             max_file_bytes=_FACTOR_MAX_FILE_BYTES,
             remaining_bytes=remaining_bytes,
@@ -543,7 +510,7 @@ def _resolve_industries_concurrent(symbols: List[str]) -> Dict[str, Optional[str
     return results
 
 
-def _build_positions_sector_map(run_dir: Path, run_id: str, *, refresh: bool) -> Dict[str, Any]:
+def _build_positions_sector_map(run_dir: Path, run_id: str, *, refresh: bool, pinned: bool = False) -> Dict[str, Any]:
     """Resolve asset class + A-share industry for a run's position symbols.
 
     Serves from the ``artifacts/sector_map.json`` cache when a valid cache
@@ -561,6 +528,7 @@ def _build_positions_sector_map(run_dir: Path, run_id: str, *, refresh: bool) ->
         run_dir: Persisted run directory containing ``artifacts/``.
         run_id: Run identifier echoed back in the response envelope.
         refresh: True bypasses the disk cache.
+        pinned: Skip unversioned caches for catalog reads.
 
     Returns:
         The envelope ``{"ok", "run_id", "resolved_at", "cached", "symbols",
@@ -582,8 +550,12 @@ def _build_positions_sector_map(run_dir: Path, run_id: str, *, refresh: bool) ->
         # neither the cache read nor the cache rewrite can escape the run dir.
         return {"ok": True, "run_id": run_id, "symbols": {}, "note": "no positions artifact"}
 
-    if not refresh:
-        cached = _load_json_file(cache_path)
+    published = reports.published_files(load_json_file(run_dir / "run_card.json"))
+    if published is not None and "positions.csv" not in published:
+        return {"ok": True, "run_id": run_id, "symbols": {}, "note": "no positions artifact"}
+
+    if not refresh and not pinned:
+        cached = load_json_file(cache_path)
         if isinstance(cached, dict) and isinstance(cached.get("symbols"), dict):
             cached["cached"] = True
             cached["run_id"] = run_id
@@ -608,7 +580,7 @@ def _build_positions_sector_map(run_dir: Path, run_id: str, *, refresh: bool) ->
         if asset_class == "a_share" and len(a_share_to_resolve) < _POSITIONS_SECTOR_MAX_SYMBOLS:
             a_share_to_resolve.append(symbol)
 
-    if a_share_to_resolve:
+    if a_share_to_resolve and not pinned:
         for symbol, industry in _resolve_industries_concurrent(a_share_to_resolve).items():
             if industry is not None:
                 resolved[symbol]["industry"] = industry
@@ -623,13 +595,19 @@ def _build_positions_sector_map(run_dir: Path, run_id: str, *, refresh: bool) ->
     payload: Dict[str, Any] = {
         "ok": True,
         "run_id": run_id,
-        "resolved_at": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
         "cached": False,
         "symbols": resolved,
         "unresolved": unresolved,
         "total_symbols": len(symbols),
         "symbol_limit": _POSITIONS_SECTOR_MAX_SYMBOLS,
     }
+    # Old cards may have signed a pre-existing UI cache. Refresh in
+    # memory only, preserving the bytes that the original card attests to.
+    if pinned:
+        return payload
+    payload["resolved_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+    if published is not None and cache_path.name in published:
+        return payload
     tmp_path = cache_path.with_name(f".sector_map.{os.getpid()}.{threading.get_ident()}.tmp")
     try:
         cache_path.parent.mkdir(parents=True, exist_ok=True)
@@ -645,7 +623,108 @@ def _build_positions_sector_map(run_dir: Path, run_id: str, *, refresh: bool) ->
 
 def _run_response_payload(response: Any) -> Dict[str, Any]:
     """Return a JSON-ready payload for opt-in run response variants."""
-    return response.model_dump(mode="json")
+    # model_dump(mode="json") keeps an infinite metric (calc_metrics reports
+    # one for an explosive annualized return), which JSONResponse rejects.
+    # The JSON encoder writes it as null, as the default response does.
+    return json.loads(response.model_dump_json())
+
+
+def _render_run_result(
+    run_dir: Path,
+    chart_symbol: Optional[str],
+    chart_payload: Optional[str],
+    variant: str = "",
+    pinned: bool = False,
+) -> Response:
+    """Build and serialize a run detail response.
+
+    Full responses reach tens of megabytes, so both the build and the JSON
+    encoding run here, off the event loop; returning the model instead would
+    leave FastAPI to encode it on the loop and stall every other request.
+
+    Args:
+        run_dir: Existing run directory.
+        chart_symbol: Optional single chart symbol.
+        chart_payload: Optional chart payload mode.
+        variant: Child name under the public run ID.
+        pinned: Use stored chart evidence only.
+
+    Returns:
+        A rendered JSON response.
+    """
+    wants_chart_meta = bool(chart_payload or chart_symbol)
+    chart_symbols: List[str] = []
+    response = _build_response_from_run_dir(
+        run_dir,
+        elapsed=0.0,
+        include_analysis=True,
+        chart_symbol=chart_symbol,
+        chart_payload=chart_payload or "full",
+        chart_symbols_out=chart_symbols if wants_chart_meta else None,
+        pinned=pinned,
+        variant=variant,
+    )
+
+    if wants_chart_meta or variant:
+        payload = _run_response_payload(response)
+        if variant:
+            payload.update(run_id=run_dir.parent.name, variant=variant)
+        if wants_chart_meta:
+            payload["chart_symbols"] = chart_symbols
+        return JSONResponse(payload)
+
+    return Response(
+        content=response.model_dump_json(by_alias=True), media_type="application/json"
+    )
+
+
+def _check_personal_report(root: Path) -> dict | None:
+    """Check standalone personal reports before exposing any result bytes."""
+    from src.personal.report import has_personal_report
+
+    if not has_personal_report(root):
+        return None
+    card, _ = reports.personal_card(root)
+    if not card:
+        raise HTTPException(409, "Personal report evidence is inconsistent. Restore the original or rerun the backtest.")
+    return card
+
+
+def _render_run_preview(run_dir: Path) -> JSONResponse:
+    """Build and encode a run preview off the event loop."""
+    if _check_personal_report(run_dir):
+        rows = load_csv_records(run_dir / "artifacts/equity.csv", limit=EQUITY_CURVE_MAX_POINTS)
+        return JSONResponse(dict(metrics=None, equity_curve=equity_curve_from_rows(rows), report_worthy=True))
+    return JSONResponse(build_run_preview(run_dir))
+
+
+def _personal_result(root, card, response, artifact_type):
+    """Use only the simulated ledger, never generic CSV sidecars or the private journal."""
+    from src.personal.report import FILES
+
+    response.status = "success"
+    response.run_stage = "done"
+    response.run_card = card
+    params = card["backtest"]
+    config = json.loads((root / "config.json").read_bytes())
+    response.run_context = dict(codes=config["codes"], start_date=params["start"], end_date=params["end"])
+    for relative in FILES:
+        if relative.startswith("artifacts/"):
+            path = root / relative
+            response.artifacts.append(artifact_type(
+                name=path.name, path=str(path), type=path.suffix[1:], size=path.stat().st_size, exists=True,
+            ))
+    response.artifacts_equity_csv = load_csv_records(root / "artifacts/equity.csv")
+    response.equity_curve = equity_curve_from_rows(response.artifacts_equity_csv[:EQUITY_CURVE_MAX_POINTS])
+    trades = []
+    with (root / "artifacts/fills.jsonl").open(encoding="utf-8") as stream:
+        for line in stream:
+            fill = json.loads(line)
+            trades.append(dict(timestamp=fill["session_date"], code=fill["symbol"], side=fill["side"].upper(),
+                               price=str(fill["price"]), qty=str(fill["qty"]), fee=str(fill["fee"])))
+    response.artifacts_trades_csv = trades
+    response.trade_log = trades[:500]
+    return response
 
 
 def _build_response_from_run_dir(
@@ -656,17 +735,17 @@ def _build_response_from_run_dir(
     chart_symbol: Optional[str] = None,
     chart_payload: str = "full",
     chart_symbols_out: Optional[List[str]] = None,
+    pinned: bool = False,
+    variant: str = "",
 ):
     """Build a run response from a persisted run directory."""
-    import sys as _sys
-
-    host = _sys.modules.get("api_server") or _sys.modules.get("agent.api_server")
+    host = _api_host()
     RunResponse = host.RunResponse
-    BacktestMetrics = host.BacktestMetrics
     RAGSelection = host.RAGSelection
     Artifact = host.Artifact
 
     run_id = run_dir.name
+    personal_report = None if variant else _check_personal_report(run_dir)
 
     response = RunResponse(
         status="unknown",
@@ -675,30 +754,26 @@ def _build_response_from_run_dir(
         run_directory=str(run_dir),
     )
 
-    state_data = _load_json_file(run_dir / "state.json")
-    if state_data:
-        state_status = str(state_data.get("status") or "").lower()
-        if state_status == "success":
-            response.status = "success"
-        elif state_status in {"failed", "cancelled"}:
-            response.status = state_status
-            response.reason = state_data.get("reason", "")
-        else:
-            response.status = state_status or "unknown"
-    else:
-        response.status = "unknown"
+    if personal_report:
+        return _personal_result(run_dir, personal_report, response, Artifact)
 
-    request_data = _load_json_file(run_dir / "req.json") or {}
+    state_data = load_json_file(run_dir / "state.json")
+    response.status = reports.run_status(state_data)
+    if response.status in {"failed", "cancelled"}:
+        reason = state_data.get("reason", "")
+        response.reason = redact_text(reason) if reason else reason
+
+    request_data = load_json_file(run_dir / "req.json") or {}
     response.prompt = request_data.get("prompt") or request_data.get("request")
 
     planner_path = run_dir / "planner_output.json"
-    response.planner_output = _load_json_file(planner_path)
+    response.planner_output = load_json_file(planner_path)
 
     design_path = run_dir / "design_spec.json"
-    response.strategy_spec = _load_json_file(design_path)
+    response.strategy_spec = load_json_file(design_path)
 
     rag_path = run_dir / "rag_metadata.json"
-    rag_data = _load_json_file(rag_path)
+    rag_data = load_json_file(rag_path)
     if rag_data:
         response.rag_selection = RAGSelection(
             selected_api=rag_data.get("selected_api") or rag_data.get("api_code", ""),
@@ -706,30 +781,21 @@ def _build_response_from_run_dir(
             selected_score=float(rag_data.get("selected_score") or rag_data.get("score", 0.0)),
         )
 
-    metrics_path = run_dir / "artifacts" / "metrics.csv"
-    if metrics_path.exists():
-        metrics_dict_list = _load_csv_to_dict(metrics_path, limit=1)
-        if metrics_dict_list:
-            row = metrics_dict_list[0]
-            try:
-                # Pass ALL CSV columns to BacktestMetrics (extra="allow")
-                parsed: dict = {}
-                for k, v in row.items():
-                    if not k or not v:
-                        continue
-                    try:
-                        parsed[k] = int(float(v)) if k == "trade_count" or k == "max_consecutive_loss" else float(v)
-                    except (ValueError, TypeError):
-                        continue
-                if "final_value" in parsed:
-                    response.metrics = BacktestMetrics(**parsed)
-            except (ValueError, TypeError):
-                pass
+    card = load_json_file(run_dir / "run_card.json")
+    if isinstance(card, dict):
+        response.run_card = card
+    published = reports.published_files(card)
+
+    def admitted(name):
+        return published is None or name in published
+
+    if admitted("metrics.csv"):
+        response.metrics = load_backtest_metrics(run_dir)
 
     artifacts_dir = run_dir / "artifacts"
     if artifacts_dir.exists():
         for file_path in artifacts_dir.iterdir():
-            if file_path.is_file():
+            if admitted(file_path.name) and not file_path.is_symlink() and file_path.is_file():
                 file_type = file_path.suffix.lstrip(".")
                 response.artifacts.append(
                     Artifact(
@@ -743,27 +809,18 @@ def _build_response_from_run_dir(
 
     response.has_factor_artifacts = _has_factor_artifacts(run_dir)
 
-    equity_path = run_dir / "artifacts" / "equity.csv"
-    if equity_path.exists():
-        response.artifacts_equity_csv = _load_csv_to_dict(equity_path)
+    for kind, relative in reports.FILES.items():
+        path = run_dir / relative
+        if admitted(path.name) and path.is_file() and not path.is_symlink():
+            field = "target_positions" if kind == "targets" else kind
+            setattr(response, f"artifacts_{field}_csv", load_csv_records(path))
 
-    metrics_csv_path = run_dir / "artifacts" / "metrics.csv"
-    if metrics_csv_path.exists():
-        response.artifacts_metrics_csv = _load_csv_to_dict(metrics_csv_path)
-
-    run_card_path = run_dir / "run_card.json"
-    if run_card_path.exists():
-        try:
-            response.run_card = json.loads(run_card_path.read_text(encoding="utf-8"))
-        except (json.JSONDecodeError, OSError):
-            pass
-
-    risk_xray = _load_json_file(run_dir / "artifacts" / "risk_xray.json")
-    if risk_xray is not None:
-        response.risk_xray = risk_xray
-    rebalance_notes = _load_json_file(run_dir / "artifacts" / "rebalance_notes.json")
-    if rebalance_notes is not None:
-        response.rebalance_notes = rebalance_notes
+    for field in ("risk_xray", "rebalance_notes", "validation"):
+        name = f"{field}.json"
+        if admitted(name):
+            value = load_json_file(artifacts_dir / name)
+            if value is not None:
+                setattr(response, field, value)
 
     llm_usage_path = run_dir / "llm_usage.json"
     if llm_usage_path.exists():
@@ -772,37 +829,10 @@ def _build_response_from_run_dir(
         except (json.JSONDecodeError, OSError):
             pass
 
-    trades_path = run_dir / "artifacts" / "trades.csv"
-    if trades_path.exists():
-        response.artifacts_trades_csv = _load_csv_to_dict(trades_path)
-
-    positions_path = run_dir / "artifacts" / "positions.csv"
-    if positions_path.exists():
-        response.artifacts_positions_csv = _load_csv_to_dict(positions_path)
-
-    target_positions_path = run_dir / "artifacts" / "target_positions.csv"
-    if target_positions_path.exists():
-        response.artifacts_target_positions_csv = _load_csv_to_dict(target_positions_path)
-
-    validation_path = run_dir / "artifacts" / "validation.json"
-    if validation_path.exists():
-        try:
-            response.validation = json.loads(validation_path.read_text(encoding="utf-8"))
-        except (json.JSONDecodeError, OSError):
-            pass
-
     if response.artifacts_equity_csv:
-        filtered_equity = []
-        for row in response.artifacts_equity_csv[:1000]:
-            filtered_row: Dict[str, Any] = {}
-            if "timestamp" in row:
-                filtered_row["time"] = row["timestamp"]
-            if "equity" in row:
-                filtered_row["equity"] = row["equity"]
-            if "drawdown" in row:
-                filtered_row["drawdown"] = row["drawdown"]
-            filtered_equity.append(filtered_row)
-        response.equity_curve = filtered_equity
+        response.equity_curve = equity_curve_from_rows(
+            response.artifacts_equity_csv[:EQUITY_CURVE_MAX_POINTS]
+        )
 
     if response.artifacts_trades_csv:
         response.trade_log = response.artifacts_trades_csv[:500]
@@ -815,6 +845,8 @@ def _build_response_from_run_dir(
             symbols=[chart_symbol] if chart_symbol else None,
             include_payload=chart_payload != "summary" or bool(chart_symbol),
             include_symbol_list=chart_symbols_out is not None,
+            stored_only=pinned,
+            published=published,
         )
         if chart_symbols_out is not None:
             chart_symbols_out.extend(analysis.get("chart_symbols") or [])
@@ -844,9 +876,7 @@ def register_runs_routes(
     Resolves ``require_auth`` from the host ``api_server`` module via
     ``sys.modules`` when not passed explicitly.
     """
-    import sys as _sys
-
-    host = _sys.modules.get("api_server") or _sys.modules.get("agent.api_server")
+    host = _api_host()
     if host is None:
         raise RuntimeError(
             "register_runs_routes: api_server module not in sys.modules; "
@@ -856,40 +886,47 @@ def register_runs_routes(
     if require_auth is None:
         require_auth = host.require_auth
 
-    # Late-access closures for shared host symbols (monkeypatch-safe)
-    def _host_validate_path_param(value: str, kind: str) -> None:
-        h = _sys.modules.get("api_server") or _sys.modules.get("agent.api_server")
-        return h._validate_path_param(value, kind)
+    from src.api import report_routes
 
-    def _host_RUNS_DIR() -> Path:
-        h = _sys.modules.get("api_server") or _sys.modules.get("agent.api_server")
-        return h.RUNS_DIR
+    report_routes.register(app, require_auth, lambda: _api_host().RUNS_DIR)
 
     # Pydantic models for response_model (resolved at registration time)
     RunResponse = host.RunResponse
     RunInfo = host.RunInfo
 
+    def _result_path(run_id, variant, version, report_sha256=None):
+        return report_routes.result_path(_api_host().RUNS_DIR, run_id, variant, version, report_sha256)
+
     # --- Routes ---
 
     @app.get("/runs/{run_id}/code", dependencies=[Depends(require_auth)])
-    async def get_run_code(run_id: str):
+    async def get_run_code(run_id: str, report_sha256: Optional[str] = None,
+                           version: Optional[str] = None, variant: str = ""):
         """Return strategy source files for a run.
 
         Args:
             run_id: Run identifier.
+            report_sha256: Optional project report digest.
+            version: Report content digest.
+            variant: Optional direct backtest child.
 
         Returns:
             Map filename -> source text.
         """
         _host_validate_path_param(run_id, "run_id")
-        run_dir = _host_RUNS_DIR() / run_id / "code"
+        run_dir = (await run_in_threadpool(_result_path, run_id, variant, version, report_sha256)) / "code"
+        if report_sha256 is None and run_id.startswith("personal-"):
+            await run_in_threadpool(_check_personal_report, run_dir.parent)
         if not run_dir.exists():
             raise HTTPException(status_code=404, detail=f"Code directory for run {run_id} not found")
         result = {}
-        for f in ["signal_engine.py"]:
-            p = run_dir / f
-            if p.exists():
-                result[f] = p.read_text(encoding="utf-8")
+        card = load_json_file(run_dir.parent / "run_card.json")
+        source = run_dir / "signal_engine.py"
+        entries = card.get("artifacts") if isinstance(card, dict) else None
+        if source.is_file() and (entries is None or any(entry["path"] == "code/signal_engine.py" for entry in entries)):
+            result[source.name] = source.read_text(encoding="utf-8")
+        if version is not None or report_sha256 is not None:
+            await run_in_threadpool(_result_path, run_id, variant, version, report_sha256)
         return result
 
     @app.get("/runs/{run_id}/pine", dependencies=[Depends(require_auth)])
@@ -903,7 +940,7 @@ def register_runs_routes(
             Object with pine script content and exists flag.
         """
         _host_validate_path_param(run_id, "run_id")
-        pine_path = _host_RUNS_DIR() / run_id / "artifacts" / "strategy.pine"
+        pine_path = _api_host().RUNS_DIR / run_id / "artifacts" / "strategy.pine"
         if not pine_path.exists():
             return {"exists": False, "content": None}
         return {
@@ -911,25 +948,41 @@ def register_runs_routes(
             "content": pine_path.read_text(encoding="utf-8"),
         }
 
+    @app.get("/runs/{run_id}/preview", dependencies=[Depends(require_auth)])
+    async def get_run_preview(run_id: str):
+        """Return the summary a chat card needs for a run.
+
+        Args:
+            run_id: Run identifier.
+
+        Returns:
+            ``metrics``, ``equity_curve`` and ``report_worthy``; see
+            :func:`src.api.run_artifacts.build_run_preview`.
+        """
+        _host_validate_path_param(run_id, "run_id")
+        run_dir = await run_in_threadpool(_result_path, run_id, "", None)
+        return await run_in_threadpool(_render_run_preview, run_dir)
+
     @app.get("/runs/{run_id}/factor", dependencies=[Depends(require_auth)])
-    async def get_run_factor(run_id: str):
+    async def get_run_factor(run_id: str, version: Optional[str] = None, variant: str = "",
+                             report_sha256: Optional[str] = None):
         """Return factor-analysis artifacts for a run.
 
         Args:
             run_id: Run identifier.
+            version: Content digest.
+            variant: Direct child report.
+            report_sha256: Optional digest of the selected project report card.
 
         Returns:
             Object with exists flag, factor results sorted by name, and the
             pairwise IC correlation matrix (null when not computable).
         """
         _host_validate_path_param(run_id, "run_id")
-        run_dir = _host_RUNS_DIR() / run_id
-        if not run_dir.exists():
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"Run {run_id} not found"
-            )
+        run_dir = await run_in_threadpool(_result_path, run_id, variant, version, report_sha256)
         factors = await run_in_threadpool(_scan_factor_results, run_dir)
+        if version is not None or report_sha256 is not None:
+            await run_in_threadpool(_result_path, run_id, variant, version, report_sha256)
         if not factors:
             return {"exists": False, "factors": [], "ic_correlation": None}
         return {
@@ -938,9 +991,19 @@ def register_runs_routes(
             "ic_correlation": _factor_ic_correlation(factors),
         }
 
-    @app.get("/runs/{run_id}", response_model=RunResponse, dependencies=[Depends(require_auth)])
+    # Pre-rendered off the event loop, so FastAPI does not re-validate the body;
+    # ``responses`` keeps the schema in the OpenAPI docs.
+    @app.get(
+        "/runs/{run_id}",
+        response_model=None,
+        responses={200: {"model": RunResponse}},
+        dependencies=[Depends(require_auth)],
+    )
     async def get_run_result(
         run_id: str,
+        report_sha256: Optional[str] = None,
+        version: Optional[str] = None,
+        variant: str = "",
         chart_symbol: Optional[str] = Query(None, description="Opt in to chart payloads for a single symbol"),
         chart_payload: Optional[str] = Query(
             None,
@@ -955,35 +1018,20 @@ def register_runs_routes(
         _host_validate_path_param(run_id, "run_id")
         if chart_payload not in (None, "summary"):
             raise HTTPException(status_code=400, detail="invalid chart_payload")
-        run_dir = _host_RUNS_DIR() / run_id
-
-        if not run_dir.exists():
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"Run {run_id} not found"
-            )
-
-        wants_chart_meta = bool(chart_payload or chart_symbol)
-        chart_symbols: List[str] = []
-        response = _build_response_from_run_dir(
-            run_dir,
-            elapsed=0.0,
-            include_analysis=True,
-            chart_symbol=chart_symbol,
-            chart_payload=chart_payload or "full",
-            chart_symbols_out=chart_symbols if wants_chart_meta else None,
+        run_dir = await run_in_threadpool(_result_path, run_id, variant, version, report_sha256)
+        result = await run_in_threadpool(
+            _render_run_result, run_dir, chart_symbol, chart_payload, variant, version is not None or report_sha256 is not None
         )
-
-        if wants_chart_meta:
-            payload = _run_response_payload(response)
-            payload["chart_symbols"] = chart_symbols
-            return JSONResponse(payload)
-
-        return response
+        if version is not None or report_sha256 is not None:
+            await run_in_threadpool(_result_path, run_id, variant, version, report_sha256)
+        return result
 
     @app.get("/runs/{run_id}/positions/sectors", dependencies=[Depends(require_auth)])
     async def get_run_positions_sectors(
         run_id: str,
+        version: Optional[str] = None,
+        variant: str = "",
+        report_sha256: Optional[str] = None,
         refresh: int = Query(0, description="Set to 1 to bypass the disk cache and recompute."),
     ):
         """Resolve asset class + A-share industry for a run's position symbols.
@@ -997,6 +1045,9 @@ def register_runs_routes(
 
         Args:
             run_id: Run identifier.
+            version: Content digest.
+            variant: Direct child report.
+            report_sha256: Optional digest of the selected project report card.
             refresh: ``1`` bypasses the disk cache, ``0`` (default) serves it.
 
         Returns:
@@ -1006,115 +1057,69 @@ def register_runs_routes(
             HTTPException: 404 when the run directory does not exist.
         """
         _host_validate_path_param(run_id, "run_id")
-        run_dir = _host_RUNS_DIR() / run_id
-
-        if not run_dir.exists():
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"Run {run_id} not found"
+        if not variant and version is None and report_sha256 is None:
+            run_dir = _api_host().RUNS_DIR / run_id
+            if not run_dir.exists():
+                raise HTTPException(status_code=404, detail=f"Run {run_id} not found")
+            return await run_in_threadpool(
+                _build_positions_sector_map, run_dir, run_id, refresh=bool(refresh)
             )
-
-        return await run_in_threadpool(
-            _build_positions_sector_map, run_dir, run_id, refresh=bool(refresh)
+        run_dir = await run_in_threadpool(_result_path, run_id, variant, version, report_sha256)
+        payload = await run_in_threadpool(
+            _build_positions_sector_map, run_dir, run_id, refresh=bool(refresh), pinned=True
         )
+        await run_in_threadpool(_result_path, run_id, variant, version, report_sha256)
+        return payload
 
     @app.get("/runs", response_model=List[RunInfo], dependencies=[Depends(require_auth)])
-    async def list_runs(limit: int = 20):
+    def list_runs(limit: int = 20):
         """List recent runs with summary fields."""
-        from src.ui_services import load_run_context
-
         limit = min(max(1, limit), 100)
-        runs_dir = _host_RUNS_DIR()
+        runs_dir = _api_host().RUNS_DIR
 
         if not runs_dir.exists():
             return []
 
         run_dirs = sorted(
-            [d for d in runs_dir.iterdir() if d.is_dir()],
-            key=lambda x: x.name,
+            [d for d in runs_dir.iterdir() if not d.is_symlink() and d.is_dir()],
+            key=lambda x: (x.stat().st_mtime_ns, x.name),
             reverse=True
         )
 
         results = []
-        for d in run_dirs[:limit]:
-            run_id = d.name
-
-            # Status from state.json or artifacts
-            status_val = "unknown"
-            state_file = _load_json_file(d / "state.json")
-            if state_file:
-                status_val = str(state_file.get("status") or "unknown").lower()
-            elif (d / "artifacts" / "equity.csv").exists():
-                status_val = "success"
-            elif (d / "review_report.json").exists():
-                status_val = "success"
-
-            # Parse created_at from run_id (YYYYMMDD_HHMMSS or run_YYYYMMDD_HHMMSS)
-            created_at = "Unknown"
-            if run_id.startswith("run_"):
-                parts = run_id.split('_')
-                if len(parts) >= 3:
-                    d_str, t_str = parts[1], parts[2]
-                    if len(d_str) == 8 and len(t_str) == 6:
-                        created_at = f"{d_str[:4]}-{d_str[4:6]}-{d_str[6:8]} {t_str[:2]}:{t_str[2:4]}:{t_str[4:6]}"
-            elif "_" in run_id:
-                parts = run_id.split('_')
-                if len(parts) >= 2:
-                    d_str, t_str = parts[0], parts[1]
-                    if len(d_str) == 8 and len(t_str) == 6:
-                        created_at = f"{d_str[:4]}-{d_str[4:6]}-{d_str[6:8]} {t_str[:2]}:{t_str[2:4]}:{t_str[4:6]}"
-
-            if created_at == "Unknown":
-                mtime = datetime.fromtimestamp(d.stat().st_mtime)
-                created_at = mtime.strftime("%Y-%m-%d %H:%M:%S")
-
-            prompt = None
-            req_file = d / "req.json"
-            planner_file = d / "planner_output.json"
-            if req_file.exists():
-                try:
-                    req_data = json.loads(req_file.read_text(encoding="utf-8"))
-                    prompt = req_data.get("prompt")
-                except (json.JSONDecodeError, OSError):
-                    pass
-
-            if not prompt and planner_file.exists():
-                try:
-                    planner_data = json.loads(planner_file.read_text(encoding="utf-8"))
-                    prompt = planner_data.get("user_goal") or planner_data.get("goal")
-                except (json.JSONDecodeError, OSError):
-                    pass
-
-            if not prompt:
-                prompt_file = d / "user_prompt.txt"
-                if prompt_file.exists():
-                    prompt = prompt_file.read_text(encoding="utf-8").strip()
-
-            total_return = None
-            sharpe = None
-            metrics_file = d / "artifacts" / "metrics.csv"
-            if metrics_file.exists():
-                try:
-                    with open(metrics_file, 'r', encoding='utf-8') as f:
-                        reader = csv.DictReader(f)
-                        for row in reader:
-                            total_return = float(row.get('total_return', 0) or 0)
-                            sharpe = float(row.get('sharpe', 0) or 0)
-                            break
-                except (OSError, ValueError):
-                    pass
-
-            run_context = load_run_context(d)
-            results.append(RunInfo(
-                run_id=run_id,
-                status=status_val,
-                created_at=created_at,
-                prompt=prompt or "Manual Analysis",
-                total_return=total_return,
-                sharpe=sharpe,
-                codes=run_context.get("codes") or [],
-                start_date=run_context.get("start_date"),
-                end_date=run_context.get("end_date"),
-            ))
-
+        for d in run_dirs:
+            if len(results) >= limit:
+                break
+            try:
+                directory = reports.directory(runs_dir, d.name)
+                personal = _personal_summary(directory) if d.name.startswith("personal-") else None
+                if personal is None:
+                    reports.verify_manifest(directory)
+                results.append(RunInfo(**reports.summary(directory, personal)))
+            except (OSError, ValueError, TypeError, AttributeError):
+                continue
         return results
+
+
+def _load_json_file(path: Path) -> Optional[Dict[str, Any]]:
+    """Load JSON from disk if present."""
+    try:
+        if path.exists():
+            return json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        pass
+    return None
+
+
+def _load_csv_to_dict(path: Path, limit: Optional[int] = None) -> List[Dict[str, Any]]:
+    """Load CSV rows into a list of dictionaries."""
+    try:
+        if not path.exists():
+            return []
+        with path.open("r", encoding="utf-8", newline="") as handle:
+            rows = [dict(row) for row in csv.DictReader(handle)]
+        if limit is not None:
+            rows = rows[:limit]
+        return rows
+    except Exception:
+        return []

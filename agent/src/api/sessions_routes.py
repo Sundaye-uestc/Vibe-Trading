@@ -13,11 +13,12 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, status
-from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, Field
+from fastapi.responses import JSONResponse, StreamingResponse
+from pydantic import BaseModel, ConfigDict, Field
 
 from src.api.security import _is_loopback_bind_host, _is_loopback_origin
 from src.session.events import SSEEvent
+from src.session.pending_inputs import PendingInputLimitError
 from src.session.service import SessionBusyError
 
 logger = logging.getLogger(__name__)
@@ -36,6 +37,27 @@ def _is_local_web_ui(request: Request) -> bool:
 # Pydantic Models
 # ============================================================================
 
+class SessionProjectRequest(BaseModel):
+    """Attach a project to a session, or detach with null."""
+
+    model_config = ConfigDict(extra="forbid")
+    project_id: Optional[str] = Field(..., max_length=64)
+
+
+def _attached_project(svc, session_id: str) -> Optional[Dict[str, Any]]:
+    """The session's attach record with the project's name and status, or None."""
+    from src.projects.session import session_state_project
+    from src.projects.shared import get_store
+
+    attached = session_state_project(session_id, svc.store.base_dir)
+    if attached is None:
+        return None
+    record = get_store().get_project(attached["id"])
+    return {"project_id": attached["id"], "pinned": bool(attached.get("pinned")),
+            "name": record.name if record is not None else None,
+            "status": record.status if record is not None else "missing"}
+
+
 class CreateSessionRequest(BaseModel):
     """Create session request body."""
     title: str = Field("", description="Session title")
@@ -53,9 +75,16 @@ class SessionResponse(BaseModel):
     reasoning_effort: Optional[str] = None
 
 
+class ForkSessionRequest(BaseModel):
+    """Only a committed assistant reply may anchor a fork."""
+    turn_id: str = Field(..., pattern=r"^[a-zA-Z0-9_-]{1,128}$")
+    title: str = Field("", max_length=200)
+
+
 class SendMessageRequest(BaseModel):
     """Send chat message: natural-language strategy description."""
     content: str = Field(..., description="Natural language strategy description", min_length=1, max_length=5000)
+    include_shell_tools: bool | None = Field(None, description="False narrows the server's tool grant.")
     notify_on_completion: bool = Field(False, description="Notify on the local Mac when this reply is ready.")
     reasoning_effort: Optional[str] = Field(
         None,
@@ -400,9 +429,13 @@ def register_sessions_routes(app: FastAPI) -> None:
         svc = _host_get_session_service()
         if not svc:
             raise HTTPException(status_code=501, detail="Session runtime not enabled")
-        session = svc.create_session(
-            title=request.title, config=request.config, owner=principal
-        )
+        try:
+            from src.api.session_actions import _validated_session_config
+
+            config = await _validated_session_config(request.config)
+            session = svc.create_session(title=request.title, config=config, owner=principal)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
         return SessionResponse(
             session_id=session.session_id,
             title=session.title,
@@ -432,6 +465,111 @@ def register_sessions_routes(app: FastAPI) -> None:
             )
             for s in sessions
         ]
+
+    # Register the static path before the session-ID route.
+    @app.get("/sessions/{session_id}/project", dependencies=[Depends(require_auth)])
+    async def get_session_project(session_id: str):
+        """The research project attached to a session (#2518), with its name."""
+        _host_validate_path_param(session_id, "session_id")
+        svc, _ = _get_existing_session_or_404(session_id)
+        return {"project": _attached_project(svc, session_id)}
+
+    @app.put("/sessions/{session_id}/project", dependencies=[Depends(require_auth)])
+    async def set_session_project(session_id: str, request: SessionProjectRequest):
+        """Attach a research project to an idle session (pinned), or detach it with null.
+
+        ``async def`` on purpose: ``SessionService.set_project`` must run on
+        the event-loop thread so no message can queue behind its claim.
+        """
+        _host_validate_path_param(session_id, "session_id")
+        svc, _ = _get_existing_session_or_404(session_id)
+        try:
+            svc.set_project(session_id, request.project_id)
+        except SessionBusyError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return {"project": _attached_project(svc, session_id)}
+
+    @app.get("/sessions/{session_id}/thread", dependencies=[Depends(require_auth)])
+    async def thread_items(session_id: str, after: int = Query(0, ge=0), before: int | None = None,
+                           limit: int = Query(200, ge=1, le=1000)):
+        from src.session.thread_display import display_page
+
+        _host_validate_path_param(session_id, "session_id")
+        svc, _ = _get_existing_session_or_404(session_id)
+        items = await asyncio.to_thread(svc.store.thread_log(session_id).read)
+        return display_page(items, after=after, before=before, limit=limit)
+
+    @app.get("/sessions/activity", dependencies=[Depends(require_auth)])
+    async def list_session_activity():
+        """Active or waiting work across sessions, without prompts or results."""
+        svc = _host_get_session_service()
+        if not svc:
+            raise HTTPException(status_code=501, detail="Session runtime not enabled")
+        return {"items": svc.duplex.active_sessions()}
+
+    @app.get("/sessions/{session_id}/activity", dependencies=[Depends(require_auth)])
+    async def session_activity(session_id: str):
+        _host_validate_path_param(session_id, "session_id")
+        svc, session = _get_existing_session_or_404(session_id)
+        return svc.duplex.activity(session)
+
+    @app.post("/sessions/{session_id}/fork", response_model=SessionResponse,
+              status_code=201, dependencies=[Depends(require_auth)])
+    async def fork_session(session_id: str, req: ForkSessionRequest):
+        """Create an independent conversation through the selected completed turn."""
+        _host_validate_path_param(session_id, "session_id")
+        svc, _ = _get_existing_session_or_404(session_id)
+        try:
+            branch = await asyncio.to_thread(svc.fork_session, session_id, req.turn_id, title=req.title)
+        except SessionBusyError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return SessionResponse(
+            session_id=branch.session_id, title=branch.title, status=branch.status.value,
+            created_at=branch.created_at, updated_at=branch.updated_at, last_attempt_id=branch.last_attempt_id,
+            reasoning_effort=branch.config.get("reasoning_effort"),
+        )
+
+    @app.get("/sessions/{session_id}/pending-inputs", dependencies=[Depends(require_auth)])
+    async def list_pending_inputs(session_id: str):
+        _host_validate_path_param(session_id, "session_id")
+        svc, _ = _get_existing_session_or_404(session_id)
+        return {"items": svc.pending_inputs.public_items(session_id)}
+
+    @app.delete("/sessions/{session_id}/pending-inputs/{input_id}", dependencies=[Depends(require_auth)])
+    async def discard_pending_input(session_id: str, input_id: str):
+        _host_validate_path_param(session_id, "session_id")
+        _host_validate_path_param(input_id, "input_id")
+        svc, _ = _get_existing_session_or_404(session_id)
+        removed = svc.duplex.discard(session_id, input_id)
+        if removed is None:
+            raise HTTPException(status_code=404, detail="Waiting input not found")
+        return {"status": "discarded", "input": removed.public()}
+
+    @app.post("/sessions/{session_id}/pending-inputs/resume", dependencies=[Depends(require_auth)])
+    async def resume_session(session_id: str, request: Request, include_shell_tools: bool = True):
+        _host_validate_path_param(session_id, "session_id")
+        svc, _ = _get_existing_session_or_404(session_id)
+        try:
+            return svc.resume_session(session_id, allow_shell=(
+                include_shell_tools and _host_shell_tools_enabled_for_request(request)
+            ))
+        except (SessionBusyError, LookupError) as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @app.post("/sessions/{session_id}/background/{task_id}/cancel", dependencies=[Depends(require_auth)])
+    async def cancel_background_task(session_id: str, task_id: str):
+        _host_validate_path_param(session_id, "session_id")
+        _host_validate_path_param(task_id, "task_id")
+        svc, _ = _get_existing_session_or_404(session_id)
+        if not svc.duplex.cancel_task(session_id, task_id):
+            raise HTTPException(status_code=404, detail="No matching background task")
+        return {"status": "cancelled", "task_id": task_id}
 
     @app.get("/sessions/{session_id}", response_model=SessionResponse, dependencies=[Depends(require_auth)])
     async def get_session(session_id: str):
@@ -663,7 +801,10 @@ def register_sessions_routes(app: FastAPI) -> None:
         svc = _host_get_session_service()
         if not svc:
             raise HTTPException(status_code=501, detail="Session runtime not enabled")
-        deleted = svc.delete_session(session_id)
+        try:
+            deleted = svc.delete_session(session_id)
+        except SessionBusyError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         if not deleted:
             raise HTTPException(status_code=404, detail=f"Session {session_id} not found")
         _get_goal_store().delete_session_goals(session_id)
@@ -772,14 +913,17 @@ def register_sessions_routes(app: FastAPI) -> None:
             result = await svc.send_message(
                 session_id=session_id,
                 content=payload.content,
-                include_shell_tools=_host_shell_tools_enabled_for_request(http_request),
+                include_shell_tools=(
+                    _host_shell_tools_enabled_for_request(http_request) and payload.include_shell_tools is not False
+                ),
                 reasoning_effort=reasoning_effort,
                 notify_on_completion=payload.notify_on_completion and _is_local_web_ui(http_request),
+                queue_if_busy=True,
             )
+            if result.get("status") == "queued":
+                return JSONResponse(result, status_code=202)
             return result
-        except SessionBusyError as exc:
-            # Must precede ValueError-style handling and stay distinct from 404:
-            # the session exists, it is simply already running.
+        except (SessionBusyError, PendingInputLimitError) as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=404, detail=str(exc))
@@ -797,9 +941,8 @@ def register_sessions_routes(app: FastAPI) -> None:
             if not session or session.last_attempt_id != expected_attempt_id:
                 return {"status": "attempt_changed"}
         cancelled = svc.cancel_current(session_id)
-        if not cancelled:
-            return {"status": "no_active_loop"}
-        return {"status": "cancelled"}
+        return {"status": "cancelled" if cancelled else "no_active_loop",
+                "pending_inputs": svc.pending_inputs.public_items(session_id)}
 
     @app.post("/sessions/{session_id}/compact", dependencies=[Depends(require_auth)])
     async def compact_session(session_id: str):
@@ -879,7 +1022,7 @@ def register_sessions_routes(app: FastAPI) -> None:
         if replay_active and not event_id and session.last_attempt_id:
             attempt = svc.store.get_attempt(session_id, session.last_attempt_id)
             attempt_status = getattr(attempt.status, "value", attempt.status) if attempt else None
-            replay_all = attempt_status == "running"
+            replay_all = attempt_status in {"pending", "running"}
             if replay_all:
                 running_attempt = attempt
 
@@ -890,6 +1033,7 @@ def register_sessions_routes(app: FastAPI) -> None:
             # elapsed clock starts from the real start, not from now. Clients
             # treat a repeated attempt.started for the same attempt as a no-op.
             if running_attempt is not None and running_attempt.started_at:
+                active = getattr(getattr(svc, "duplex", None), "turns", {}).get(session_id)
                 yield SSEEvent(
                     event_id=None,
                     event_type="attempt.started",
@@ -897,6 +1041,8 @@ def register_sessions_routes(app: FastAPI) -> None:
                         "attempt_id": running_attempt.attempt_id,
                         "started_at": running_attempt.started_at,
                         "replayed": True,
+                        **({"origin": "background"} if active and active.wake
+                           and active.attempt_id == running_attempt.attempt_id else {}),
                     },
                     session_id=session_id,
                 ).to_sse()
@@ -904,6 +1050,7 @@ def register_sessions_routes(app: FastAPI) -> None:
                 session_id,
                 last_event_id=event_id,
                 replay_all=replay_all,
+                replay_attempt_id=running_attempt.attempt_id if running_attempt else None,
             ):
                 if await request.is_disconnected():
                     break

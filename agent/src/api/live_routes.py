@@ -1072,3 +1072,40 @@ def register_live_routes(
             {"kind": "runner_stopped", "broker": broker},
         )
         return {"broker": broker, "stopped": True, "was_running": True}
+
+
+async def _cancel_runner_task(task: Any) -> None:
+    """Cancel a driver once and wait for its scheduler cleanup.
+
+    Concurrent stop requests share the same driver. A second cancellation
+    must not interrupt the first request's asynchronous scheduler teardown.
+    Shielding also lets teardown finish if an HTTP client disconnects.
+
+    Args:
+        task: The registered runner driver task.
+    """
+    if not getattr(task, "cancelling", lambda: 0)():
+        task.cancel()
+    if isinstance(task, asyncio.Future):
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            if not task.done():
+                raise
+
+
+async def _stop_live_runners() -> None:
+    """Await all registered live drivers before API shutdown completes."""
+    tasks = getattr(_host(), "_runner_tasks", _runner_tasks)
+    registered = list(tasks.items())
+    results = await asyncio.gather(
+        *(_cancel_runner_task(task) for _, task in registered), return_exceptions=True
+    )
+    for (broker, task), result in zip(registered, results):
+        if tasks.get(broker) is task and task.done():
+            tasks.pop(broker, None)
+        if isinstance(result, BaseException):
+            logger.error(
+                "live runner shutdown failed for %s", broker,
+                exc_info=(type(result), result, result.__traceback__),
+            )

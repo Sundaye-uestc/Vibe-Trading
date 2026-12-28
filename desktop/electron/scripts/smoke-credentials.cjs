@@ -28,6 +28,7 @@ async function run() {
         "MODELSCOPE_API_KEY=desktop-smoke-modelscope-secret",
         "TUSHARE_TOKEN='desktop-smoke-tushare-secret'",
         "ANTHROPIC_API_KEY=sk-xxx",
+        "GILDATA_TOKEN=desktop-smoke-gildata-token",
         "NON_SECRET_SETTING=preserved",
         "",
       ].join("\n"),
@@ -54,9 +55,11 @@ async function run() {
     assert.equal(initialEnvironment.TUSHARE_TOKEN, "desktop-smoke-tushare-secret");
     assert.equal(initialEnvironment.QVERIS_API_KEY, "desktop-smoke-qveris-secret");
     assert.equal(initialEnvironment.ANTHROPIC_API_KEY, undefined);
+    assert.equal(initialEnvironment.GILDATA_TOKEN, "desktop-smoke-gildata-token");
 
     const status = store.status();
     assert.deepEqual(status.configured, [
+      "GILDATA_TOKEN",
       "MODELSCOPE_API_KEY",
       "OPENAI_API_KEY",
       "QVERIS_API_KEY",
@@ -66,6 +69,7 @@ async function run() {
       "OPENAI_API_KEY",
       "MODELSCOPE_API_KEY",
       "TUSHARE_TOKEN",
+      "GILDATA_TOKEN",
       "QVERIS_API_KEY",
     ]);
 
@@ -94,6 +98,10 @@ async function run() {
 
     const reloadedStore = new SecureCredentialStore({ homeDirectory, userDataDirectory });
     await reloadedStore.initialize();
+    assert.equal(reloadedStore.environment().GILDATA_TOKEN, "desktop-smoke-gildata-token");
+    assert.ok(!migratedDotenv.includes("desktop-smoke-gildata-token"));
+    await store.set("GILDATA_TOKEN", null);
+    assert.equal(store.environment().GILDATA_TOKEN, undefined);
     assert.equal(
       reloadedStore.environment().OPENAI_API_KEY,
       "desktop-smoke-openai-secret",

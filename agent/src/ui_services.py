@@ -11,9 +11,15 @@ This module centralizes the data shaping needed by the frontend workbench:
 
 from __future__ import annotations
 
+from src.tools.path_utils import FileRoots
+
+from src.config.accessor import get_env_config
+from src.utils.numeric import optional_float
+
 import csv
 import json
 from datetime import datetime, timedelta
+from itertools import islice
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -45,6 +51,33 @@ def format_run_date(date_str: Optional[str]) -> Optional[str]:
     return value
 
 
+def chart_time(value: Any) -> Optional[str]:
+    """Return the chart label for one bar or trade timestamp.
+
+    An intraday label carries its exchange offset and is returned as ISO-8601
+    with that offset (``2026-12-10T09:30:00+08:00``) so the client can place
+    the instant in the viewer's zone. Anything else is a session date and
+    goes through :func:`format_run_date`.
+
+    Args:
+        value: Timestamp string or object from an artifact or data frame.
+
+    Returns:
+        The label, or ``None`` for an empty value.
+    """
+    if value is None or value == "":
+        return None
+    try:
+        import pandas as pd
+
+        stamp = pd.Timestamp(value)
+    except (TypeError, ValueError):
+        return format_run_date(str(value))
+    if stamp.tzinfo is not None:
+        return stamp.isoformat()
+    return format_run_date(str(value))
+
+
 def load_json_file(path: Path) -> Optional[Dict[str, Any]]:
     """Load a JSON file if it exists.
 
@@ -56,17 +89,18 @@ def load_json_file(path: Path) -> Optional[Dict[str, Any]]:
     """
     try:
         if path.exists():
-            return json.loads(path.read_text(encoding="utf-8"))
+            return json.loads(path.read_bytes())
     except Exception:
         return None
     return None
 
 
-def load_csv_records(path: Path) -> List[Dict[str, Any]]:
+def load_csv_records(path: Path, limit: Optional[int] = None) -> List[Dict[str, Any]]:
     """Load CSV rows as dictionaries.
 
     Args:
         path: CSV file path.
+        limit: Stop after this many rows; ``None`` reads the whole file.
 
     Returns:
         Parsed CSV rows. Missing or unreadable files return an empty list.
@@ -76,7 +110,7 @@ def load_csv_records(path: Path) -> List[Dict[str, Any]]:
 
     try:
         with path.open("r", encoding="utf-8", newline="") as handle:
-            return [dict(row) for row in csv.DictReader(handle)]
+            return [dict(row) for row in islice(csv.DictReader(handle), limit)]
     except Exception:
         return []
 
@@ -97,28 +131,36 @@ def normalize_codes(raw_codes: Any) -> List[str]:
     return []
 
 
-def load_run_context(run_dir: Path) -> Dict[str, Any]:
+def load_run_context(run_dir: Path, *, card: Optional[Dict[str, Any]] = None, read_json=None) -> Dict[str, Any]:
     """Load normalized request context for a run detail page.
 
-    Falls back to planner_output.json when req.json context is empty
-    (common in session mode where the LLM extracts codes/dates).
+    Executed scope takes precedence over the original request and plan.
+    The original context remains available separately for comparison.
 
     Args:
         run_dir: The run directory under ``runs/``.
+        card: Previously read run card, if available.
+        read_json: Optional metadata reader; defaults to the compatibility loader.
 
     Returns:
         A dictionary containing prompt, codes, dates, and the raw context.
     """
-    request_data = load_json_file(run_dir / "req.json") or {}
+    read_json = read_json or load_json_file
+    request_data = read_json(run_dir / "req.json") or {}
     context = dict(request_data.get("context") or {})
     prompt = str(request_data.get("prompt") or "").strip()
-    codes = normalize_codes(context.get("codes"))
-    start_date = format_run_date(context.get("start_date"))
-    end_date = format_run_date(context.get("end_date"))
+    if card is None:
+        card = read_json(run_dir / "run_card.json")
+    executed = card.get("backtest") if isinstance(card, dict) else None
+    if not isinstance(executed, dict):
+        executed = {}
+    codes = normalize_codes(executed.get("codes")) or normalize_codes(context.get("codes"))
+    start_date = format_run_date(executed.get("start_date")) or format_run_date(context.get("start_date"))
+    end_date = format_run_date(executed.get("end_date")) or format_run_date(context.get("end_date"))
 
     # Fallback: extract from planner_output.json (session mode stores codes there)
     if not codes or not start_date or not end_date:
-        planner = load_json_file(run_dir / "planner_output.json") or {}
+        planner = read_json(run_dir / "planner_output.json") or {}
         contract = planner.get("coding_contract") or {}
         req_ctx = (planner.get("requirements") or {}).get("context") or {}
 
@@ -189,11 +231,12 @@ def infer_indicator_periods(run_dir: Path) -> List[int]:
     return sorted(periods)
 
 
-def infer_run_stage(run_dir: Path) -> str:
+def infer_run_stage(run_dir: Path, *, published: set[str] | None = None) -> str:
     """Infer a human-friendly run stage from persisted artifacts.
 
     Args:
         run_dir: The run directory under ``runs/``.
+        published: Names admitted by the manifest, or None for legacy runs.
 
     Returns:
         A stage token suitable for UI badges.
@@ -204,7 +247,7 @@ def infer_run_stage(run_dir: Path) -> str:
         return "done"
     if state_status == "failed":
         return "failed"
-    if (run_dir / "artifacts" / "metrics.csv").exists():
+    if (published is None or "metrics.csv" in published) and (run_dir / "artifacts" / "metrics.csv").is_file():
         return "backtest"
     if (run_dir / "review_report.json").exists():
         return "review"
@@ -237,7 +280,7 @@ def collect_run_logs(run_dir: Path, line_limit: int = 200) -> List[Dict[str, Any
     ]
 
     for source, path in log_files:
-        if not path.exists():
+        if path.parent.is_symlink() or path.is_symlink() or not path.is_file():
             continue
         lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
         if line_limit > 0:
@@ -257,15 +300,29 @@ def collect_run_logs(run_dir: Path, line_limit: int = 200) -> List[Dict[str, Any
 def build_trade_markers(
     trades: List[Dict[str, Any]],
     symbols: Optional[set[str]] = None,
+    price_rows: Optional[List[Dict[str, Any]]] = None,
 ) -> List[Dict[str, Any]]:
     """Normalize trade rows into frontend marker objects.
 
+    A cross-market run records trades on its UTC union clock while each
+    symbol's bars keep their exchange offset; a marker takes the label of the
+    symbol's bar at the same instant so the chart can place it on that bar.
+
     Args:
         trades: Trade rows loaded from ``trades.csv``.
+        symbols: Optional symbol filter.
+        price_rows: Normalized price rows whose labels markers should match.
 
     Returns:
         Marker dictionaries consumed by the detail chart.
     """
+    import pandas as pd
+
+    bar_labels: Dict[tuple, str] = {}
+    for bar in price_rows or []:
+        label = str(bar.get("time") or "")
+        if "T" in label:
+            bar_labels[(str(bar.get("code") or ""), pd.Timestamp(label).value)] = label
     markers: List[Dict[str, Any]] = []
     for row in trades:
         code = str(row.get("code") or "")
@@ -273,14 +330,17 @@ def build_trade_markers(
             continue
         side = str(row.get("side") or "").upper()
         timestamp = str(row.get("timestamp") or "")
+        label = chart_time(timestamp) or ""
+        if "T" in label:
+            label = bar_labels.get((code, pd.Timestamp(label).value), label)
         markers.append(
             {
-                "time": timestamp[:10],
+                "time": label,
                 "timestamp": timestamp,
                 "code": row.get("code"),
                 "side": side,
-                "price": _safe_float(row.get("price")),
-                "qty": _safe_float(row.get("qty")),
+                "price": optional_float(row.get("price")),
+                "qty": optional_float(row.get("qty")),
                 "reason": row.get("reason"),
                 "text": f"{side} {row.get('code') or ''}".strip(),
             }
@@ -326,7 +386,7 @@ def build_indicator_series(
             (
                 {
                     **row,
-                    "time": str(row.get("time") or format_run_date(row.get("timestamp")) or ""),
+                    "time": str(row.get("time") or chart_time(row.get("timestamp")) or ""),
                 }
                 for row in rows
             ),
@@ -352,7 +412,7 @@ def build_indicator_series(
     return output
 
 
-def _load_ohlcv_artifacts(run_dir: Path) -> List[Dict[str, Any]]:
+def _load_ohlcv_artifacts(run_dir: Path, published: set[str] | None = None) -> List[Dict[str, Any]]:
     """Read individual ohlcv_*.csv files saved by the backtest engine.
 
     The engine writes ``ohlcv_{code}.csv`` per symbol with columns
@@ -373,6 +433,8 @@ def _load_ohlcv_artifacts(run_dir: Path) -> List[Dict[str, Any]]:
         return []
     rows: List[Dict[str, Any]] = []
     for f in ohlcv_files:
+        if published is not None and f.name not in published:
+            continue
         code = f.stem.removeprefix("ohlcv_")
         for r in load_csv_records(f):
             ts = r.get("trade_date") or r.get("timestamp") or r.get("time") or r.get("")
@@ -387,31 +449,33 @@ def _load_ohlcv_artifacts(run_dir: Path) -> List[Dict[str, Any]]:
     return _normalize_price_rows(rows)
 
 
-def load_price_series(run_dir: Path) -> List[Dict[str, Any]]:
+def load_price_series(run_dir: Path, *, stored_only: bool = False, published: set[str] | None = None) -> List[Dict[str, Any]]:
     """Load chart-ready price rows: price_series.csv > ohlcv_*.csv > API reconstruct.
 
     Args:
         run_dir: The run directory under ``runs/``.
+        stored_only: Do not fetch new data for an immutable report.
+        published: File names covered by the run card, when present.
 
     Returns:
         Normalized OHLC rows sorted by (code, date).
     """
     artifact_path = run_dir / "artifacts" / "price_series.csv"
-    if artifact_path.exists():
+    if artifact_path.exists() and (published is None or artifact_path.name in published):
         return _normalize_price_rows(load_csv_records(artifact_path))
-    rows = _load_ohlcv_artifacts(run_dir)
-    if rows:
+    rows = _load_ohlcv_artifacts(run_dir, published)
+    if rows or stored_only:
         return rows
     return reconstruct_price_series(run_dir)
 
 
-def load_chart_symbols(run_dir: Path, context: Optional[Dict[str, Any]] = None) -> List[str]:
+def load_chart_symbols(run_dir: Path, context: Optional[Dict[str, Any]] = None, *, published: set[str] | None = None) -> List[str]:
     """Load chart symbol names without materializing all chart rows."""
     artifacts = run_dir / "artifacts"
     symbols: set[str] = set()
 
     price_path = artifacts / "price_series.csv"
-    if price_path.exists():
+    if price_path.exists() and (published is None or price_path.name in published):
         try:
             with price_path.open("r", encoding="utf-8", newline="") as handle:
                 reader = csv.DictReader(handle)
@@ -426,7 +490,7 @@ def load_chart_symbols(run_dir: Path, context: Optional[Dict[str, Any]] = None) 
         symbols.update(
             file_path.stem.removeprefix("ohlcv_")
             for file_path in artifacts.glob("ohlcv_*.csv")
-            if file_path.stem.removeprefix("ohlcv_")
+            if (published is None or file_path.name in published) and file_path.stem.removeprefix("ohlcv_")
         )
 
     if not symbols:
@@ -457,7 +521,7 @@ def reconstruct_price_series(run_dir: Path) -> List[Dict[str, Any]]:
         return []
 
     try:
-        from src.providers.llm import _ensure_dotenv
+        from src.providers.settings import _ensure_dotenv
 
         _ensure_dotenv()
     except Exception:
@@ -474,7 +538,7 @@ def reconstruct_price_series(run_dir: Path) -> List[Dict[str, Any]]:
             start_date=fetch_start_date,
             end_date=end_date,
         )
-        data_map = fetch_data_map(fetch_config).data_map
+        data_map = fetch_data_map(fetch_config, roots=FileRoots.from_config(get_env_config().api)).data_map
     except Exception as exc:
         print(f"[WARN] reconstruct_price_series: DataLoader failed ({exc})")
         return []
@@ -492,64 +556,55 @@ def build_run_analysis(
     *,
     include_payload: bool = True,
     include_symbol_list: bool = False,
+    stored_only: bool = False,
+    published: set[str] | None = None,
 ) -> Dict[str, Any]:
     """Build the analysis payload consumed by the run detail page.
 
     Args:
         run_dir: The run directory under ``runs/``.
+        symbols: Optional chart selection.
+        include_payload: Whether to load chart rows.
+        include_symbol_list: Whether to include available symbols.
+        stored_only: Do not reconstruct pinned results from external data.
+        published: Names of the artifacts admitted by the run manifest.
 
     Returns:
         A serializable dictionary of chart, trade, and log data.
     """
     context = load_run_context(run_dir)
-    chart_symbols = load_chart_symbols(run_dir, context) if include_symbol_list or not include_payload else []
+    chart_symbols = load_chart_symbols(run_dir, context, published=published) if include_symbol_list or not include_payload else []
 
     if not include_payload:
         return {
-            "run_stage": infer_run_stage(run_dir),
+            "run_stage": infer_run_stage(run_dir, published=published),
             "run_context": context,
             "chart_symbols": chart_symbols,
             "price_series": {},
             "indicator_series": {},
             "trade_markers": [],
-            "run_logs": collect_run_logs(run_dir),
+            "run_logs": [] if stored_only else collect_run_logs(run_dir),
         }
 
-    price_rows = load_price_series(run_dir)
+    price_rows = load_price_series(run_dir, stored_only=stored_only, published=published)
     if include_symbol_list and not chart_symbols:
         chart_symbols = sorted({str(row.get("code") or "") for row in price_rows if row.get("code")})
     selected_symbols = {symbol for symbol in (symbols or []) if symbol}
     if selected_symbols:
         price_rows = [row for row in price_rows if str(row.get("code") or "") in selected_symbols]
     periods = infer_indicator_periods(run_dir)
-    trades = load_csv_records(run_dir / "artifacts" / "trades.csv")
+    trades = (load_csv_records(run_dir / "artifacts" / "trades.csv")
+              if published is None or "trades.csv" in published else [])
 
     return {
-        "run_stage": infer_run_stage(run_dir),
+        "run_stage": infer_run_stage(run_dir, published=published),
         "run_context": context,
         "chart_symbols": chart_symbols,
         "price_series": group_price_rows(price_rows),
         "indicator_series": build_indicator_series(price_rows, periods) if price_rows else {},
-        "trade_markers": build_trade_markers(trades, selected_symbols or None),
-        "run_logs": collect_run_logs(run_dir),
+        "trade_markers": build_trade_markers(trades, selected_symbols or None, price_rows),
+        "run_logs": [] if stored_only else collect_run_logs(run_dir),
     }
-
-
-def _safe_float(value: Any) -> Optional[float]:
-    """Convert values to floats without raising.
-
-    Args:
-        value: Value to convert.
-
-    Returns:
-        A float or ``None`` when conversion fails.
-    """
-    try:
-        if value is None or value == "":
-            return None
-        return float(value)
-    except (TypeError, ValueError):
-        return None
 
 
 def _compute_fetch_start_date(run_dir: Path, start_date: str) -> str:
@@ -583,7 +638,7 @@ def _normalize_price_rows(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """
     normalized: List[Dict[str, Any]] = []
     for row in rows:
-        timestamp = format_run_date(row.get("timestamp") or row.get("time"))
+        timestamp = chart_time(row.get("timestamp") or row.get("time"))
         if not timestamp:
             continue
         normalized.append(
@@ -613,25 +668,29 @@ def _flatten_data_map(data_map: Dict[str, Any], start_date: str) -> List[Dict[st
     """
     import pandas as pd
 
-    clip_dt = pd.Timestamp(start_date)
     rows: List[Dict[str, Any]] = []
 
     for code, frame in data_map.items():
         current = frame.copy()
         if not isinstance(current.index, pd.DatetimeIndex):
             current.index = pd.to_datetime(current.index)
+        clip_dt = pd.Timestamp(start_date)
+        if current.index.tz is not None and clip_dt.tzinfo is None:
+            # A visible start date is the exchange's local day.
+            clip_dt = clip_dt.tz_localize(current.index.tz)
         current = current[current.index >= clip_dt]
         current = current.sort_index()
         for timestamp, row in current.iterrows():
+            label = chart_time(timestamp) if current.index.tz is not None else pd.Timestamp(timestamp).strftime("%Y-%m-%d")
             rows.append(
                 {
-                    "time": pd.Timestamp(timestamp).strftime("%Y-%m-%d"),
-                    "timestamp": pd.Timestamp(timestamp).strftime("%Y-%m-%d"),
+                    "time": label,
+                    "timestamp": label,
                     "code": code,
-                    "open": round(float(row.get("open") or 0.0), 6),
-                    "high": round(float(row.get("high") or 0.0), 6),
-                    "low": round(float(row.get("low") or 0.0), 6),
-                    "close": round(float(row.get("close") or 0.0), 6),
+                    "open": float(row.get("open") or 0.0),
+                    "high": float(row.get("high") or 0.0),
+                    "low": float(row.get("low") or 0.0),
+                    "close": float(row.get("close") or 0.0),
                     "volume": round(float(row.get("volume") or 0.0), 6),
                 }
             )

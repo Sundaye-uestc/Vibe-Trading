@@ -31,6 +31,7 @@ const ENV_CREDENTIALS = new Set([
   "ZAI_API_KEY",
   "TUSHARE_TOKEN",
   "HITHINK_FINANCE_API_KEY",
+  "GILDATA_TOKEN",
   "QVERIS_API_KEY",
 ]);
 
@@ -42,6 +43,7 @@ const PLACEHOLDER_VALUES = new Set([
   "xxx",
   "gsk_xxx",
   "your-tushare-token",
+  "your-gildata-token",
 ]);
 
 export type CredentialStatus = {

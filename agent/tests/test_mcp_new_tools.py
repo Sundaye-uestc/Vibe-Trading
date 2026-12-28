@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import json
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -42,6 +43,8 @@ MIRRORED_TOOL_NAMES = (
 # anything outside this list must fail the suite loudly.
 KNOWN_MUTATING_MCP_TOOLS = frozenset(
     {
+        # Local research and simulated ledger only. Live broker writes remain forbidden.
+        "paper_trade", "history_data", "research_lab", "project_write", "run_desk", "desk_runs",
         "add_goal_evidence",
         "alpha_bench",
         "backtest",
@@ -363,3 +366,42 @@ def test_mirrored_call_params_filter() -> None:
         "a": "x",
         "b": 0,
     }
+
+
+def test_paper_mcp_writes_local_ledger_only(tmp_path, monkeypatch):
+    from fastmcp import Client
+
+    monkeypatch.setenv("VIBE_TRADING_HOME", str(tmp_path))
+    mod = _import_mcp_server()
+
+    async def exercise():
+        async with Client(mod.mcp) as client:
+            async def submit(action, **params):
+                result = await client.call_tool("paper_trade", {"action": action, "params": params})
+                return json.loads(result.content[0].text)
+
+            params = dict(label="Test", base_currency="USD", cash=1000, request_id="create-1")
+            assert "error" in await submit("create", **params, environment="live")
+            assert "error" in await submit("place_order", broker="ibkr")
+            assert not (tmp_path / "paper" / "paper.db").exists()
+            account = await submit("create", **params)
+            aid = account["id"]
+            assert "error" in await submit("order", account_id=aid, symbol="AAPL.US", side="buy",
+                                           qty=1, request_id="order-1", connection_id="live")
+            result = await client.call_tool("paper_account", {"action": "show", "account_id": aid})
+            state = json.loads(result.content[0].text)
+            assert state["id"] == aid and not state["orders"] and not state["fills"]
+
+    asyncio.run(exercise())
+    assert (tmp_path / "paper" / "paper.db").is_file()
+
+
+def test_mcp_project_write_takes_only_adapt_and_refresh_evidence() -> None:
+    """The MCP project_write cannot save, link, attach, enable, disable or scan."""
+    import json
+
+    import mcp_server
+
+    for action in ("save", "link", "attach", "detach", "enable", "disable", "scan"):
+        reply = json.loads(mcp_server.project_write(action=action, id="idea_000000000001"))
+        assert reply["status"] == "error" and "adapt or refresh_evidence" in reply["error"], action

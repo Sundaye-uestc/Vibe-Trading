@@ -1263,13 +1263,15 @@ def _run_agent(
     if run_dir_override:
         agent.memory.run_dir = run_dir_override
 
-    return _run_with_graceful_cancel(
-        agent,
-        prompt,
-        history,
-        no_rich=no_rich,
-        session_id=session_id,
-    )
+    from uuid import uuid4
+    from cli.commands.common import SESSIONS_DIR as sessions
+    from src.projects.turn import project_turn
+    from src.session.store import SessionStore
+
+    with project_turn(SessionStore(sessions), session_id, uuid4().hex, history) as context:
+        return _run_with_graceful_cancel(
+            agent, prompt, context, no_rich=no_rich, session_id=session_id,
+        )
 
 
 def _run_with_graceful_cancel(
@@ -5241,7 +5243,9 @@ def _build_parser() -> argparse.ArgumentParser:
 
     subparsers = parser.add_subparsers(dest="command")
 
+    parser.add_argument("--project", help="Pin a research project to a prompt or --session-chat")
     run_parser = subparsers.add_parser("run", help="Run a prompt")
+    run_parser.add_argument("--project", dest="run_project", help="Pin a research project for this run")
     run_parser.add_argument("-p", "--prompt", dest="run_prompt", type=str, help="Prompt text")
     run_parser.add_argument("-f", "--prompt-file", dest="run_prompt_file", type=Path, help="Read prompt text from a file")
     run_parser.add_argument("--json", dest="run_json", action="store_true", help="Print machine-readable JSON output")
@@ -5270,28 +5274,8 @@ def _build_parser() -> argparse.ArgumentParser:
     data_mode.add_argument("--url", help="Premium data API base URL")  # QVERIS-INTEGRATION
     data_subparsers.add_parser("usage", help="Show recent paid data usage")  # QVERIS-INTEGRATION
     # QVERIS-INTEGRATION
-    channels_parser = subparsers.add_parser("channels", help="Manage IM channel adapters")
-    channels_subparsers = channels_parser.add_subparsers(dest="channels_command")
-    channels_status = channels_subparsers.add_parser("status", help="Show IM channel status")
-    channels_status.add_argument("--json", dest="channels_json", action="store_true", help="Print JSON")
-    channels_status.add_argument("--local", action="store_true", help="Inspect local config without contacting the API")
-    channels_start = channels_subparsers.add_parser("start", help="Start configured IM channels through the API")
-    channels_start.add_argument("--json", dest="channels_json", action="store_true", help="Print JSON")
-    channels_stop = channels_subparsers.add_parser("stop", help="Stop configured IM channels through the API")
-    channels_stop.add_argument("--json", dest="channels_json", action="store_true", help="Print JSON")
-    channels_login = channels_subparsers.add_parser("login", help="Run a channel adapter login hook")
-    channels_login.add_argument("channel_name", help="Channel name, e.g. weixin, feishu, whatsapp")
-    channels_login.add_argument("--force", action="store_true", help="Ignore existing credentials where supported")
-    channels_pairing = channels_subparsers.add_parser("pairing", help="Manage IM sender pairing")
-    channels_pairing.add_argument("--channel", default="telegram", help="Channel context for list/revoke commands")
-    channels_pairing.add_argument(
-        "pairing_command",
-        nargs="?",
-        default="list",
-        choices=["list", "approve", "deny", "revoke"],
-        help="Pairing command",
-    )
-    channels_pairing.add_argument("pairing_args", nargs="*", help="Pairing command arguments")
+    from cli.commands import channels_parser
+    channels_parser.register(subparsers)
 
     list_parser = subparsers.add_parser("list", help="List runs")
     list_parser.add_argument("--limit", dest="list_limit", type=int, default=20, help="Maximum number of runs")
@@ -5301,6 +5285,10 @@ def _build_parser() -> argparse.ArgumentParser:
 
     chat_parser = subparsers.add_parser("chat", help="Interactive chat mode")
     chat_parser.add_argument("--max-iter", dest="chat_max_iter", type=int, default=50, help="Maximum agent iterations")
+
+    duplex = subparsers.add_parser("duplex", help="Chat while research continues on the local API")
+    duplex.add_argument("--session", help="Resume a session by ID")
+    duplex.add_argument("--port", type=int, help="Local API port (default 8899 or VIBE_TRADING_API_URL)")
 
     subparsers.add_parser(
         "update", help="Check for and install the latest vibe-trading-ai release from PyPI"
@@ -5366,18 +5354,8 @@ def _build_parser() -> argparse.ArgumentParser:
     memory_forget_parser.add_argument("name", help="Memory title or filename stem")
     memory_forget_parser.add_argument("-y", "--yes", action="store_true", help="Skip confirmation prompt")
 
-    portfolio_parser = subparsers.add_parser(
-        "portfolio",
-        help="Read-only multi-broker portfolio (the Web UI /portfolio page, in the terminal)",
-    )
-    portfolio_subparsers = portfolio_parser.add_subparsers(dest="portfolio_command")
-    portfolio_subparsers.add_parser("show", help="Print the latest stored snapshot")
-    portfolio_subparsers.add_parser(
-        "refresh", help="Read every enabled source now, store a new snapshot, and print it"
-    )
-    portfolio_subparsers.add_parser(
-        "sources", help="List local read-only connections and whether the portfolio uses them"
-    )
+    from cli.commands import portfolio_parser
+    portfolio_parser.register(subparsers)
 
     connector_parser = subparsers.add_parser("connector", help="Manage trading connector profiles")
     connector_subparsers = connector_parser.add_subparsers(dest="connector_command")
@@ -5509,6 +5487,9 @@ def _build_parser() -> argparse.ArgumentParser:
 
     from cli.commands.paper_trade import add_parser as _add_paper_parser
     _add_paper_parser(subparsers)
+    from cli.commands.parser import register as register_research
+
+    register_research(subparsers)
 
     return parser
 
@@ -6360,6 +6341,22 @@ def main(argv: list[str] | None = None) -> int:
         if hasattr(args, "run_no_rich"):
             args.run_no_rich = True
 
+    project = getattr(args, "run_project", None) or args.project
+    if project:
+        if args.command is None and args.session_chat:
+            from cli.commands.sessions import open_project_chat
+            return open_project_chat(args.session_chat, project, args.max_iter)
+        if args.command == "run" or (args.command is None and (args.prompt or args.prompt_file)):
+            from cli.commands.execution import _handle_prompt_command as run_project
+            prefix = "run_" if args.command == "run" else ""
+            return run_project(
+                getattr(args, prefix + "prompt"), getattr(args, prefix + "prompt_file"),
+                max_iter=getattr(args, prefix + "max_iter"), json_mode=getattr(args, prefix + "json"),
+                no_rich=getattr(args, prefix + "no_rich"), project=project,
+            )
+        print("--project requires a prompt or --session-chat", file=sys.stderr)
+        return EXIT_USAGE_ERROR
+
     if args.command == "init":
         return cmd_init()
     if args.command == "setup":
@@ -6384,7 +6381,8 @@ def main(argv: list[str] | None = None) -> int:
         console.print("[red]provider requires a subcommand.[/red] Try: vibe-trading provider doctor")
         return EXIT_USAGE_ERROR
     if args.command == "channels":
-        return _coerce_exit_code(_dispatch_channels(args))
+        from cli.commands.channels import _dispatch_channels as dispatch_cmd
+        return _coerce_exit_code(dispatch_cmd(args))
     if args.command == "data":  # QVERIS-INTEGRATION
         return _coerce_exit_code(_dispatch_data(args))  # QVERIS-INTEGRATION
     if args.command == "run":
@@ -6401,6 +6399,14 @@ def main(argv: list[str] | None = None) -> int:
         return _coerce_exit_code(cmd_show(args.run_id))
     if args.command == "chat":
         return _coerce_exit_code(cmd_interactive(args.chat_max_iter))
+    from cli.commands.dispatch import dispatch as dispatch_research
+    research_status = dispatch_research(args)
+    if research_status is not None:
+        return research_status
+    if args.command == "duplex":
+        from cli.commands.duplex import run as run_duplex
+
+        return run_duplex(args.session, args.port)
     if args.command == "update":
         from cli.commands.update import cmd_update
 
@@ -6421,9 +6427,11 @@ def main(argv: list[str] | None = None) -> int:
         from cli.commands.paper_trade import dispatch as _paper_dispatch
         return _coerce_exit_code(_paper_dispatch(args))
     if args.command == "portfolio":
-        return _coerce_exit_code(_dispatch_portfolio(args))
+        from cli.commands.portfolio import _dispatch_portfolio as dispatch_cmd
+        return _coerce_exit_code(dispatch_cmd(args))
     if args.command == "connector":
-        return _coerce_exit_code(_dispatch_connector(args))
+        from cli.commands.connectors import _dispatch_connector as dispatch_connector
+        return _coerce_exit_code(dispatch_connector(args))
     if args.command == "memory":
         if args.memory_command == "list":
             return _coerce_exit_code(cmd_memory_list(args.memory_type))

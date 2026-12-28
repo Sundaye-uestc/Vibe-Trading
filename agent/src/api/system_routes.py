@@ -5,6 +5,7 @@ Mounted by ``agent/api_server.py`` via ``register_system_routes(app, ...)``.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import signal
@@ -270,6 +271,43 @@ def register_system_routes(
             "service": "Vibe-Trading API",
             "timestamp": datetime.now(timezone.utc).isoformat(),
         }
+
+    @app.get("/correlation/analysis", dependencies=[Depends(require_auth)])
+    async def correlation_analysis(
+        request: Request,
+        codes: str = Query(..., max_length=500),
+        days: int = Query(90, ge=7, le=365),
+        method: str = Query("pearson"),
+        include_regime: bool = Query(False),
+        corr_window: int = Query(60, description="Rolling correlation window in bars", ge=5, le=250),
+        edge_threshold: float = Query(0.5, description="|corr| level at which a pair counts as an edge", gt=0.0, lt=1.0),
+        smooth_window: int = Query(5, description="Trailing smoothing window in bars", ge=1, le=60),
+        enter_threshold: float = Query(0.65, description="Smoothed density that opens a FUSED regime", gt=0.0, lt=1.0),
+        exit_threshold: float = Query(0.45, description="Smoothed density that closes a FUSED regime (must be below enter_threshold)", gt=0.0, lt=1.0),
+    ):
+        """Return matrix and optional regime from one price snapshot."""
+        from backtest.correlation import compute_correlation_analysis
+
+        if not _correlation_rate_limiter.allow(_client_key(request)):
+            raise HTTPException(status_code=429, detail="Rate limit exceeded, try again later")
+        code_list = [c.strip() for c in codes.split(",") if c.strip()]
+        if not 2 <= len(code_list) <= 20:
+            raise HTTPException(status_code=400, detail="Use 2 to 20 distinct assets")
+        if method not in ("pearson", "spearman"):
+            raise HTTPException(status_code=400, detail="method must be pearson or spearman")
+        try:
+            if exit_threshold >= enter_threshold:
+                raise ValueError("exit_threshold must be below enter_threshold")
+            return await asyncio.to_thread(
+                compute_correlation_analysis, codes=code_list, days=days, method=method,
+                include_regime=include_regime, corr_window=corr_window, edge_threshold=edge_threshold,
+                smooth_window=smooth_window, enter_threshold=enter_threshold, exit_threshold=exit_threshold,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        except Exception:
+            logger.exception("correlation analysis failed")
+            raise HTTPException(status_code=502, detail="Data request failed. Check data-source connectivity and retry.")
 
     @app.get("/correlation", dependencies=[Depends(require_auth)])
     async def get_correlation_matrix(

@@ -1,42 +1,4 @@
-"""User-facing entry points for the scheduled-research playbook catalogue.
-
-The catalogue itself lives in :mod:`src.scheduled_research.playbooks` (markdown
-templates with a YAML frontmatter header). Until this module existed the only
-way to reach it was a Python import, so a shipped template was effectively
-invisible. This module is the single place both non-interactive and interactive
-users enter through:
-
-* ``vibe-trading playbook list | show <slug> | create <slug>`` — the argparse
-  subcommand, wired in :mod:`cli._legacy` next to ``alpha`` / ``hypothesis``.
-* ``/playbook`` — the REPL slash command, registered in
-  :mod:`cli.commands.slash_router`, dispatched through ``run(ctx, *args)``.
-
-Two properties this layer is built to preserve:
-
-* **The body is never rewritten.** A template states the data it needs in plain
-  language and deliberately names no tool; routing is the agent's job. Both
-  ``/playbook run`` and ``playbook create`` hand over
-  ``ResearchPlaybook.render()`` output verbatim, so the text executed
-  interactively is byte-identical to the ``prompt`` the scheduler later
-  replays. Nothing here appends tool names, hints, or a preamble.
-* **The schedule is validated by the scheduler's own rules.**
-  ``ResearchPlaybook.to_job`` calls
-  :func:`src.scheduled_research.models.validate_schedule` and
-  ``validate_timezone``; this module only catches the resulting ``ValueError``
-  and prints it. There is no second, drifting copy of the grammar here.
-
-``playbook create`` writes straight to
-:class:`src.scheduled_research.store.ScheduledResearchJobStore` — the same file
-the API server and the executor read. It deliberately does not go through HTTP:
-the store is a file under the user's own runtime root, so a local CLI writing it
-carries exactly the trust of the shell that launched it, and requiring a running
-server to schedule a job would be a worse experience with no security gain. The
-HTTP surface for the same operation stays behind ``require_auth``.
-
-Not to be confused with :mod:`cli.commands.institutional.playbooks`, which holds
-the one-shot ``/comps`` / ``/dcf`` workflow cards. These are recurring research
-templates for the scheduler.
-"""
+"""User-facing entry points for the scheduled-research playbook catalogue."""
 
 from __future__ import annotations
 
@@ -45,14 +7,13 @@ import json
 import re
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+from cli.commands.common import queue_prompt
+
 _HELP_TOKENS = frozenset({"help", "-h", "--help", "?"})
 _LIST_TOKENS = frozenset({"list", "ls", "all"})
 _VAR_TOKEN_RE = re.compile(r"^([A-Za-z0-9_]+)=(.*)$")
 
-# Defensive ceilings. ``ResearchPlaybook.render`` already caps a single
-# substituted value at 4000 chars; these bound the *number* of tokens and the
-# raw argument string so a paste accident cannot make the CLI do silly work
-# before that cap is reached.
+# Bound raw input and token count before substitution applies its per-value cap.
 _MAX_VARIABLES = 32
 _MAX_ARG_CHARS = 20000
 
@@ -73,24 +34,19 @@ def _print(message: str) -> None:
     _console().print(message)
 
 
-# ---------------------------------------------------------------------------
 # Argument parsing helpers
-# ---------------------------------------------------------------------------
 
 
 def parse_variable_tokens(tokens: Sequence[str]) -> Tuple[Dict[str, str], Optional[str]]:
     """Parse ``key=value`` tokens, allowing unquoted multi-word values.
 
-    A token that does not look like ``key=`` continues the value of the
-    previous key, so ``home_market=US equities`` works without shell quoting in
-    the REPL. The first token must open a key.
-
     Args:
-        tokens: Raw whitespace-split arguments.
+        tokens: Whitespace-split arguments starting with a key=value token when nonempty. Subsequent
+            tokens without a key continue the preceding value.
 
     Returns:
-        A ``(variables, error)`` pair. ``error`` is ``None`` on success and a
-        user-facing message otherwise; ``variables`` is empty when it is set.
+        A (variables, error) pair. Error is None on success or a user-facing message with an empty
+        variable mapping on failure.
     """
     variables: Dict[str, str] = {}
     order: List[str] = []
@@ -112,11 +68,7 @@ def parse_variable_tokens(tokens: Sequence[str]) -> Tuple[Dict[str, str], Option
 
 
 def _parse_var_options(raw: Sequence[str]) -> Tuple[Dict[str, str], Optional[str]]:
-    """Parse repeated ``--var key=value`` options.
-
-    Unlike :func:`parse_variable_tokens` each option carries one whole
-    assignment, because the shell already did the quoting.
-    """
+    """Parse repeated ``--var key=value`` options."""
     variables: Dict[str, str] = {}
     for item in raw:
         match = _VAR_TOKEN_RE.match(item)
@@ -128,18 +80,11 @@ def _parse_var_options(raw: Sequence[str]) -> Tuple[Dict[str, str], Optional[str
     return variables, None
 
 
-# ---------------------------------------------------------------------------
 # Catalogue access
-# ---------------------------------------------------------------------------
 
 
 def _load_catalogue() -> Tuple[List[Any], Optional[str]]:
-    """Load every playbook, converting a parse failure into a message.
-
-    Returns:
-        A ``(playbooks, error)`` pair. A malformed file is surfaced rather than
-        skipped, matching ``list_playbooks``.
-    """
+    """Load every playbook, converting a parse failure into a message."""
     from src.scheduled_research.playbooks import PlaybookError, list_playbooks
 
     try:
@@ -165,28 +110,43 @@ def build_job_from_playbook(
     timezone: Any = _KEEP_TZ,
     variables: Optional[Dict[str, str]] = None,
     job_id: Optional[str] = None,
+    project_id: Optional[str] = None,
+    delivery_target_ref: Optional[str] = None,
+    delivery_format: Optional[str] = None,
+    protect_pdf: bool = False,
 ) -> Tuple[Optional[Any], Optional[str]]:
-    """Build (but do not persist) a scheduled job from a template.
-
-    Every validation rule — schedule grammar, timezone resolution, declared
-    variable names, the cron search window — belongs to
-    ``ResearchPlaybook.to_job``; this only translates the exception into a
-    printable message.
+    """Build a scheduled job from a template for the caller to persist.
 
     Args:
         slug: Template slug.
-        schedule: Schedule override, or ``None`` to keep the suggestion.
-        timezone: Timezone override. Leave at the sentinel to keep the
-            template's suggestion; pass ``None`` to force UTC.
+        schedule: Schedule override, or None to keep the suggestion.
+        timezone: IANA timezone override. Omit to keep the template's suggestion or pass None to
+            force UTC.
         variables: Placeholder overrides.
-        job_id: Explicit job id, or ``None`` for a generated one.
+        job_id: Explicit authorable job ID, or None for a generated ID.
+        project_id: Optional project for each briefing and its note revisions.
+        delivery_target_ref: Configured delivery destination reference.
+        delivery_format: Email format, html or pdf. None keeps plain text.
+        protect_pdf: Whether to encrypt a PDF email report. Requires a configured email PDF
+            password.
 
     Returns:
-        A ``(job, error)`` pair; exactly one side is populated.
+        A (job, error) pair with exactly one value populated. Validation and I/O failures are
+        returned as messages.
+
+    Raises:
+        ImportError: If the scheduled research builder or an option-specific dependency cannot be
+            imported.
     """
     from src.scheduled_research.playbooks import build_job
+    from src.scheduled_research.service import _validate_job_id, check_review_project
 
-    kwargs: Dict[str, Any] = {"variables": variables or {}}
+    kwargs: Dict[str, Any] = {
+        "variables": variables or {},
+        "delivery_target_ref": delivery_target_ref,
+        "delivery_format": delivery_format,
+        "protect_pdf": protect_pdf,
+    }
     if schedule is not None:
         kwargs["schedule"] = schedule
     if timezone is not _KEEP_TZ:
@@ -194,18 +154,22 @@ def build_job_from_playbook(
     if job_id:
         kwargs["job_id"] = job_id
     try:
-        return build_job(slug, **kwargs), None
+        _validate_job_id(job_id or None)
+        check_review_project(project_id)
+        job = build_job(slug, **kwargs)
+        job.project_id = project_id
+        return job, None
     except (ValueError, OSError) as exc:
         # PlaybookError and PlaybookNotFoundError both subclass ValueError.
         return None, str(exc)
 
 
 def _persist(job: Any) -> Optional[str]:
-    """Upsert ``job`` into the shared store. Returns an error message or None."""
-    from src.scheduled_research.store import ScheduledResearchJobStore
+    """Insert ``job`` into the shared store. Returns an error message or None."""
+    from src.scheduled_research.store import default_store
 
     try:
-        ScheduledResearchJobStore().upsert(job)
+        default_store().create(job)
     except Exception as exc:  # noqa: BLE001 — surfaced as one line, never a traceback
         return f"{type(exc).__name__}: {exc}"
     return None
@@ -214,26 +178,24 @@ def _persist(job: Any) -> Optional[str]:
 def _scheduler_enabled() -> bool:
     """Return whether the background executor is switched on for this install."""
     try:
-        from src.config.accessor import get_env_config
+        from src.scheduled_research.executor import scheduler_enabled_from_env
 
-        return bool(get_env_config().agent_tuning.vibe_trading_enable_scheduler)
+        return scheduler_enabled_from_env()
     except Exception:  # noqa: BLE001 — a config problem must not break the print
         return False
 
 
-def _schedule_note(job: Any) -> str:
+def _schedule_note() -> str:
     """Return the one-line caveat printed after a job is stored."""
     if _scheduler_enabled():
-        return "The scheduler is enabled; the API server will fire this job."
+        return "The scheduler is enabled. Keep the API server running and verify execution in Automations."
     return (
         "The scheduler is OFF — set VIBE_TRADING_ENABLE_SCHEDULER=1 and run "
         "`vibe-trading serve` for stored jobs to fire."
     )
 
 
-# ---------------------------------------------------------------------------
 # Rendering
-# ---------------------------------------------------------------------------
 
 
 def _describe_schedule(schedule: str, tz: Optional[str]) -> str:
@@ -273,13 +235,7 @@ def _render_catalogue(playbooks: Sequence[Any]) -> None:
 
 
 def _render_card(playbook: Any, variables: Optional[Dict[str, str]] = None) -> bool:
-    """Print one template: metadata, declared variables and the full body.
-
-    Returns:
-        ``True`` when the card was printed, ``False`` when substitution failed
-        (the error is printed instead). Callers must propagate the failure into
-        their exit code rather than reporting success on an empty card.
-    """
+    """Print one template: metadata, declared variables and the full body."""
     from rich.panel import Panel
     from rich.text import Text
 
@@ -328,32 +284,15 @@ def _job_summary(job: Any, slug: str) -> str:
         f"Scheduled [cyan]{slug}[/cyan] as [bold]{job.id}[/bold] — "
         f"{_describe_schedule(job.schedule, job.timezone)}, "
         f"first run {when.strftime('%Y-%m-%d %H:%M')}Z"
+        + (f" · Project {job.project_id}" if job.project_id else "")
     )
 
 
-# ---------------------------------------------------------------------------
 # Slash command: /playbook
-# ---------------------------------------------------------------------------
-
-
-def _queue_prompt(ctx: Any, prompt: str) -> bool:
-    """Stash ``prompt`` on ``ctx.pending_prompt`` for the REPL loop to run."""
-    if ctx is None or not hasattr(ctx, "pending_prompt"):
-        return False
-    try:
-        ctx.pending_prompt = prompt
-        return True
-    except Exception:  # noqa: BLE001 — a stub context must not kill the REPL
-        return False
 
 
 def _slash_usage() -> None:
-    """Print the ``/playbook`` usage block.
-
-    The ``\\[k=v ...]`` hints are backslash-escaped: rich treats a bare
-    ``[k=v ...]`` as a markup tag and silently drops it, which would hide the
-    variable syntax — the one thing this help text exists to teach.
-    """
+    """Print the ``/playbook`` usage block."""
     console = _console()
     console.print("[bold]/playbook[/bold] — scheduled research templates")
     console.print("  [cyan]/playbook[/cyan]                            list the templates")
@@ -363,17 +302,17 @@ def _slash_usage() -> None:
 
 
 def run(ctx: Any = None, *args: str) -> int:
-    """Handle a ``/playbook`` slash command line.
+    """Handle the playbook slash command.
 
     Args:
-        ctx: Interactive context supplying ``pending_prompt``. When it cannot
-            hold a queued prompt (a test stub, a non-interactive caller) the
-            prompt is printed so it can be pasted.
-        *args: Raw slash-command arguments.
+        ctx: Optional interactive context with a writable pending_prompt. Run requests print the
+            prompt if it cannot be queued.
+        *args: Raw slash-command arguments, including the action, template slug, and variable tokens
+            where required.
 
     Returns:
-        ``0`` on every user-facing path, including "unknown slug" — a mistyped
-        template is answered with the catalogue, not an error exit code.
+        Zero after listing, previewing, queuing, scheduling, or printing an error in the interactive
+        CLI.
     """
     console = _console()
     tokens = [token for token in args if token]
@@ -429,7 +368,7 @@ def run(ctx: Any = None, *args: str) -> int:
         except ValueError as exc:
             console.print(f"[bold red]{exc}[/bold red]")
             return 0
-        if _queue_prompt(ctx, prompt):
+        if queue_prompt(ctx, prompt):
             console.print(f"[dim]→ Running the {playbook.slug} playbook now.[/dim]")
             return 0
         console.print(f"[bold]{playbook.slug} — paste this prompt to run it:[/bold]")
@@ -445,25 +384,23 @@ def run(ctx: Any = None, *args: str) -> int:
         console.print(f"[bold red]{store_error}[/bold red]")
         return 0
     console.print(_job_summary(job, slug))
-    console.print(f"[dim]{_schedule_note(job)}[/dim]")
+    console.print(f"[dim]{_schedule_note()}[/dim]")
     return 0
 
 
-# ---------------------------------------------------------------------------
 # argparse subcommand: vibe-trading playbook ...
-# ---------------------------------------------------------------------------
 
 _PLAYBOOK_PARSER: Optional[argparse.ArgumentParser] = None
 
 
 def add_subparser(subparsers: Any) -> argparse.ArgumentParser:
-    """Register ``playbook`` and its sub-subcommands on the parent subparsers.
+    """Register the playbook command and its list, show, and create subcommands.
 
     Args:
-        subparsers: The object returned by ``ArgumentParser.add_subparsers``.
+        subparsers: The object returned by ArgumentParser.add_subparsers.
 
     Returns:
-        The ``playbook`` parser, for test introspection.
+        The registered playbook parser.
     """
     global _PLAYBOOK_PARSER
 
@@ -520,7 +457,11 @@ def add_subparser(subparsers: Any) -> argparse.ArgumentParser:
         metavar="KEY=VALUE",
         help="Set a declared template variable (repeatable)",
     )
+    p_create.add_argument("--project-id", help="Attach each run and save its briefing to this research project")
     p_create.add_argument("--id", dest="playbook_id", default=None, help="Explicit job id")
+    p_create.add_argument("--delivery-target-ref", default=None, help="Configured delivery destination reference")
+    p_create.add_argument("--delivery-format", choices=("html", "pdf"), default=None, help="Email format; omit for plain text")
+    p_create.add_argument("--protect-pdf", action="store_true", help="Encrypt the PDF using the private Email channel password")
     p_create.add_argument(
         "--dry-run",
         dest="playbook_dry_run",
@@ -596,6 +537,10 @@ def _cmd_create(args: argparse.Namespace) -> int:
         timezone=timezone,
         variables=variables,
         job_id=getattr(args, "playbook_id", None),
+        project_id=getattr(args, "project_id", None),
+        delivery_target_ref=getattr(args, "delivery_target_ref", None),
+        delivery_format=getattr(args, "delivery_format", None),
+        protect_pdf=getattr(args, "protect_pdf", False),
     )
     if job is None:
         _print(f"[bold red]{build_error}[/bold red]")
@@ -619,7 +564,7 @@ def _cmd_create(args: argparse.Namespace) -> int:
         _print(f"[dim]{job.prompt}[/dim]")
         return 0
     _print(_job_summary(job, args.slug))
-    _print(f"[dim]{_schedule_note(job)}[/dim]")
+    _print(f"[dim]{_schedule_note()}[/dim]")
     return 0
 
 
@@ -631,11 +576,13 @@ _DISPATCH = {
 
 
 def dispatch(args: argparse.Namespace) -> int:
-    """Dispatch ``playbook <sub>`` to its handler.
+    """Dispatch a parsed playbook subcommand to its handler.
+
+    Args:
+        args: Parsed arguments including the selected playbook subcommand.
 
     Returns:
-        A process exit code: ``0`` on success, ``1`` on a failed operation,
-        ``2`` on a usage error.
+        Handler exit code, or two if no supported subcommand is selected.
     """
     sub = getattr(args, "playbook_command", None)
     handler = _DISPATCH.get(sub or "")

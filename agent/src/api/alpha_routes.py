@@ -8,14 +8,19 @@ Routes (auth via the caller-supplied ``require_auth`` /
 
 - ``GET  /alpha/list``                — list alphas with optional filters
 - ``GET  /alpha/{alpha_id}``          — single alpha meta + source
+- ``GET  /alpha/readiness``          — configured universe eligibility
+- ``POST /alpha/strategy``           — build and run a daily factor portfolio
 - ``POST /alpha/bench``               — kick off a background bench (returns job_id)
+- ``GET  /alpha/bench/{job_id}``      — recover a job snapshot
 - ``GET  /alpha/bench/{job_id}/stream`` — SSE: progress / result / done / error
 - ``POST /alpha/compare``             — kick off a head-to-head of >= 2 alphas (job_id)
+- ``GET  /alpha/compare/{job_id}``    — recover a job snapshot
 - ``GET  /alpha/compare/{job_id}/stream`` — SSE: progress / result / done / error
 
 Job state lives in the module-level ``ALPHA_BENCH_JOBS`` dict, guarded by
 ``_JOBS_LOCK``. No persistence — process restart wipes job state, which is
-acceptable for v1 (a bench takes 5-10 min; users re-trigger).
+reported explicitly by snapshot reads. Identical submissions carrying the same
+request ID recover the existing job instead of starting another worker.
 
 Concurrency: at most ``MAX_CONCURRENT_BENCHES`` bench workers run at the same
 time across the process. POST returns 429 when the cap is reached. Workers run
@@ -43,6 +48,10 @@ from typing import Any, Awaitable, Callable
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field, field_validator
+
+from src.api._compat import _api_host
+from src.factors.cost_replay import CostScenario
+from src.factors.strategy_run import AlphaStrategyRequest, run_strategy
 
 logger = logging.getLogger(__name__)
 
@@ -113,21 +122,58 @@ _VALID_UNIVERSES = {
 # Ranking metrics for /alpha/compare — keep in sync with
 # ``src.factors.compare_runner.SORT_KEYS`` (kept local to avoid a heavy import).
 _VALID_SORTS = {"ir", "ic_mean", "ic_positive_ratio", "ic_count"}
-_BENCH_UNIVERSES = {"csi300", "sp500", "btc-usdt"}
+
+# Bench universes come from ``src.factors.universes``. It is imported inside
+# these helpers, not at module level: the package pulls in ``src.factors.base``
+# and pandas, which a bare import of this module should not pay for.
+
+
+def _known_bench_universe(value: str) -> str:
+    """Return ``value`` when it names a registered bench universe.
+
+    Args:
+        value: The requested universe key.
+
+    Returns:
+        The same key.
+
+    Raises:
+        ValueError: The key is not registered.
+    """
+    from src.factors.universes.registry import BENCH_UNIVERSES
+
+    if value not in BENCH_UNIVERSES:
+        raise ValueError(
+            f"unknown universe {value!r}; expected one of {sorted(BENCH_UNIVERSES)}"
+        )
+    return value
+
+
+def _reject_single_asset(universe: str) -> None:
+    """Refuse a single-asset universe with HTTP 400 before a job is queued.
+
+    Args:
+        universe: A key already validated by the request model.
+
+    Raises:
+        HTTPException: 400 when the universe has no cross-section.
+    """
+    from src.factors.universes.registry import BENCH_UNIVERSES
+
+    spec = BENCH_UNIVERSES[universe]
+    if spec.single_asset:
+        raise HTTPException(
+            status_code=400,
+            detail=f"{spec.label} is single-asset; cross-sectional IC needs at least two instruments. Choose a stock universe.",
+        )
 
 
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
-def _safe_error(exc: BaseException) -> str:
-    """Sanitised user-facing error string for unexpected exceptions.
-
-    Always returns a fixed phrase — never echoes the exception message or
-    type, both of which can include filesystem paths, credentials, or stack
-    frame snippets. Callers should ``logger.exception`` BEFORE invoking this.
-    """
-    return "internal error; see server logs"
+# Keep exception details in server logs only.
+_INTERNAL_ERROR = "internal error; see server logs"
 
 
 def _prune_old_jobs() -> None:
@@ -153,9 +199,15 @@ class BenchRequest(BaseModel):
     """POST /alpha/bench body."""
 
     zoo: str = Field(..., min_length=1, max_length=64)
-    universe: str = Field(..., min_length=1, max_length=64)
+    request_id: str | None = Field(None, pattern=r"^[a-f0-9]{32}$")
+    universe: str = Field(
+        ..., min_length=1, max_length=64,
+        description="Bench universe key; GET /alpha/readiness lists them and whether each can run.",
+    )
     period: str = Field(..., min_length=4, max_length=32)
     top: int = Field(20, ge=1, le=500)
+    costs: CostScenario | None = None
+    alpha_id: str | None = Field(None, pattern=r"^[a-z][a-z0-9]+_[a-z0-9_]{1,64}$")
 
     @field_validator("zoo")
     @classmethod
@@ -169,18 +221,18 @@ class BenchRequest(BaseModel):
     @field_validator("universe")
     @classmethod
     def _universe_known(cls, v: str) -> str:
-        if v not in _BENCH_UNIVERSES:
-            raise ValueError(
-                f"unknown universe {v!r}; expected one of {sorted(_BENCH_UNIVERSES)}"
-            )
-        return v
+        return _known_bench_universe(v)
 
 
 class CompareRequest(BaseModel):
     """POST /alpha/compare body — a head-to-head of >= 2 named alphas."""
 
     alpha_ids: list[str] = Field(..., min_length=2, max_length=50)
-    universe: str = Field(..., min_length=1, max_length=64)
+    request_id: str | None = Field(None, pattern=r"^[a-f0-9]{32}$")
+    universe: str = Field(
+        ..., min_length=1, max_length=64,
+        description="Bench universe key; GET /alpha/readiness lists them and whether each can run.",
+    )
     period: str = Field(..., min_length=4, max_length=32)
     sort: str = Field("ir", min_length=1, max_length=32)
 
@@ -203,11 +255,7 @@ class CompareRequest(BaseModel):
     @field_validator("universe")
     @classmethod
     def _universe_known(cls, v: str) -> str:
-        if v not in _BENCH_UNIVERSES:
-            raise ValueError(
-                f"unknown universe {v!r}; expected one of {sorted(_BENCH_UNIVERSES)}"
-            )
-        return v
+        return _known_bench_universe(v)
 
     @field_validator("sort")
     @classmethod
@@ -233,6 +281,7 @@ def _make_progress_cb(
             if job is None:
                 return
             job["progress"] = {
+                "stage": "computing",
                 "n_done": int(n_done),
                 "n_total": int(n_total),
                 "current_alpha_id": alpha_id,
@@ -243,7 +292,16 @@ def _make_progress_cb(
     return _cb
 
 
-def _run_bench_blocking(job_id: str, zoo: str, universe: str, period: str, top: int) -> None:
+def _stage_callback(job_id: str, jobs: dict) -> Callable[[str], None]:
+    """Record pipeline phase without treating data loading as factor progress."""
+    def update(stage: str) -> None:
+        with _JOBS_LOCK:
+            if job_id in jobs:
+                jobs[job_id]["progress"]["stage"] = stage
+    return update
+
+
+def _run_bench_blocking(job_id: str, zoo: str, universe: str, period: str, top: int, alpha_id: str | None = None, costs: dict | None = None) -> None:
     """Synchronous bench worker (called via ``asyncio.to_thread``)."""
     from src.factors.bench_runner import run_bench  # local import: heavy deps
 
@@ -259,14 +317,17 @@ def _run_bench_blocking(job_id: str, zoo: str, universe: str, period: str, top: 
             period=period,
             top=top,
             on_progress=_make_progress_cb(job_id),
+            on_stage=_stage_callback(job_id, ALPHA_BENCH_JOBS),
+            only=[alpha_id] if alpha_id else None,
+            **({"costs": costs} if costs is not None else {}),
         )
-    except Exception as exc:  # noqa: BLE001 — worker must never crash the loop
+    except Exception:  # noqa: BLE001 — worker must never crash the loop
         logger.exception("alpha bench worker crashed (job=%s)", job_id)
         with _JOBS_LOCK:
             job = ALPHA_BENCH_JOBS.get(job_id)
             if job is not None:
                 job["status"] = "error"
-                job["error"] = _safe_error(exc)
+                job["error"] = _INTERNAL_ERROR
                 job["_finished_at"] = time.time()
         return
 
@@ -313,14 +374,15 @@ def _run_compare_blocking(
             period,
             sort=sort,
             on_progress=_make_progress_cb(job_id, ALPHA_COMPARE_JOBS),
+            on_stage=_stage_callback(job_id, ALPHA_COMPARE_JOBS),
         )
-    except Exception as exc:  # noqa: BLE001 — worker must never crash the loop
+    except Exception:  # noqa: BLE001 — worker must never crash the loop
         logger.exception("alpha compare worker crashed (job=%s)", job_id)
         with _JOBS_LOCK:
             job = ALPHA_COMPARE_JOBS.get(job_id)
             if job is not None:
                 job["status"] = "error"
-                job["error"] = _safe_error(exc)
+                job["error"] = _INTERNAL_ERROR
                 job["_finished_at"] = time.time()
         return
 
@@ -350,6 +412,7 @@ def register_alpha_routes(
     app: FastAPI,
     require_auth: AuthDep | None = None,
     require_event_stream_auth: AuthDep | None = None,
+    require_write_auth: AuthDep | None = None,
 ) -> None:
     """Mount the alpha routes onto ``app``.
 
@@ -357,15 +420,14 @@ def register_alpha_routes(
         app: The host FastAPI app.
         require_auth: Header-auth dependency for JSON endpoints.
         require_event_stream_auth: Query-param-auth dependency for SSE endpoints.
+        require_write_auth: Write authorization for saved portfolios and project links.
 
     For backwards compatibility, when the dependency callables are not passed
     explicitly we resolve them from the host ``api_server`` module via
     ``sys.modules``. Prefer the explicit form in new call sites.
     """
     if require_auth is None or require_event_stream_auth is None:
-        import sys as _sys
-
-        host = _sys.modules.get("api_server") or _sys.modules.get("agent.api_server")
+        host = _api_host()
         if host is None:  # pragma: no cover — only triggers on weird import setups
             raise RuntimeError(
                 "register_alpha_routes: api_server module not in sys.modules; "
@@ -379,6 +441,28 @@ def register_alpha_routes(
     # -----------------------------------------------------------------------
     # GET /alpha/list
     # -----------------------------------------------------------------------
+
+    @app.get("/alpha/readiness", dependencies=[Depends(require_auth)])
+    async def alpha_readiness():
+        """Report configuration and mathematical prerequisites without network probes."""
+        from src.factors.registry import get_default_registry
+        from src.factors.universes.registry import readiness_map
+
+        registry = get_default_registry()
+        return {
+            "universes": readiness_map(),
+            "zoo_counts": {
+                zoo: len(registry.list(zoo=zoo)) for zoo in sorted(_VALID_ZOOS)
+            },
+        }
+
+    @app.get("/alpha/bench/{job_id}", dependencies=[Depends(require_auth)])
+    async def bench_snapshot(job_id: str):
+        return _job_snapshot(ALPHA_BENCH_JOBS, job_id, _result_for_wire)
+
+    @app.get("/alpha/compare/{job_id}", dependencies=[Depends(require_auth)])
+    async def compare_snapshot(job_id: str):
+        return _job_snapshot(ALPHA_COMPARE_JOBS, job_id, _compare_result_for_wire)
 
     @app.get("/alpha/list", dependencies=[Depends(require_auth)])
     async def list_alphas(
@@ -399,8 +483,9 @@ def register_alpha_routes(
                 detail=f"unknown theme {theme!r}; expected one of {sorted(_VALID_THEMES)}",
             )
         if universe is not None:
-            _ALIAS = {"csi300": "equity_cn", "sp500": "equity_us", "btc-usdt": "crypto"}
-            universe = _ALIAS.get(universe, universe)
+            from src.factors.universes.registry import metadata_aliases
+
+            universe = metadata_aliases().get(universe, universe)
         if universe is not None and universe not in _VALID_UNIVERSES:
             raise HTTPException(
                 status_code=400,
@@ -412,9 +497,9 @@ def register_alpha_routes(
         registry = get_default_registry()
         try:
             ids = registry.list(zoo=zoo, theme=theme, universe=universe)
-        except Exception as exc:  # noqa: BLE001
+        except Exception:  # noqa: BLE001
             logger.exception("registry.list failed")
-            raise HTTPException(status_code=500, detail=_safe_error(exc))
+            raise HTTPException(status_code=500, detail=_INTERNAL_ERROR)
 
         total = len(ids)
         sliced = ids[:limit]
@@ -490,6 +575,29 @@ def register_alpha_routes(
     # POST /alpha/bench
     # -----------------------------------------------------------------------
 
+    @app.post("/alpha/strategy", dependencies=[Depends(require_write_auth or require_auth)])
+    async def alpha_strategy(payload: AlphaStrategyRequest) -> dict[str, Any]:
+        """Create one sandbox run and return its immutable report reference."""
+        from src.config.accessor import get_env_config
+        from src.tools.path_utils import FileRoots
+
+        sem = _get_bench_semaphore()
+        if sem.locked():
+            raise HTTPException(429, "Alpha workers busy. Retry after the current runs finish.")
+        async with sem:
+            try:
+                result = await asyncio.to_thread(
+                    run_strategy, payload, roots=FileRoots.from_config(get_env_config().api)
+                )
+            except (ValueError, KeyError) as exc:
+                raise HTTPException(422, str(exc)) from exc
+        if result["status"] != "ok":
+            raise HTTPException(422, f"Check daily OHLCV coverage and warmup for run {result['run_id']}")
+        receipt = {k: result[k] for k in ("run_id", "report_sha256", "status")}
+        if record := result.get("bench_record"):
+            receipt["bench_record"] = {k: record[k] for k in ("status", "idea_id") if k in record}
+        return receipt
+
     @app.post(
         "/alpha/bench",
         status_code=202,
@@ -506,11 +614,30 @@ def register_alpha_routes(
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=f"invalid period: {exc}")
 
+        _reject_single_asset(payload.universe)
+        if payload.alpha_id:
+            from src.factors.registry import get_default_registry
+            try:
+                selected = get_default_registry().get(payload.alpha_id)
+            except KeyError:
+                raise HTTPException(status_code=400, detail="Unknown alpha_id")
+            if selected.zoo != payload.zoo:
+                raise HTTPException(status_code=400, detail="The selected alpha does not belong to the chosen zoo")
+
         # Concurrency cap. We peek at the semaphore counter rather than
         # ``acquire(block=False)`` so the actual acquire happens inside the
         # worker (after the 202 is returned). _value is a CPython
         # implementation detail but it's been stable since 3.0 and asyncio's
         # own ``locked()`` uses it.
+        # A retry after a lost POST response must return the same task.
+        if payload.request_id:
+            with _JOBS_LOCK:
+                existing = ALPHA_BENCH_JOBS.get(payload.request_id)
+                if existing:
+                    if existing.get("_request") != payload.model_dump():
+                        raise HTTPException(status_code=409, detail="request_id already used for different parameters")
+                    return {"status": "ok", "job_id": payload.request_id}
+
         sem = _get_bench_semaphore()
         # ``locked()`` returns True iff the counter is 0; defensive check.
         if sem.locked() or getattr(sem, "_value", MAX_CONCURRENT_BENCHES) <= 0:
@@ -521,17 +648,21 @@ def register_alpha_routes(
 
         _prune_old_jobs()
 
-        job_id = uuid.uuid4().hex
+        from src.factors.registry import get_default_registry
+        n_total = 1 if payload.alpha_id else len(get_default_registry().list(zoo=payload.zoo))
+        job_id = payload.request_id or uuid.uuid4().hex
         with _JOBS_LOCK:
             ALPHA_BENCH_JOBS[job_id] = {
                 "job_id": job_id,
+                "_request": payload.model_dump(),
                 "status": "queued",
                 "zoo": payload.zoo,
                 "universe": payload.universe,
                 "period": payload.period,
                 "top": payload.top,
+                "alpha_id": payload.alpha_id,
                 "created_at": _now_iso(),
-                "progress": {"n_done": 0, "n_total": 0, "current_alpha_id": None},
+                "progress": {"n_done": 0, "n_total": n_total, "current_alpha_id": None},
                 "result": None,
                 "error": None,
             }
@@ -546,6 +677,8 @@ def register_alpha_routes(
                         payload.universe,
                         payload.period,
                         payload.top,
+                        payload.alpha_id,
+                        **({"costs": payload.costs.model_dump()} if payload.costs is not None else {}),
                     )
                 except Exception:  # noqa: BLE001 — never escape the loop
                     logger.exception("bench runner outer task crashed (job=%s)", job_id)
@@ -553,7 +686,7 @@ def register_alpha_routes(
                         job = ALPHA_BENCH_JOBS.get(job_id)
                         if job is not None and job["status"] not in ("done", "error"):
                             job["status"] = "error"
-                            job["error"] = "internal error; see server logs"
+                            job["error"] = _INTERNAL_ERROR
                             job["_finished_at"] = time.time()
 
         task = asyncio.create_task(_runner())
@@ -590,11 +723,21 @@ def register_alpha_routes(
     async def kick_off_compare(payload: CompareRequest) -> dict[str, Any]:
         """Queue a background head-to-head comparison and return a job_id."""
         from src.tools.alpha_bench_tool import _parse_period
+        _reject_single_asset(payload.universe)
 
         try:
             _parse_period(payload.period)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=f"invalid period: {exc}")
+
+        # A retry after a lost POST response must return the same task.
+        if payload.request_id:
+            with _JOBS_LOCK:
+                existing = ALPHA_COMPARE_JOBS.get(payload.request_id)
+                if existing:
+                    if existing.get("_request") != payload.model_dump():
+                        raise HTTPException(status_code=409, detail="request_id already used for different parameters")
+                    return {"status": "ok", "job_id": payload.request_id}
 
         sem = _get_compare_semaphore()
         if sem.locked() or getattr(sem, "_value", MAX_CONCURRENT_COMPARES) <= 0:
@@ -605,10 +748,11 @@ def register_alpha_routes(
 
         _prune_old_jobs()
 
-        job_id = uuid.uuid4().hex
+        job_id = payload.request_id or uuid.uuid4().hex
         with _JOBS_LOCK:
             ALPHA_COMPARE_JOBS[job_id] = {
                 "job_id": job_id,
+                "_request": payload.model_dump(),
                 "status": "queued",
                 "alpha_ids": payload.alpha_ids,
                 "universe": payload.universe,
@@ -637,7 +781,7 @@ def register_alpha_routes(
                         job = ALPHA_COMPARE_JOBS.get(job_id)
                         if job is not None and job["status"] not in ("done", "error"):
                             job["status"] = "error"
-                            job["error"] = "internal error; see server logs"
+                            job["error"] = _INTERNAL_ERROR
                             job["_finished_at"] = time.time()
 
         task = asyncio.create_task(_runner())
@@ -683,7 +827,7 @@ def _job_event_stream(
     """
 
     async def event_stream():
-        last_n_done = -1
+        last_progress = None
         last_emit = time.monotonic()
         while True:
             if await request.is_disconnected():
@@ -700,10 +844,9 @@ def _job_event_stream(
                 result = job.get("result")
                 error = job.get("error")
 
-            n_done = int(progress.get("n_done") or 0)
-            if n_done != last_n_done:
+            if progress != last_progress:
                 yield _sse("progress", progress)
-                last_n_done = n_done
+                last_progress = progress
                 last_emit = time.monotonic()
 
             if status == "done":
@@ -746,6 +889,20 @@ def _compare_result_for_wire(result: dict[str, Any]) -> dict[str, Any]:
     return {k: v for k, v in result.items() if k != "status"}
 
 
+def _job_snapshot(jobs: dict, job_id: str, project: Callable) -> dict:
+    """Return a bounded public snapshot; expired/restarted jobs fail explicitly."""
+    if not _JOB_ID_RE.fullmatch(job_id):
+        raise HTTPException(status_code=400, detail="invalid job_id")
+    with _JOBS_LOCK:
+        job = jobs.get(job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail="Job expired or the server restarted. Start a new evaluation.")
+        snapshot = {key: value for key, value in job.items() if not key.startswith("_")}
+        snapshot["progress"] = dict(job.get("progress") or {})
+        snapshot["result"] = project(job["result"]) if job.get("result") else None
+    return snapshot
+
+
 # ---------------------------------------------------------------------------
 # SSE helpers
 # ---------------------------------------------------------------------------
@@ -782,10 +939,6 @@ def _result_for_wire(result: dict[str, Any]) -> dict[str, Any]:
     for k in keep:
         if k in result:
             wire[k] = result[k]
-    # bench_runner reports the skip count as ``n_skipped``; the wire contract
-    # exposes it as ``skipped``. Surface both keys to stay backward-compatible
-    # with any client that started reading ``n_skipped`` early.
     if "n_skipped" in result:
         wire["skipped"] = result["n_skipped"]
-        wire["n_skipped"] = result["n_skipped"]
     return wire

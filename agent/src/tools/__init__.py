@@ -19,7 +19,7 @@ from collections import deque
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable
 
-from src.agent.tools import BaseTool, ToolRegistry
+from src.agent.tools import BaseTool, FileBoundTool, ToolRegistry
 
 if TYPE_CHECKING:
     from src.config.schema import AgentConfig
@@ -65,7 +65,7 @@ def _discover_subclasses() -> list[type[BaseTool]]:
     queue = deque(BaseTool.__subclasses__())
     while queue:
         cls = queue.popleft()
-        if cls.name:
+        if cls.name and cls.__module__.startswith("src.tools."):
             classes.append(cls)
         queue.extend(cls.__subclasses__())
 
@@ -76,6 +76,7 @@ def _discover_subclasses() -> list[type[BaseTool]]:
 
 def build_registry(
     *,
+    policy=None,
     persistent_memory: "PersistentMemory | None" = None,
     include_shell_tools: bool = False,
     agent_config: "AgentConfig | None" = None,
@@ -150,10 +151,12 @@ def build_registry(
         ScheduledResearchTool,
     }
     classes = _discover_subclasses()
-    registry = ToolRegistry()
+    registry = ToolRegistry(policy=policy)
     for module_name, reason in _DISCOVERY_FAILURES.items():
         registry.record_import_failure(module_name, reason)
 
+    from src.tools.desk_tool import DeskTool
+    from src.tools.spawn_agent_tool import SpawnAgentTool
     for cls in classes:
         try:
             if cls.name in _SHELL_TOOL_NAMES and not include_shell_tools:
@@ -162,7 +165,16 @@ def build_registry(
             if not cls.check_available():
                 logger.info("Tool %s unavailable, skipping", cls.name)
                 continue
-            if cls is RememberTool and persistent_memory is not None:
+            if cls is SpawnAgentTool:
+                continue  # Delegation is host-bound inside Desk.
+            if issubclass(cls, DeskTool):
+                registry.register(cls(policy=registry.policy, session_id=session_id))
+            elif issubclass(cls, FileBoundTool):
+                options = {"roots": registry.policy.file_roots}
+                if cls.name == "project_write":
+                    options["default_session_id"] = session_id
+                registry.register(cls(**options))
+            elif cls is RememberTool and persistent_memory is not None:
                 registry.register(cls(memory=persistent_memory))
             elif cls in session_injected_classes:
                 registry.register(cls(default_session_id=session_id, event_callback=event_callback))
@@ -301,6 +313,7 @@ def build_filtered_registry(tool_names: list[str], *, include_shell_tools: bool 
 def build_swarm_registry(
     tool_names: list[str],
     *,
+    policy=None,
     agent_config: "AgentConfig | None" = None,
     include_shell_tools: bool = False,
 ) -> ToolRegistry:
@@ -335,10 +348,17 @@ def build_swarm_registry(
         tool_names,
     )
     full = build_registry(
+        policy=policy,
         agent_config=swarm_agent_config,
         include_shell_tools=include_shell_tools,
         _mcp_server_tool_name_segments=swarm_local_server_names,
     )
+    from src.tools.background_tools import BackgroundManager, bind_session_background
+
+    bind_session_background(full, BackgroundManager() if include_shell_tools else None)
+    # A delegated worker cannot bind the parent chat, launch a second Desk,
+    # or write research notes on behalf of that chat.
+    tool_names = [name for name in tool_names if name not in {"project_write", "run_desk", "desk_runs"}]
     return _filter_registry(full, tool_names, include_shell_tools=include_shell_tools)
 
 
@@ -381,6 +401,8 @@ def _filter_registry(
 ) -> ToolRegistry:
     """Project a full registry down to a whitelist with consistent drop logging."""
     filtered = ToolRegistry()
+    if hasattr(full, "background"):
+        filtered.background = full.background
     for name in tool_names:
         tool = full.get(name)
         if tool:
@@ -396,3 +418,16 @@ def _filter_registry(
 
 
 __all__ = ["build_registry", "build_filtered_registry", "build_swarm_registry"]
+
+
+def session_bound_tool_classes() -> frozenset[type[BaseTool]]:
+    """Exclude session state, delegation and writes from detached research tools."""
+    from src.tools.desk_tool import DeskTool
+    from src.tools.project_tool import ProjectWriteTool
+    from src.tools.swarm_tool import SwarmTool
+
+    return frozenset({DeskTool, ProjectWriteTool, SwarmTool, *(
+        cls for cls in _discover_subclasses() if cls.__module__ in {
+            "src.tools.goal_tool", "src.tools.scheduled_research_tool", "src.tools.research_autopilot_tool",
+        }
+    )})

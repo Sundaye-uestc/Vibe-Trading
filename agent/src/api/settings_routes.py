@@ -18,6 +18,7 @@ import httpx
 from fastapi import Depends, FastAPI, HTTPException, status
 from pydantic import BaseModel, Field, SecretStr, field_validator
 
+from src.config.gildata_features import FEATURES_ENV, GildataFeature, selected_features
 from src.api.security import _reject_cross_site_browser_request
 from src.config.accessor import get_env_value, reset_env_config
 
@@ -174,6 +175,8 @@ class DataSourceSettingsResponse(BaseModel):
     tushare_token_configured: bool
     tushare_token_hint: Optional[str] = None
     hithink_api_key_configured: bool = False
+    gildata_token_configured: bool = False
+    gildata_features: list[GildataFeature] = Field(default_factory=list)
     baostock_supported: bool
     baostock_installed: bool
     baostock_message: str
@@ -207,6 +210,18 @@ class UpdateDataSourceSettingsRequest(HithinkKeyRequest):
     tushare_token: Optional[str] = None
     clear_tushare_token: bool = False
     clear_hithink_api_key: bool = False
+    gildata_token: Optional[SecretStr] = Field(default=None, repr=False, exclude=True)
+    clear_gildata_token: bool = False
+    gildata_features: list[GildataFeature] | None = None
+
+    @field_validator("gildata_token", mode="before")
+    @classmethod
+    def _safe_vendor_token(cls, value):
+        if value is not None and (not isinstance(value, str) or not value.isascii()
+                                  or not value.isprintable() or " " in value.strip()):
+            raise HTTPException(400, "Invalid Gildata token format")
+        return value.strip() if value else None
+
     source_orders: Optional[List[SourceOrderUpdate]] = None
 
 
@@ -246,7 +261,7 @@ TUSHARE_TOKEN_PLACEHOLDERS = {"", "your-tushare-token"}
 
 def _desktop_secure_credential_names() -> set[str]:
     """Return secrets owned by the desktop host when secure storage is active."""
-    names = {"TUSHARE_TOKEN", "QVERIS_API_KEY", "HITHINK_FINANCE_API_KEY"}
+    names = {"TUSHARE_TOKEN", "QVERIS_API_KEY", "HITHINK_FINANCE_API_KEY", "GILDATA_TOKEN"}
     names.update(
         provider.api_key_env for provider in LLM_PROVIDERS if provider.api_key_env
     )
@@ -585,6 +600,11 @@ def _build_data_source_settings_response(
         tushare_token_configured=token_configured,
         tushare_token_hint=None,
         hithink_api_key_configured=bool(hithink_key.strip()),
+        gildata_token_configured=host._is_configured_secret(
+            get_env_value("GILDATA_TOKEN", env_values.get("GILDATA_TOKEN", "")),
+            {"", "your-gildata-token"},
+        ),
+        gildata_features=selected_features(),
         baostock_supported=supported,
         baostock_installed=installed,
         baostock_message=baostock_message,
@@ -988,6 +1008,12 @@ def register_settings_routes(
 
     # --- Routes ---
 
+    @app.get("/api/setup/status", dependencies=[Depends(require_local_or_auth)])
+    def setup_status():
+        from src.setup_status import inspect_setup
+
+        return inspect_setup()
+
     @app.get(
         "/settings/llm",
         response_model=LLMSettingsResponse,
@@ -1181,6 +1207,13 @@ def register_settings_routes(
         elif _desktop_secure_credentials_enabled() and "TUSHARE_TOKEN" in current_values:
             updates["TUSHARE_TOKEN"] = current_values["TUSHARE_TOKEN"]
 
+        if payload.gildata_features is not None:
+            updates[FEATURES_ENV] = ",".join(dict.fromkeys(payload.gildata_features))
+        if payload.clear_gildata_token or payload.gildata_token:
+            if _desktop_secure_credentials_enabled():
+                raise HTTPException(400, "Manage Gildata credentials through the desktop keychain")
+            token = payload.gildata_token.get_secret_value() if payload.gildata_token else ""
+            updates["GILDATA_TOKEN"] = "" if payload.clear_gildata_token or token == "your-gildata-token" else token
         if payload.clear_hithink_api_key or payload.key_value():
             if _desktop_secure_credentials_enabled():
                 raise HTTPException(status_code=400, detail="Use desktop secure storage to update this key")
@@ -1207,6 +1240,12 @@ def register_settings_routes(
                     os.environ["TUSHARE_TOKEN"] = token
                 else:
                     os.environ.pop("TUSHARE_TOKEN", None)
+            for name in ("GILDATA_TOKEN", FEATURES_ENV):
+                if name in updates:
+                    if updates[name]:
+                        os.environ[name] = updates[name]
+                    else:
+                        os.environ.pop(name, None)
             if "HITHINK_FINANCE_API_KEY" in updates:
                 if updates["HITHINK_FINANCE_API_KEY"]:
                     os.environ["HITHINK_FINANCE_API_KEY"] = updates["HITHINK_FINANCE_API_KEY"]

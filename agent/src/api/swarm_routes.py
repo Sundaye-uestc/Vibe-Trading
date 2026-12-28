@@ -91,6 +91,8 @@ def register_swarm_routes(
     @app.post("/swarm/runs", dependencies=[Depends(require_auth)])
     async def create_swarm_run(payload: dict, http_request: Request):
         """Start a swarm run: body must include preset_name and user_vars."""
+        if "definition_id" in payload:
+            raise HTTPException(status_code=404, detail="Use /api/desk/runs for a Desk definition")
         runtime = _get_swarm_runtime()
         preset_name = payload.get("preset_name", "")
         user_vars = payload.get("user_vars", {})

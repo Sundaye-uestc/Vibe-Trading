@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+from src.product.tool_policy import ToolPolicy
+from src.config.accessor import get_env_config
+
 import asyncio
 import datetime as dt
 import inspect
@@ -27,10 +30,14 @@ _ALPHA_BENCH = getattr(mcp_server.alpha_bench, "fn", None) or getattr(
 class _RecordingRegistry:
     def __init__(self) -> None:
         self.calls: list[tuple[str, dict]] = []
+        self.policy = ToolPolicy.from_config(get_env_config())
 
     def execute(self, name: str, args: dict) -> str:
         self.calls.append((name, args))
         return '{"status":"ok"}'
+
+    def check_policy(self, name, arguments):
+        return self.policy(name, arguments)
 
 
 def test_wrapper_signatures_match_registered_contracts() -> None:
@@ -92,6 +99,7 @@ def test_alpha_bench_forwards_selection(monkeypatch) -> None:
                 "universe": "sp500",
                 "period": "2018-2025",
                 "top": 10,
+                "horizon": 1,
                 "zoo": "alpha101",
                 "output_dir": str(output_dir.resolve()),
             },
@@ -187,6 +195,50 @@ def test_alpha_bench_rejects_unbounded_top(monkeypatch) -> None:
     assert registry.calls == []
 
 
+def test_alpha_bench_forwards_horizon(monkeypatch) -> None:
+    registry = _RecordingRegistry()
+    monkeypatch.setattr(mcp_server, "_get_registry", lambda: registry)
+
+    _ALPHA_BENCH(
+        universe="sp500",
+        period="2018-2025",
+        zoo="fundamental",
+        horizon=21,
+    )
+
+    assert registry.calls == [
+        (
+            "alpha_bench",
+            {
+                "universe": "sp500",
+                "period": "2018-2025",
+                "top": 20,
+                "horizon": 21,
+                "zoo": "fundamental",
+            },
+        )
+    ]
+
+
+@pytest.mark.parametrize("bad", [0, -1, 253, 21.5, "21", True])
+def test_alpha_bench_rejects_invalid_horizon(monkeypatch, bad) -> None:
+    registry = _RecordingRegistry()
+    monkeypatch.setattr(mcp_server, "_get_registry", lambda: registry)
+
+    result = json.loads(
+        _ALPHA_BENCH(
+            universe="sp500",
+            period="2018-2025",
+            zoo="alpha101",
+            horizon=bad,
+        )
+    )
+
+    assert result["status"] == "error"
+    assert "between 1 and 252" in result["error"]
+    assert registry.calls == []
+
+
 def test_alpha_bench_rejects_output_outside_allowed_roots(monkeypatch) -> None:
     registry = _RecordingRegistry()
     monkeypatch.setattr(mcp_server, "_get_registry", lambda: registry)
@@ -211,7 +263,7 @@ def test_alpha_bench_rejects_output_outside_allowed_roots(monkeypatch) -> None:
 def test_alpha_bench_does_not_follow_preexisting_report_symlink(monkeypatch, tmp_path: Path) -> None:
     class _BenchRegistry:
         def get(self, alpha_id: str) -> object:
-            return SimpleNamespace(meta={"columns_required": []})
+            return SimpleNamespace(meta=None)
 
     class _FixedDateTime:
         @classmethod
@@ -230,7 +282,7 @@ def test_alpha_bench_does_not_follow_preexisting_report_symlink(monkeypatch, tmp
     monkeypatch.setattr(alpha_bench_module, "datetime", _FixedDateTime)
     monkeypatch.setattr(alpha_bench_module.secrets, "token_hex", lambda length: "fixed")
     monkeypatch.setattr(alpha_bench_module, "_load_universe_panel", lambda *args, **kwargs: {})
-    monkeypatch.setattr(alpha_bench_module, "_compute_forward_returns", lambda panel: {})
+    monkeypatch.setattr(alpha_bench_module, "_compute_forward_returns", lambda panel, horizon=1: {})
     monkeypatch.setattr(
         alpha_bench_module,
         "_bench_one_alpha",

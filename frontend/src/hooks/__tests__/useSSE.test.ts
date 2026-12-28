@@ -395,3 +395,18 @@ describe("useSSE — SSE ticket auth (VT-003)", () => {
     expect(MockEventSource.latest.url).toContain("ticket=TICKET-B");
   });
 });
+
+it.each(["input.queued", "input.delivered", "input.discarded", "background.changed"])(
+  "subscribes to %s and suppresses duplicate event IDs",
+  name => {
+    const receive = vi.fn();
+    const { result } = renderHook(() => useSSE());
+    act(() => {
+      result.current.connect("http://test/events", { [name]: receive });
+      MockEventSource.latest.emit(name, { input_id: "input" }, "event-id");
+      MockEventSource.latest.emit(name, { input_id: "input" }, "event-id");
+    });
+    expect(receive).toHaveBeenCalledTimes(1);
+    expect(receive).toHaveBeenCalledWith({ input_id: "input" });
+  },
+);

@@ -1,6 +1,6 @@
 import i18n from '@/i18n';
 import { Component, memo, useState, useEffect, useCallback, useRef, type ReactNode } from "react";
-import { User, XCircle, RefreshCw, Copy, Check, Paperclip, Users, Target, Clock3, Minimize2, AlertTriangle } from "lucide-react";
+import { GitFork, User, XCircle, RefreshCw, Copy, Check, Paperclip, Users, Target, Clock3, Minimize2, AlertTriangle } from "lucide-react";
 import ReactMarkdown, { type Options as ReactMarkdownOptions } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
@@ -233,6 +233,8 @@ function getRetryHint(content: string): string {
 interface Props {
   msg: StoredAgentMessage;
   onRetry?: (msg: AgentMessage) => void;
+  onFork?: (turnId: string) => void;
+  forking?: boolean;
 }
 
 function formatElapsed(elapsedMs: number): string {
@@ -243,7 +245,7 @@ function formatElapsed(elapsedMs: number): string {
   return `${minutes}m ${Math.round(seconds % 60)}s`;
 }
 
-export const MessageBubble = memo(function MessageBubble({ msg, onRetry }: Props) {
+export const MessageBubble = memo(function MessageBubble({ msg, onRetry, onFork, forking }: Props) {
   if (msg.type === "user") {
     const meta = msg.meta;
     const attachments = meta?.attachments
@@ -287,12 +289,25 @@ export const MessageBubble = memo(function MessageBubble({ msg, onRetry }: Props
     );
   }
 
+  const turnId = msg.meta?.turnId;
+  const forkAction = onFork && turnId && (
+    <button
+      type="button"
+      onClick={() => onFork(turnId)}
+      disabled={forking}
+      className="inline-flex min-h-9 items-center gap-1 rounded-lg px-2 text-xs text-muted-foreground hover:bg-primary/10 hover:text-primary disabled:opacity-50"
+    >
+      <GitFork size={14} aria-hidden /> {i18n.t("agent.duplex.fork")}
+    </button>
+  );
+
   if (msg.type === "answer") {
     return (
       <div className="studio-answer flex gap-3 group relative">
         <AgentAvatar />
         <div className="flex-1 min-w-0 space-y-1.5">
           <CopyButton text={msg.content} />
+          {msg.meta?.background && <p className="text-xs text-primary">{i18n.t("agent.duplex.result")}</p>}
           {msg.degraded && (
             <div role="status" className="flex items-start gap-2 rounded-lg border border-amber-500/25 bg-amber-500/5 px-3 py-2 text-xs text-amber-700 dark:text-amber-300">
               <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" aria-hidden="true" />
@@ -300,12 +315,13 @@ export const MessageBubble = memo(function MessageBubble({ msg, onRetry }: Props
             </div>
           )}
           <MarkdownContent content={msg.content} />
-          {msg.elapsed_ms != null && (
+          {(msg.elapsed_ms != null || forkAction) && (
             <div className="studio-answer-meta mt-2 flex items-center gap-2 text-[11px] text-muted-foreground">
-              <span className="inline-flex items-center gap-1 tabular-nums" title={i18n.t("messageBubble.elapsedTime")}>
+              {msg.elapsed_ms != null && <span className="inline-flex items-center gap-1 tabular-nums" title={i18n.t("messageBubble.elapsedTime")}>
                 <Clock3 className="h-3 w-3" aria-hidden="true" />
                 {formatElapsed(msg.elapsed_ms)}
-              </span>
+              </span>}
+              {forkAction}
             </div>
           )}
         </div>
@@ -314,7 +330,7 @@ export const MessageBubble = memo(function MessageBubble({ msg, onRetry }: Props
   }
 
   if (msg.type === "run_complete" && msg.runId) {
-    return <RunCompleteCard msg={msg} />;
+    return <><RunCompleteCard msg={msg} />{forkAction}</>;
   }
 
   if (msg.type === "compact") {

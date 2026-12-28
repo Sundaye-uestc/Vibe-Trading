@@ -86,10 +86,11 @@ export function useSSE(config?: SSEConfig) {
     const knownTypes = [
       "text_delta", "reasoning_delta", "stream_reset", "thinking_done", "tool_call", "tool_result", "compact",
       "tool_heartbeat", "tool_progress", "llm_usage",
-      "swarm.started", "swarm.event",
+      "swarm.started", "swarm.event", "desk.started", "desk.finished", "session.project", "project.attached",
       "attempt.created", "attempt.started", "attempt.completed", "attempt.failed",
       "attempt.cancelled",
       "message.received", "session.created",
+      "input.queued", "input.discarded", "input.delivered", "background.changed",
       "goal.created", "goal.evidence", "goal.updated",
       "mandate.proposal", "mandate.committed", "scheduled_research.proposal", "live.halted", "live.resumed", "live.action",
       "heartbeat", "done",

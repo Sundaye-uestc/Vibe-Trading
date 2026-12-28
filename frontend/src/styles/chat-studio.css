@@ -194,6 +194,8 @@ button.studio-effort-trigger:hover { border-color: hsl(var(--border) / .6); back
 .studio-composer-more:hover { background: hsl(var(--muted) / .65); }
 .studio-composer-export { grid-row: 2; grid-column: 3; }
 .studio-composer-submit { grid-row: 2; grid-column: 4; box-shadow: 0 3px 12px hsl(var(--primary) / .12); }
+.studio-composer-surface:has(.is-queuing) { grid-template-columns: 44px minmax(0, 1fr) auto 44px 44px; }
+.studio-composer-stop.is-queuing + .studio-composer-submit { grid-column: 5; }
 .studio-composer-submit:not(:disabled):hover { filter: brightness(1.07); }
 .studio-composer-submit:not(:disabled):active, .studio-composer-more:not(:disabled):active { transform: scale(.975); }
 .studio-composer-hint { margin-top: 10px !important; padding-inline: 10px; line-height: 1.5; }

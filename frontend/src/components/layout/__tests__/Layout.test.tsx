@@ -69,10 +69,12 @@ vi.mock("@/stores/agent", () => ({
     sseStatus: string;
     sseRetryAttempt: number;
     streamingSessionId: null;
+    sessionActivities: [];
   }) => unknown) => selector({
     sseStatus: "connected",
     sseRetryAttempt: 0,
     streamingSessionId: null,
+    sessionActivities: [],
   }),
 }));
 

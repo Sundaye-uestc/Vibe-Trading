@@ -63,6 +63,8 @@ export interface ComposerHandle {
 
 interface Props {
   streaming: boolean;
+  canQueue?: boolean;
+  hasPendingInputs?: boolean;
   activityVerb?: AgentActivity["verb"];
   hasCompletedTurn: boolean;
   showExport: boolean;
@@ -70,7 +72,7 @@ interface Props {
   goalComposerActive: boolean;
   swarmPreset: { name: string; title: string } | null;
   panels?: ReactNode;
-  onSubmit: (prompt: string, attachments: ComposerAttachment[]) => void;
+  onSubmit: (prompt: string, attachments: ComposerAttachment[]) => void | Promise<void | false>;
   onCancel: () => void;
   onExport: () => void;
   onStartGoal: () => void;
@@ -83,6 +85,8 @@ interface Props {
 
 export const Composer = memo(forwardRef<ComposerHandle, Props>(function Composer({
   streaming,
+  canQueue = false,
+  hasPendingInputs = false,
   activityVerb,
   hasCompletedTurn,
   showExport,
@@ -102,6 +106,9 @@ export const Composer = memo(forwardRef<ComposerHandle, Props>(function Composer
 }, ref) {
   const { t } = useTranslation();
   const [input, setInput] = useState("");
+  const queuing = streaming && canQueue;
+  const sending = useRef(false);
+  const [submitting, setSubmitting] = useState(false);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const isComposingRef = useRef(false);
   const lastCompositionEndRef = useRef(0);
@@ -119,14 +126,30 @@ export const Composer = memo(forwardRef<ComposerHandle, Props>(function Composer
   }, []);
 
   const submitPrompt = useCallback((prompt: string) => {
-    if ((!prompt.trim() && attachments.length === 0) || streaming || uploading) return;
+    if ((!prompt.trim() && attachments.length === 0) || (streaming && !queuing) || uploading || sending.current) return;
+    if (queuing || hasPendingInputs) {
+      // Keep a rejected correction editable, even when the queue is full.
+      sending.current = true;
+      setSubmitting(true);
+      void Promise.resolve(onSubmit(prompt.trim(), attachments)).then((accepted) => {
+        if (accepted === false) return;
+        setInput("");
+        setAttachments([]);
+        if (inputRef.current) inputRef.current.style.height = "auto";
+      }).finally(() => {
+        sending.current = false;
+        setSubmitting(false);
+        focus();
+      });
+      return;
+    }
     setInput("");
     if (inputRef.current) inputRef.current.style.height = "auto";
     const submittedAttachments = [...attachments];
     if (!goalComposerActive) setAttachments([]);
     onSubmit(prompt.trim(), submittedAttachments);
     inputRef.current?.focus();
-  }, [attachments, goalComposerActive, onSubmit, streaming, uploading]);
+  }, [attachments, focus, goalComposerActive, hasPendingInputs, onSubmit, queuing, streaming, uploading]);
 
   useImperativeHandle(ref, () => ({
     fill(prompt: string) {
@@ -422,7 +445,7 @@ export const Composer = memo(forwardRef<ComposerHandle, Props>(function Composer
               <button
                 type="button"
                 role="menuitem"
-                disabled={streaming || compacting}
+                disabled={streaming || compacting || hasPendingInputs}
                 onClick={() => {
                   setShowUploadMenu(false);
                   onCompact();
@@ -476,7 +499,8 @@ export const Composer = memo(forwardRef<ComposerHandle, Props>(function Composer
             }
           }}
           placeholder={
-            streaming
+            queuing ? t("agent.duplex.placeholder")
+              : streaming
               ? t(`agent.activity.verbs.${activityVerb ?? "working"}` as never)
               : goalComposerActive
               ? t("agent.describeGoal")
@@ -485,12 +509,12 @@ export const Composer = memo(forwardRef<ComposerHandle, Props>(function Composer
               : t("agent.placeholder")
           }
           aria-label={t("agent.messageInputLabel")}
-          aria-readonly={streaming}
+          aria-readonly={submitting || (streaming && !queuing)}
           className={[
             "studio-composer-input min-w-0 resize-none overflow-y-auto bg-transparent text-sm outline-none",
-            streaming ? "cursor-not-allowed text-muted-foreground/70" : "",
+            streaming && !queuing ? "cursor-not-allowed text-muted-foreground/70" : "",
           ].join(" ")}
-          readOnly={streaming}
+          readOnly={submitting || (streaming && !queuing)}
         />
         {showExport && (
           <button
@@ -503,28 +527,29 @@ export const Composer = memo(forwardRef<ComposerHandle, Props>(function Composer
             <Download className="h-4 w-4" />
           </button>
         )}
-        {streaming ? (
+        {streaming && (
           <button
             type="button"
             onClick={onCancel}
-            className="studio-composer-submit studio-composer-stop bg-destructive text-destructive-foreground text-sm font-medium"
+            className={`studio-composer-submit studio-composer-stop bg-destructive text-destructive-foreground text-sm font-medium${queuing ? " is-queuing" : ""}`}
             title={t("agent.stopGeneration")}
           >
             <Square className="h-4 w-4" />
           </button>
-        ) : (
+        )}
+        {(!streaming || queuing) && (
           <button
             type="submit"
-            disabled={uploading || (goalComposerActive ? !input.trim() : (!input.trim() && attachments.length === 0))}
+            disabled={submitting || uploading || (goalComposerActive ? !input.trim() : (!input.trim() && attachments.length === 0))}
             className="studio-composer-submit bg-primary text-primary-foreground text-sm font-medium disabled:opacity-40"
-            title={t("agent.send")}
-            aria-label={t("agent.send")}
+            title={t(queuing ? "agent.duplex.append" : "agent.send")}
+            aria-label={t(queuing ? "agent.duplex.append" : "agent.send")}
           >
             <ArrowUp className="h-[18px] w-[18px]" />
           </button>
         )}
       </div>
-      <p className="studio-composer-hint text-[11px] text-muted-foreground">{t("agent.inputHint")}</p>
+      <p className="studio-composer-hint text-[11px] text-muted-foreground">{t(queuing ? "agent.duplex.hint" : "agent.inputHint")}</p>
     </form>
   );
 }));

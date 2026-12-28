@@ -137,6 +137,20 @@ describe("AttributionTab", () => {
     expect(await screen.findByText(/Benchmark: SPY/)).toBeInTheDocument();
   });
 
+  it.each([
+    { mode: "auto_market", ticker: "000300.SH", caption: "Benchmark: 000300.SH · auto market" },
+    { mode: "auto_equal_weight", ticker: null, caption: "Benchmark: auto equal-weight" },
+  ] as const)("shows the actual benchmark used for $mode", async ({ mode, ticker, caption }) => {
+    vi.spyOn(api, "getRunAttribution").mockResolvedValue({
+      ...fullPayload,
+      benchmark: { mode, ticker },
+    });
+
+    render(<AttributionTab runId="run-attr" run={makeRun()} />);
+
+    expect(await screen.findByText(caption)).toBeInTheDocument();
+  });
+
   it("shows the factor empty note when only Brinson attribution exists", async () => {
     vi.spyOn(api, "getRunAttribution").mockResolvedValue({
       ...fullPayload,

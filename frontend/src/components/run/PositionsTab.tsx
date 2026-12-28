@@ -2,7 +2,7 @@ import { useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { Loader2 } from "lucide-react";
-import { fetchRunSectorMap, type RunData, type SectorMapResponse } from "@/lib/api";
+import { fetchRunSectorMap, type RunDetailParams, type RunData, type SectorMapResponse } from "@/lib/api";
 import { getChartTheme } from "@/lib/chart-theme";
 import { escapeHtml } from "@/lib/escapeHtml";
 import { useChartLifecycle } from "@/hooks/useChartLifecycle";
@@ -27,6 +27,13 @@ const ASSET_CLASS_LABEL_KEYS = {
   us_equity: "runDetail.positions.assetClass.us_equity",
   hk_equity: "runDetail.positions.assetClass.hk_equity",
   ca_equity: "runDetail.positions.assetClass.ca_equity",
+  ar_equity: "runDetail.positions.assetClass.ar_equity",
+  br_equity: "runDetail.positions.assetClass.br_equity",
+  uk_equity: "runDetail.positions.assetClass.uk_equity",
+  taiwan_equity: "runDetail.positions.assetClass.taiwan_equity",
+  vietnam_equity: "runDetail.positions.assetClass.vietnam_equity",
+  europe_equity: "runDetail.positions.assetClass.europe_equity",
+  jp_equity: "runDetail.positions.assetClass.jp_equity",
   kr_equity: "runDetail.positions.assetClass.kr_equity",
   india_equity: "runDetail.positions.assetClass.india_equity",
   crypto: "runDetail.positions.assetClass.crypto",
@@ -90,7 +97,7 @@ interface EvolutionSeries {
   data: number[];
 }
 
-export function PositionsTab({ run }: { run: RunData }) {
+export function PositionsTab({ run, scope }: { run: RunData; scope?: RunDetailParams }) {
   const { t } = useTranslation();
 
   const panel = useMemo(
@@ -221,7 +228,7 @@ export function PositionsTab({ run }: { run: RunData }) {
     setResolving(true);
     setResolveError("");
     try {
-      const result = await fetchRunSectorMap(run.run_id, refresh);
+      const result = await fetchRunSectorMap(run.run_id, refresh, scope);
       setSectorMap(result);
     } catch (error) {
       setResolveError(error instanceof Error ? error.message : String(error));

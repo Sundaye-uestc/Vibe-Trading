@@ -84,3 +84,63 @@ export interface ToolCallEntry {
   };
   timestamp: number;
 }
+
+export type DeskAgentDisplayStatus =
+  | "waiting"
+  | "running"
+  | "done"
+  | "failed"
+  | "blocked"
+  | "retry"
+  | "cancelled";
+
+export interface DeskAgentStatus {
+  agentId: string;
+  taskId?: string;
+  role?: string;
+  status: DeskAgentDisplayStatus;
+  tool?: string;
+  elapsed_s?: number;
+  iterations?: number;
+  startedAt?: number;
+  lastText?: string;
+  error?: string;
+  layer?: number;
+  // Per-task cost telemetry from the swarm.event task_completed payload.
+  // Names mirror the backend event keys; absent when the worker never reported.
+  input_tokens?: number;
+  output_tokens?: number;
+  cache_read_tokens?: number;
+  cache_creation_tokens?: number;
+}
+
+export interface DeskRunStatus {
+  runId: string;
+  preset: string;
+  kind?: "desk" | "classic";
+  preview?: boolean;
+  definition_id?: string;
+  revision?: number;
+  display_name?: string;
+  definitionLoading?: boolean;
+  deskLead?: boolean;
+  status: "pending" | "running" | "completed" | "failed" | "cancelled" | "unknown";
+  currentLayer: number;
+  totalLayers: number;
+  startedAt: number;
+  completedAt?: number;
+  finalReport?: string;
+  reportIsPartial?: boolean;
+  can_resume?: boolean;
+  can_retry?: boolean;
+  agents: DeskAgentStatus[];
+  // Run-level cost telemetry. Names mirror the GET /api/desk/runs/{id} response,
+  // but the values arrive from swarm events or, on replay, are hydrated from
+  // that endpoint. All optional: absent on runs created before the fields existed.
+  total_input_tokens?: number;
+  total_output_tokens?: number;
+  provider?: string | null;
+  model?: string | null;
+  /** Origin of the token counts (exact provider usage vs local estimate), per the backend's run metadata. */
+  token_source?: string | null;
+}

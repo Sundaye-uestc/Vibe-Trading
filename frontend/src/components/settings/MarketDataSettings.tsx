@@ -3,7 +3,7 @@ import { Database, ExternalLink, KeyRound, Loader2, Package, Save } from "lucide
 import { useTranslation } from "react-i18next";
 import { Link } from "react-router";
 import { toast } from "sonner";
-import { api } from "@/lib/api";
+import { api, gildataFeatures, type GildataFeature } from "@/lib/api";
 import { HithinkSettings } from "./HithinkSettings";
 import { fieldClass, hintClass, labelClass, SettingsLoadState, useSettingsResource } from "./SettingsResource";
 
@@ -13,6 +13,12 @@ export function MarketDataSettings() {
   const { data: dataSettings, setData: setDataSettings, error, reload } = useSettingsResource(api.getDataSourceSettings);
   const [tushareToken, setTushareToken] = useState("");
   const [clearTushareToken, setClearTushareToken] = useState(false);
+  const [gildataToken, setGildataToken] = useState("");
+  const [clearGildataToken, setClearGildataToken] = useState(false);
+  const [selection, setFeatures] = useState<GildataFeature[] | undefined>();
+  const features = selection ?? dataSettings?.gildata_features ?? [];
+  const gildataStatus = dataSettings?.gildata_token_configured
+    ? t("settings.configured") : t("settings.keepCurrentToken");
   const [dataSaving, setDataSaving] = useState(false);
 
   const submitDataSources = async (event: FormEvent) => {
@@ -21,6 +27,9 @@ export function MarketDataSettings() {
     try {
       const desktop = window.vibeDesktop;
       const updated = await api.updateDataSourceSettings({
+        ...(selection ? { gildata_features: features } : {}),
+        ...(!isDesktop && gildataToken.trim() ? { gildata_token: gildataToken.trim() } : {}),
+        ...(!isDesktop && clearGildataToken ? { clear_gildata_token: true } : {}),
         tushare_token: isDesktop ? undefined : tushareToken.trim() || undefined,
         clear_tushare_token: isDesktop ? false : clearTushareToken,
       });
@@ -30,11 +39,17 @@ export function MarketDataSettings() {
           clearTushareToken ? null : tushareToken.trim(),
         );
       }
+      if (desktop && (gildataToken.trim() || clearGildataToken)) {
+        await desktop.setCredential("GILDATA_TOKEN", clearGildataToken ? null : gildataToken.trim());
+      }
       setDataSettings(updated);
+      setGildataToken("");
+      setClearGildataToken(false);
+      setFeatures(undefined);
       setTushareToken("");
       setClearTushareToken(false);
       toast.success(t("settings.dataSourceSettingsSaved"));
-      if (desktop && (tushareToken.trim() || clearTushareToken)) {
+      if (desktop && (tushareToken.trim() || clearTushareToken || gildataToken.trim() || clearGildataToken)) {
         toast.info(t("settings.desktopCredentialRestarting"));
         await desktop.restartBackend();
       }
@@ -102,6 +117,52 @@ export function MarketDataSettings() {
               </label>
             </div>
           </label>
+
+            <label className="grid gap-2">
+              <span className={labelClass}>{t("settings.gildataToken")}</span>
+              <div className="relative">
+                <KeyRound className="pointer-events-none absolute start-3 top-2.5 h-4 w-4 text-muted-foreground" />
+                <input
+                  type="password"
+                  value={gildataToken}
+                  onChange={(event) => setGildataToken(event.target.value)}
+                  className={`${fieldClass} ps-9`}
+                  placeholder={gildataStatus}
+                  autoComplete="current-password"
+                  disabled={clearGildataToken}
+                />
+              </div>
+              <div className="flex items-start justify-between gap-3">
+                <span className={hintClass}>
+                  {t("settings.gildataTokenDesc", {
+                    defaultValue: "Optional Gildata data credentials.",
+                  })}
+                </span>
+                <label className="flex shrink-0 items-center gap-2 text-xs text-muted-foreground">
+                  <input
+                    type="checkbox"
+                    checked={clearGildataToken}
+                    onChange={(event) => {
+                      setClearGildataToken(event.target.checked);
+                      if (event.target.checked) setGildataToken("");
+                    }}
+                    className="h-3.5 w-3.5 accent-primary"
+                  />
+                  {t("settings.clearGildataToken")}
+                </label>
+              </div>
+            </label>
+
+            <fieldset id="gildata-settings" disabled={dataSaving} className="grid gap-2 rounded-md border p-3">
+              <legend className="px-1 text-sm font-medium">{t("gildata.features")}</legend>
+              <p className="text-sm text-muted-foreground">{t("gildata.optInHelp")}</p>
+              {gildataFeatures.map(feature => <label key={feature} className="flex items-center gap-2 text-sm">
+                <input type="checkbox" checked={features.includes(feature)}
+                  onChange={event => setFeatures(event.target.checked
+                    ? [...features, feature] : features.filter(item => item !== feature))} />
+                {t(`gildata.${feature}`)}
+              </label>)}
+            </fieldset>
 
           <div className="rounded-md border bg-muted/30 px-3 py-2 text-xs text-muted-foreground">
             <span className="font-medium text-foreground">{t("settings.saved")}: </span>

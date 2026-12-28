@@ -1,4 +1,7 @@
-import { useState, type ReactNode } from "react";
+import { HistoryStorageSettings } from "@/components/settings/HistoryStorageSettings";
+import { NotificationSettings } from "@/components/settings/NotificationPanel";
+import { useLocation, useNavigate } from "react-router";
+import { useEffect, useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { SettingsTabBar, type SettingsTab } from "@/components/settings/SettingsTabBar";
 import { ModelSettingsPanel } from "@/components/settings/ModelSettingsPanel";
@@ -10,13 +13,34 @@ import { ChannelConfigPanel } from "@/components/settings/ChannelConfigPanel";
 import { GeneralSettings } from "@/components/settings/GeneralSettings";
 import { supportsAnalysisNotifications } from "@/lib/analysisNotifications";
 
-export function Settings() {
+/** Keep task links addressable without discarding unsaved edits between tabs. */
+export function SettingsRoute() {
+  const { hash } = useLocation();
+  const navigate = useNavigate();
+  const tab = hash === "#notifications" ? "notifications" : hash === "#channels" ? "channels"
+    : hash === "#data" || hash === "#gildata-settings" ? "data"
+    : hash === "#general" ? "general" : "models";
+  return <Settings tab={tab} onSelect={next => {
+    void navigate({ hash: next === "models" ? "" : "#" + next }, { replace: true, preventScrollReset: true });
+  }} />;
+}
+
+export function Settings({ tab = "models", onSelect }: {
+  tab?: SettingsTab; onSelect?: (tab: SettingsTab) => void;
+} = {}) {
   const { t } = useTranslation();
-  const [active, setActive] = useState<SettingsTab>("models");
-  const [visited, setVisited] = useState<SettingsTab[]>(["models"]);
+  const [active, setActive] = useState<SettingsTab>(tab);
+  const [visited, setVisited] = useState<SettingsTab[]>([tab]);
   const showGeneral = !window.vibeDesktop?.isDesktop || supportsAnalysisNotifications();
 
+  useEffect(() => {
+    const next = tab === "general" && !showGeneral ? "models" : tab;
+    setActive(next);
+    setVisited(current => current.includes(next) ? current : [...current, next]);
+  }, [tab, showGeneral]);
+
   const selectTab = (tab: SettingsTab) => {
+    onSelect?.(tab);
     setActive(tab);
     setVisited(current => current.includes(tab) ? current : [...current, tab]);
   };
@@ -47,8 +71,9 @@ export function Settings() {
         <SettingsTabBar active={active} onChange={selectTab} showGeneral={showGeneral} />
       </header>
       {panel("models", <ModelSettingsPanel />)}
-      {panel("data", <><MarketDataSettings /><SourcePrioritySettings /><QVerisSettings /></>)}
+      {panel("data", <><MarketDataSettings /><SourcePrioritySettings /><HistoryStorageSettings /><QVerisSettings /></>)}
       {panel("channels", <><ChannelRuntimeSettings /><ChannelConfigPanel /></>)}
+      {panel("notifications", <NotificationSettings />)}
       {showGeneral && panel("general", <GeneralSettings />)}
     </div>
   );

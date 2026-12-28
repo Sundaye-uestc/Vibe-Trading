@@ -1,15 +1,22 @@
+import { AlphaExecution } from "./AlphaStrategyBuilder";
+import { downloadBlob } from "@/lib/download";
 import i18n from '@/i18n';
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { barInstant, compareBarTimes, formatBarTime, setBarTimeMode, useBarTimeMode } from "@/lib/barTime";
 import { useParams, useNavigate, useSearchParams } from "react-router";
 import {
   AlertTriangle,
+  ArrowDown,
   ArrowLeft,
   ArrowLeftRight,
+  ArrowUp,
   BarChart3,
+  Braces,
   CalendarRange,
   CheckCircle2,
   Code2,
+  Coins,
   Copy,
   Database,
   Download,
@@ -27,12 +34,15 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 import { cn } from "@/lib/utils";
-import { api, type BacktestMetrics, type EquityPoint, type FactorReportPayload, type RebalanceNotesPayload, type RiskXRayPayload, type RunCard, type RunData, type ValidationData } from "@/lib/api";
+import { api, type BacktestMetrics, type EquityPoint, type FactorReportPayload, type RebalanceNotesPayload, type RiskXRayPayload, type RunCard, type RunData, type RunDetailParams, type ValidationData } from "@/lib/api";
 import {
+  annualisationBasis,
   computeAnnualReturns,
   computeMonthlyReturns,
   computeTopDrawdowns,
+  initialCapital,
   normalizeEquitySeries,
+  reportMetrics,
   toDrawdownZones,
 } from "@/lib/tearsheet";
 import ReactMarkdown from "react-markdown";
@@ -42,6 +52,8 @@ import { CandlestickChart } from "@/components/charts/CandlestickChart";
 import { EquityChart } from "@/components/charts/EquityChart";
 import { MonthlyReturnsHeatmap } from "@/components/charts/MonthlyReturnsHeatmap";
 import { TopDrawdownsPanel } from "@/components/charts/TopDrawdownsPanel";
+import { RiskDrawdownPanel } from "@/components/charts/RiskDrawdownPanel";
+import { LinkedProjects } from "@/components/projects/LinkedProjects";
 import { MetricsCard } from "@/components/chat/MetricsCard";
 import { ValidationPanel } from "@/components/charts/ValidationPanel";
 import { Skeleton, SkeletonMetrics, SkeletonChart } from "@/components/common/Skeleton";
@@ -49,25 +61,22 @@ import { ErrorBoundary } from "@/components/common/ErrorBoundary";
 import { getStrategyReportIdentity, StrategyResearchDashboard } from "@/components/charts/StrategyResearchDashboard";
 import { FactorResearchPanel } from "@/components/charts/FactorResearchPanel";
 import { AttributionTab } from "@/components/charts/AttributionTab";
+import { LlmUsagePanel } from "@/components/run/LlmUsagePanel";
 import { PositionsTab } from "@/components/run/PositionsTab";
-import { RunCardPanel, RunCardStat, formatRunCardValue } from "@/components/run/RunCard";
+import { KeyValueTable, RunCardPanel, RunCardStat, formatRunCardValue } from "@/components/run/RunCard";
 import { isDateColumn } from "@/lib/positions";
+import { personalMarketLabel, runTrades, useReportStatus } from "@/lib/runReports";
 
 const rehypePlugins = [rehypeHighlight];
 
-type Tab = "dashboard" | "chart" | "tearsheet" | "trades" | "positions" | "attribution" | "runCard" | "code" | "validation" | "studio" | "factor";
+type Tab = "dashboard" | "chart" | "tearsheet" | "trades" | "positions" | "attribution" | "runCard" | "llmUsage" | "code" | "validation" | "studio" | "factor";
 type ChartPayload = Pick<RunData, "price_series" | "indicator_series" | "trade_markers">;
 type ChartCache = Record<string, ChartPayload>;
 type ChartLoadProgress = { done: number; total: number };
 
 function downloadCsv(filename: string, csvContent: string) {
   const blob = new Blob(["\uFEFF" + csvContent], { type: "text/csv;charset=utf-8;" });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = filename;
-  a.click();
-  URL.revokeObjectURL(url);
+  downloadBlob(blob, filename);
 }
 
 function escapeCsvField(value: unknown): string {
@@ -118,9 +127,18 @@ function yieldToBrowser(): Promise<void> {
 export function RunDetail() {
   const { runId } = useParams<{ runId: string }>();
   const [searchParams] = useSearchParams();
+  const version = searchParams.get("version") ?? undefined;
+  const variant = searchParams.get("variant") ?? undefined;
+  const scope = useMemo(() => version != null || variant ? {version, variant} : undefined, [version, variant]);
+  const reportPin = searchParams.get("report_sha256") ?? undefined;
+  const tabScope = useMemo(
+    () => reportPin == null ? scope : { ...scope, report_sha256: reportPin },
+    [scope, reportPin],
+  );
   const requestedInitialTab: Tab = searchParams.get("view") === "dashboard" ? "dashboard" : "chart";
   const navigate = useNavigate();
   const { t } = useTranslation();
+  const reportStatus = useReportStatus();
   const [run, setRun] = useState<RunData | null>(null);
   const [code, setCode] = useState<Record<string, string>>({});
   // The prompt header sits above the scrollable body (flex-1 min-h-0
@@ -140,7 +158,21 @@ export function RunDetail() {
   const cancelBulkChartLoadRef = useRef(false);
   const runGenerationRef = useRef(0);
 
+  const timeMode = useBarTimeMode();
+  const hasIntraday = useMemo(() => {
+    const hasClock = (value?: string) => !!value && barInstant(value) !== null;
+    return run?.equity_curve?.some(row => hasClock(row.time))
+      || run?.artifacts_equity_csv?.some(row => hasClock(row.time || row.timestamp))
+      || run?.trade_log?.some(row => hasClock(row.time || row.timestamp))
+      || Object.values(chartCache).some(payload =>
+        Object.values(payload.price_series ?? {}).some(bars => hasClock(bars[0]?.time)),
+      );
+  }, [run, chartCache]);
   const hasValidation = !!run?.validation;
+  const displayedMetrics = useMemo(() => run && reportMetrics(run), [run]);
+  const observations = run?.artifacts_equity_csv?.length ?? 0;
+  const basis = run && annualisationBasis(run);
+  const shortSample = !basis || observations < basis;
   const hasRunCard = !!run?.run_card;
   const hasStudio = !!run?.risk_xray || !!run?.rebalance_notes;
   const hasTearsheet = (run?.artifacts_equity_csv?.length ?? 0) > 0 || (run?.equity_curve?.length ?? 0) > 0;
@@ -149,6 +181,7 @@ export function RunDetail() {
   const hasPositions = !!run?.artifacts_positions_csv?.some(
     (row) => Object.keys(row).some((key) => !isDateColumn(key)),
   );
+  const hasLlmUsage = !!run?.llm_usage?.totals;
   const TABS: { id: Tab; label: string; icon: typeof BarChart3; hidden?: boolean }[] = [
     { id: "dashboard", label: i18n.t("runDetail.dashboard"), icon: LayoutDashboard },
     { id: "chart", label: i18n.t("runDetail.chart"), icon: BarChart3 },
@@ -160,6 +193,7 @@ export function RunDetail() {
     { id: "studio", label: i18n.t("runDetail.studio"), icon: Gauge, hidden: !hasStudio },
     { id: "validation", label: i18n.t("runDetail.validation"), icon: ShieldCheck, hidden: !hasValidation },
     { id: "runCard", label: i18n.t("runDetail.runCard"), icon: FileCheck2, hidden: !hasRunCard },
+    { id: "llmUsage", label: i18n.t("runDetail.llmUsage.tab"), icon: Coins, hidden: !hasLlmUsage },
     { id: "code", label: i18n.t("runDetail.code"), icon: Code2 },
   ];
 
@@ -187,11 +221,14 @@ export function RunDetail() {
 
     const requestedRunId = runId;
     Promise.all([
-      api.getRun(requestedRunId, { chart_payload: "summary" }).catch(() => null),
-      api.getRunCode(requestedRunId).catch(() => ({})),
+      api.getRun(requestedRunId, { chart_payload: "summary", report_sha256: reportPin, ...scope }).catch(() => null),
+      (scope ? api.getRunCode(requestedRunId, reportPin, scope) : api.getRunCode(requestedRunId, reportPin)).catch(() => ({})),
     ]).then(([r, c]) => {
       if (runGenerationRef.current !== generation) return;
       setRun(r);
+      if (r?.run_card?.schema_version === "personal-v1" && requestedInitialTab === "chart") {
+        setTab("runCard");
+      }
       setCode(c || {});
       const firstSymbol = r?.chart_symbols?.[0] || Object.keys(r?.price_series || {})[0] || "";
       setSelectedSymbol(firstSymbol);
@@ -211,7 +248,7 @@ export function RunDetail() {
       cancelBulkChartLoadRef.current = true;
       if (runGenerationRef.current === generation) runGenerationRef.current += 1;
     };
-  }, [runId, requestedInitialTab]);
+  }, [runId, requestedInitialTab, reportPin, scope]);
 
   if (loading) {
     return (
@@ -224,7 +261,7 @@ export function RunDetail() {
   }
   if (!run) return (
     <div className="p-8 space-y-2">
-      <p className="text-red-500 font-medium">{i18n.t("runDetail.runNotFound")}</p>
+      <p className="text-red-500 font-medium">{i18n.t(reportPin != null || scope ? "projects.changedEvidence" : "runDetail.runNotFound")}</p>
       <p className="text-sm text-muted-foreground">
         {i18n.t("runDetail.runNotFoundDesc")}
       </p>
@@ -237,9 +274,10 @@ export function RunDetail() {
     </div>
   );
 
-  const ok = run.status === "success";
+  const ok = ["success", "done", "completed", "complete"].includes(run.status);
   const cancelled = run.status === "cancelled";
   const reportIdentity = getStrategyReportIdentity(run);
+  const allTrades = runTrades(run);
 
   async function loadChartSymbol(
     symbol: string,
@@ -250,7 +288,7 @@ export function RunDetail() {
     if (chartCacheRef.current[symbol]?.price_series?.[symbol]?.length) return;
     setChartLoadingSymbols((prev) => ({ ...prev, [symbol]: true }));
     try {
-      const nextRun = await api.getRun(requestedRunId, { chart_symbol: symbol });
+      const nextRun = await api.getRun(requestedRunId, { chart_symbol: symbol, report_sha256: reportPin, ...scope });
       if (runGenerationRef.current !== generation) return;
       const nextCache = cacheFromRun(nextRun, symbol);
       const mergedCache = { ...chartCacheRef.current, ...nextCache };
@@ -262,6 +300,9 @@ export function RunDetail() {
         equity_curve: nextRun.equity_curve?.length ? nextRun.equity_curve : prev.equity_curve,
         trade_log: nextRun.trade_log?.length ? nextRun.trade_log : prev.trade_log,
       } : nextRun);
+    } catch (error) {
+      if (reportPin == null && !scope) throw error;
+      if (runGenerationRef.current === generation) setRun(null);
     } finally {
       if (runGenerationRef.current === generation) {
         setChartLoadingSymbols((prev) => {
@@ -343,18 +384,22 @@ export function RunDetail() {
           {ok ? (
             <>
               <CheckCircle2 className="h-5 w-5 text-success" aria-hidden="true" />
-              <span className="sr-only">{t("swarm.status.completed")}</span>
+              <span className="sr-only">{t("deskRun.status.completed")}</span>
             </>
           ) : cancelled ? (
             <>
               <CircleSlash className="h-5 w-5 text-muted-foreground" aria-hidden="true" />
-              <span className="sr-only">{t("swarm.status.cancelled")}</span>
+              <span className="sr-only">{t("deskRun.status.cancelled")}</span>
             </>
-          ) : (
+          ) : ["failed", "error"].includes(run.status) ? (
             <>
               <XCircle className="h-5 w-5 text-danger" aria-hidden="true" />
-              <span className="sr-only">{t("swarm.status.failed")}</span>
+              <span className="sr-only">{t("deskRun.status.failed")}</span>
             </>
+          ) : (
+            <span className="rounded border px-2 py-1 text-xs text-muted-foreground">
+              {reportStatus(run.status)}
+            </span>
           )}
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-2">
@@ -365,9 +410,9 @@ export function RunDetail() {
                 </span>
               )}
             </div>
-            <p className="mt-0.5 font-mono text-[10px] uppercase tracking-[0.12em] text-muted-foreground">RUN {runId}</p>
+            <p className="mt-0.5 font-mono text-[10px] uppercase tracking-[0.12em] text-muted-foreground">RUN {runId}{variant && " / " + variant}</p>
           </div>
-          {run.elapsed_seconds && <span className="text-xs text-muted-foreground">{run.elapsed_seconds.toFixed(1)}s</span>}
+          {run.elapsed_seconds != null && run.elapsed_seconds > 0 && <span className="text-xs text-muted-foreground">{run.elapsed_seconds.toFixed(1)}s</span>}
         </div>
         {run.prompt && (
           <div>
@@ -384,7 +429,25 @@ export function RunDetail() {
             </button>
           </div>
         )}
-        {run.metrics && <MetricsCard metrics={run.metrics as Record<string, number>} />}
+        {!variant && runId && run.run_card?.alpha_portfolio && (
+          <AlphaExecution portfolio={run.run_card.alpha_portfolio}
+            onStudy={() => navigate(`/research-lab?run=${encodeURIComponent(runId)}${reportPin ? "&report_sha256=" + encodeURIComponent(reportPin) : ""}`)} />
+        )}
+        {!variant && runId && (run.metrics || run.run_card?.schema_version === "personal-v1") && (
+          <button type="button" className="text-sm font-medium text-primary hover:underline"
+            onClick={() => navigate(`/paper-ledger?run=${encodeURIComponent(runId)}${reportPin ? "&report_sha256=" + encodeURIComponent(reportPin) : ""}`)}>
+            {t("paper.fromRun")}
+          </button>
+        )}
+        {!variant && runId && <LinkedProjects runId={runId} allowLink reportPin={reportPin} />}
+        {displayedMetrics && observations > 0 && (
+          <p className={cn("text-xs", shortSample ? "text-warning" : "text-muted-foreground")}>
+            {t("reports.sample", {count: observations})}
+            {basis ? " · " + t("reports.basis", {count: basis}) : ""}
+            {shortSample && " · " + t("reports.short")}
+          </p>
+        )}
+        {displayedMetrics && <MetricsCard neutral={shortSample || !run.metrics} metrics={displayedMetrics} />}
 
         <div className="flex flex-wrap items-center gap-1">
           <div role="tablist" className="flex flex-wrap items-center gap-1">
@@ -405,9 +468,27 @@ export function RunDetail() {
           </div>
 
           <div className="ml-auto flex flex-wrap gap-1">
-            {run.trade_log && run.trade_log.length > 0 && (
+            {hasIntraday && (
+              <div role="group" aria-label={t("runDetail.barTime")} className="inline-flex rounded-lg border border-border/60 p-0.5">
+                {(["local", "exchange"] as const).map((mode) => (
+                  <button
+                    key={mode}
+                    type="button"
+                    aria-pressed={timeMode === mode}
+                    onClick={() => setBarTimeMode(mode)}
+                    className={cn(
+                      "rounded-md px-2.5 py-1 text-xs transition-colors",
+                      timeMode === mode ? "bg-primary/10 text-primary" : "text-muted-foreground hover:bg-muted/60",
+                    )}
+                  >
+                    {mode === "local" ? t("runDetail.barLocalTime") : t("runDetail.barSourceTime")}
+                  </button>
+                ))}
+              </div>
+            )}
+            {allTrades.length > 0 && (
               <button
-                onClick={() => downloadCsv(`trades_${runId}.csv`, buildTradesCsv(run.trade_log!))}
+                onClick={() => downloadCsv(`trades_${runId}.csv`, buildTradesCsv(allTrades))}
                 className="flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs text-muted-foreground hover:bg-muted/60 transition-colors"
                 title={i18n.t("runDetail.downloadTradesCsv")}
               >
@@ -416,7 +497,7 @@ export function RunDetail() {
             )}
             {run.metrics && (
               <button
-                onClick={() => downloadCsv(`metrics_${runId}.csv`, buildMetricsCsv(run.metrics!))}
+                onClick={() => downloadCsv(`metrics_summary_${runId}.csv`, buildMetricsCsv(run.metrics!))}
                 className="flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs text-muted-foreground hover:bg-muted/60 transition-colors"
                 title={i18n.t("runDetail.downloadMetricsCsv")}
               >
@@ -449,14 +530,15 @@ export function RunDetail() {
           )}
           {tab === "tearsheet" && hasTearsheet && <TearsheetTab run={run} />}
           {tab === "trades" && <TradesTab run={run} />}
-          {tab === "positions" && hasPositions && <PositionsTab run={run} />}
-          {tab === "attribution" && hasAttribution && runId && <AttributionTab runId={runId} run={run} />}
-          {tab === "factor" && run.has_factor_artifacts && runId && <FactorTab runId={runId} />}
+          {tab === "positions" && hasPositions && <PositionsTab run={run} scope={tabScope} />}
+          {tab === "attribution" && hasAttribution && runId && <AttributionTab scope={tabScope} runId={runId} run={run} />}
+          {tab === "factor" && run.has_factor_artifacts && runId && <FactorTab scope={tabScope} runId={runId} />}
           {tab === "validation" && run.validation && <ValidationPanel data={run.validation} />}
           {tab === "studio" && hasStudio && (
             <StudioTab xray={run.risk_xray} notes={run.rebalance_notes} />
           )}
           {tab === "runCard" && run.run_card && <RunCardTab card={run.run_card} />}
+          {tab === "llmUsage" && run.llm_usage && <LlmUsagePanel usage={run.llm_usage} />}
           {tab === "code" && <CodeTab code={code} />}
         </ErrorBoundary>
       </div>
@@ -465,9 +547,15 @@ export function RunDetail() {
 }
 
 function RunCardTab({ card }: { card: RunCard }) {
+  const { t } = useTranslation();
   const backtest = card.backtest || {};
   const reproducibility = card.reproducibility || {};
   const metrics = card.metrics || {};
+  // Rendered as JSON: a dict or list value would otherwise collapse - an empty
+  // list formats as a blank cell, which reads as "missing" rather than "none".
+  const structuredMetrics = Object.fromEntries(
+    Object.entries(card.structured_metrics || {}).map(([key, value]) => [key, JSON.stringify(value)]),
+  );
   const artifacts = card.artifacts || [];
   const warnings = card.warnings || [];
   const dataSources = card.data_sources || [];
@@ -521,6 +609,53 @@ function RunCardTab({ card }: { card: RunCard }) {
         </RunCardPanel>
       </div>
 
+      <RunCardPanel title={i18n.t("runDetail.structuredMetrics")} icon={Braces}>
+        <KeyValueTable data={structuredMetrics} empty={i18n.t("runDetail.noStructuredMetrics")} monospaceValues />
+      </RunCardPanel>
+
+      <RunCardPanel title={t("runDetail.trust.executionRecords")} icon={List}>
+        <p className="mb-3 text-xs text-muted-foreground">{t("runDetail.trust.executionDescription")}</p>
+        {card.tool_traces?.length ? (
+          <ol className="space-y-3">
+            {card.tool_traces.map((trace, index) => (
+              <li key={`${index}-${trace.started_at}`} className="rounded-lg border border-border/60 p-3">
+                <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-sm font-medium">{t(`runDetail.trust.tools.${trace.tool}`)}</span>
+                  <span className={cn("rounded-md px-2 py-1 text-xs", trace.status === "ok" ? "bg-success/10 text-success" : trace.status === "error" ? "bg-danger/10 text-danger" : "bg-muted text-muted-foreground")}>
+                    {t(`runDetail.trust.status.${trace.status}`)}
+                  </span>
+                </div>
+                <dl className="grid gap-3 text-xs sm:grid-cols-2">
+                  <div><dt className="text-muted-foreground">{t("runDetail.trust.startedAt")}</dt><dd className="mt-1 break-all"><time dateTime={trace.started_at}>{trace.started_at || t("runDetail.noneRecorded")}</time></dd></div>
+                  <div><dt className="text-muted-foreground">{t("runDetail.trust.endedAt")}</dt><dd className="mt-1 break-all"><time dateTime={trace.ended_at}>{trace.ended_at || t("runDetail.noneRecorded")}</time></dd></div>
+                  <div><dt className="text-muted-foreground">{t("runDetail.trust.argsHash")}</dt><dd className="mt-1 break-all font-mono" dir="ltr">{trace.args_hash || t("runDetail.noneRecorded")}</dd></div>
+                  <div><dt className="text-muted-foreground">{t("runDetail.trust.resultHash")}</dt><dd className="mt-1 break-all font-mono" dir="ltr">{trace.result_hash || t("runDetail.noneRecorded")}</dd></div>
+                </dl>
+              </li>
+            ))}
+          </ol>
+        ) : <p className="text-sm text-muted-foreground">{t("runDetail.trust.noExecutionRecords")}</p>}
+      </RunCardPanel>
+
+      <RunCardPanel title={t("runDetail.trust.metricEvidence")} icon={FileCheck2}>
+        <p className="mb-3 text-xs text-muted-foreground">{t("runDetail.trust.evidenceDescription")}</p>
+        {card.citations?.length ? (
+          <ul className="space-y-3">
+            {card.citations.map((citation, index) => (
+              <li key={`${index}-${citation.metric}`} className="rounded-lg border border-border/60 p-3">
+                <dl className="grid gap-3 text-xs sm:grid-cols-2">
+                  <div><dt className="text-muted-foreground">{t("runDetail.trust.metric")}</dt><dd className="mt-1 break-all font-mono">{citation.metric}</dd></div>
+                  <div><dt className="text-muted-foreground">{t("runDetail.trust.artifact")}</dt><dd className="mt-1 break-all font-mono" dir="ltr">{citation.artifact_id}</dd></div>
+                  <div><dt className="text-muted-foreground">{t("runDetail.trust.column")}</dt><dd className="mt-1 break-all font-mono">{citation.column}</dd></div>
+                  <div><dt className="text-muted-foreground">{t("runDetail.trust.row")}</dt><dd className="mt-1 font-mono">{citation.row}</dd></div>
+                  <div className="sm:col-span-2"><dt className="text-muted-foreground">{t("runDetail.trust.artifactHash")}</dt><dd className="mt-1 break-all font-mono" dir="ltr">{citation.sha256 || t("runDetail.noneRecorded")}</dd></div>
+                </dl>
+              </li>
+            ))}
+          </ul>
+        ) : <p className="text-sm text-muted-foreground">{t("runDetail.trust.noMetricEvidence")}</p>}
+      </RunCardPanel>
+
       <RunCardPanel title={i18n.t("runDetail.artifactChecksums")} icon={FileCheck2}>
         {artifacts.length > 0 ? (
           <div className="overflow-x-auto">
@@ -557,6 +692,7 @@ function fmtPct(v: number | undefined, digits = 1): string {
 }
 
 function StudioTab({ xray, notes }: { xray?: RiskXRayPayload; notes?: RebalanceNotesPayload }) {
+  const timeMode = useBarTimeMode();
   const concentration = xray?.concentration || {};
   const volatility = xray?.volatility || {};
   const drawdown = xray?.drawdown || {};
@@ -595,6 +731,7 @@ function StudioTab({ xray, notes }: { xray?: RiskXRayPayload; notes?: RebalanceN
               </table>
             </div>
           )}
+          <RiskDrawdownPanel episodes={drawdown.episodes} />
           {(xray.warnings || []).length > 0 && (
             <p className="mt-2 text-xs text-warning">{(xray.warnings || []).join("; ")}</p>
           )}
@@ -609,7 +746,7 @@ function StudioTab({ xray, notes }: { xray?: RiskXRayPayload; notes?: RebalanceN
             <RunCardStat label={i18n.t("runDetail.rebalanceRealizedTurnover")} value={fmtPct(summary.rebalance_realized_turnover ?? 0)} />
             <RunCardStat label={i18n.t("runDetail.turnoverMean")} value={fmtPct(summary.turnover_mean)} />
             <RunCardStat label={i18n.t("runDetail.turnoverMax")} value={fmtPct(summary.turnover_max)} />
-            <RunCardStat label={i18n.t("runDetail.largestRebalance")} value={summary.largest_rebalance_date || "-"} />
+            <RunCardStat label={i18n.t("runDetail.largestRebalance")} value={summary.largest_rebalance_date ? formatBarTime(summary.largest_rebalance_date, timeMode) : "-"} />
           </div>
           {rebalances.length > 0 && (
             <div className="mt-3 overflow-x-auto">
@@ -625,7 +762,7 @@ function StudioTab({ xray, notes }: { xray?: RiskXRayPayload; notes?: RebalanceN
                 <tbody>
                   {rebalances.map((r) => (
                     <tr key={r.date} className="border-b last:border-0 hover:bg-muted/40">
-                      <td className="py-1.5 ps-4 pr-4 font-mono text-xs">{r.date}</td>
+                      <td className="py-1.5 ps-4 pr-4 font-mono text-xs">{formatBarTime(r.date, timeMode)}</td>
                       <td className="py-1.5 pr-4 font-mono tabular-nums">{fmtPct(r.turnover)}</td>
                       <td className="py-1.5 pr-4 text-xs">{(r.entries || []).map((e) => e.code).join(", ") || "-"}</td>
                       <td className="py-1.5 text-xs">{(r.exits || []).map((e) => e.code).join(", ") || "-"}</td>
@@ -642,13 +779,15 @@ function StudioTab({ xray, notes }: { xray?: RiskXRayPayload; notes?: RebalanceN
 }
 
 function TearsheetTab({ run }: { run: RunData }) {
+  const timeMode = useBarTimeMode();
+  const cash = initialCapital(run);
   const equityPoints = useMemo(
-    () => normalizeEquitySeries(run.artifacts_equity_csv ?? run.equity_curve),
-    [run.artifacts_equity_csv, run.equity_curve],
+    () => normalizeEquitySeries(run.artifacts_equity_csv ?? run.equity_curve, cash),
+    [run.artifacts_equity_csv, run.equity_curve, cash],
   );
-  const monthly = useMemo(() => computeMonthlyReturns(equityPoints), [equityPoints]);
-  const annual = useMemo(() => computeAnnualReturns(equityPoints), [equityPoints]);
-  const drawdowns = useMemo(() => computeTopDrawdowns(equityPoints, 5), [equityPoints]);
+  const monthly = useMemo(() => computeMonthlyReturns(equityPoints, cash, timeMode), [equityPoints, cash, timeMode]);
+  const annual = useMemo(() => computeAnnualReturns(equityPoints, cash, timeMode), [equityPoints, cash, timeMode]);
+  const drawdowns = useMemo(() => computeTopDrawdowns(equityPoints, 5, cash), [equityPoints, cash]);
   const zones = useMemo(() => {
     const lastTime = equityPoints.length > 0 ? equityPoints[equityPoints.length - 1].time : "";
     return toDrawdownZones(drawdowns, lastTime);
@@ -658,7 +797,7 @@ function TearsheetTab({ run }: { run: RunData }) {
     [equityPoints],
   );
 
-  if (equityPoints.length < 2) {
+  if (!equityPoints.length || (equityPoints.length === 1 && cash === undefined)) {
     return <div className="p-8 text-muted-foreground text-sm">{i18n.t("runDetail.noTearsheetData")}</div>;
   }
 
@@ -685,7 +824,7 @@ function TearsheetTab({ run }: { run: RunData }) {
   );
 }
 
-function FactorTab({ runId }: { runId: string }) {
+function FactorTab({ runId, scope }: { runId: string; scope?: RunDetailParams }) {
   const [data, setData] = useState<FactorReportPayload | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
@@ -696,7 +835,7 @@ function FactorTab({ runId }: { runId: string }) {
     setLoading(true);
     setError("");
     setData(null);
-    api.getRunFactor(runId)
+    (scope ? api.getRunFactor(runId, scope) : api.getRunFactor(runId))
       .then((payload) => {
         if (generationRef.current !== generation) return;
         setData(payload);
@@ -711,7 +850,7 @@ function FactorTab({ runId }: { runId: string }) {
     return () => {
       if (generationRef.current === generation) generationRef.current += 1;
     };
-  }, [runId]);
+  }, [runId, scope]);
 
   if (loading) {
     return (
@@ -738,27 +877,6 @@ function FactorTab({ runId }: { runId: string }) {
   return (
     <div className="p-4">
       <FactorResearchPanel report={data} />
-    </div>
-  );
-}
-
-function KeyValueTable({ data, empty, monospaceValues = false }: { data: Record<string, unknown>; empty: string; monospaceValues?: boolean }) {
-  const entries = Object.entries(data).filter(([, value]) => value !== undefined && value !== null && value !== "");
-  if (entries.length === 0) {
-    return <p className="text-sm text-muted-foreground">{empty}</p>;
-  }
-  return (
-    <div className="overflow-x-auto">
-      <table className="w-full table-fixed text-sm">
-        <tbody>
-          {entries.map(([key, value]) => (
-            <tr key={key} className="border-b last:border-0 hover:bg-muted/40">
-              <td className="w-36 py-2 ps-4 pr-4 align-top text-muted-foreground">{key}</td>
-              <td className={cn("py-2 align-top", monospaceValues ? "break-all font-mono text-xs" : "break-words text-right tabular-nums")}>{formatRunCardValue(value)}</td>
-            </tr>
-          ))}
-        </tbody>
-      </table>
     </div>
   );
 }
@@ -924,6 +1042,16 @@ function ChartTab({
 
 const TRADES_PAGE_SIZE = 100;
 
+function tradeTime(tr: Record<string, string>): string {
+  return tr.time || tr.timestamp || "";
+}
+
+// Intraday times carry their UTC offset and order by instant (a cross-market
+// run's fills sit on different exchange clocks); session dates keep string order.
+function compareTradeTime(a: Record<string, string>, b: Record<string, string>): number {
+  return compareBarTimes(tradeTime(a), tradeTime(b));
+}
+
 function normalizeSide(value?: string): "BUY" | "SELL" | "" {
   const side = (value || "").trim().toUpperCase();
   if (side.startsWith("B")) return "BUY";
@@ -946,14 +1074,39 @@ function formatSigned(value: number, suffix = ""): string {
   return `${value > 0 ? "+" : ""}${value.toFixed(2)}${suffix}`;
 }
 
+// Personal ledgers settle each fill to cents in one market currency.
+// Missing or finer-grained fees must not produce a partial total.
+function personalFeeTotal(trades: Array<Record<string, string>>): number | null {
+  let cents = 0;
+  for (const trade of trades) {
+    const match = /^(\d+)(?:\.(\d{1,2}))?$/.exec(trade.fee ?? "");
+    if (!match) return null;
+    cents += Number(match[1] + (match[2] ?? "").padEnd(2, "0"));
+    if (!Number.isSafeInteger(cents)) return null;
+  }
+  return cents / 100;
+}
+
 function TradesTab({ run }: { run: RunData }) {
-  const trades = run.trade_log || [];
   const [sideFilter, setSideFilter] = useState<"" | "BUY" | "SELL">("");
   const [symbolFilter, setSymbolFilter] = useState("");
   const [visibleCount, setVisibleCount] = useState(TRADES_PAGE_SIZE);
+  const [sortDesc, setSortDesc] = useState(false);
+  const timeMode = useBarTimeMode();
+  const source = runTrades(run);
+  // Stable sorting preserves engine order for fills sharing a timestamp.
+  const trades = useMemo(() => [...source].sort(
+    (a, b) => sortDesc ? compareTradeTime(b, a) : compareTradeTime(a, b),
+  ), [source, sortDesc]);
   if (trades.length === 0) return <div className="p-8 text-muted-foreground text-sm">{i18n.t("runDetail.noTrades")}</div>;
 
-  const symbols = [...new Set(trades.map((tr) => tr.code).filter(Boolean))];
+  // Same code order as the Chart tab's symbol list, so a symbol sits in the
+  // same place on both tabs and does not move when the time order flips.
+  const symbols = [...new Set(trades.map((tr) => tr.code).filter(Boolean))].sort();
+  const personal = run.run_card?.schema_version === "personal-v1";
+  const market = personalMarketLabel(run);
+  const hasFee = trades.some(tr => parseTradeNumber(tr.fee) != null);
+  const hasReason = !personal || trades.some(tr => tr.reason);
   const hasPnl = trades.some((tr) => parseTradeNumber(tr.pnl) != null);
   const hasReturnPct = trades.some((tr) => parseTradeNumber(tr.return_pct) != null);
   const hasHoldingDays = trades.some((tr) => (tr.holding_days ?? "") !== "");
@@ -967,6 +1120,7 @@ function TradesTab({ run }: { run: RunData }) {
   const totalPnl = hasPnl
     ? filtered.reduce((sum, tr) => sum + (parseTradeNumber(tr.pnl) ?? 0), 0)
     : null;
+  const totalFees = personal && filtered.length ? personalFeeTotal(filtered) : null;
   const visible = filtered.slice(0, visibleCount);
   const remaining = filtered.length - visible.length;
 
@@ -979,8 +1133,15 @@ function TradesTab({ run }: { run: RunData }) {
   return (
     <div className="p-4 space-y-3">
       <div className="flex flex-wrap items-center gap-x-3 gap-y-2 text-xs text-muted-foreground">
+        {personal && <span className="font-medium text-foreground">
+          {i18n.t("runDetail.simulatedFills")}
+          {market && <> · {market}</>}
+        </span>}
         <span className="font-medium text-foreground">{i18n.t("runDetail.tradesCount", { count: filtered.length })}</span>
         <span>{i18n.t("runDetail.sideSummary", { buy: buys, sell: sells })}</span>
+        {totalFees != null && <span className="tabular-nums">
+          {i18n.t("portfolio.attribution.fees")} · {totalFees.toLocaleString(i18n.language, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+        </span>}
         {totalPnl != null && (
           <span className="inline-flex items-center gap-1">
             {i18n.t("runDetail.totalPnl")}
@@ -990,10 +1151,21 @@ function TradesTab({ run }: { run: RunData }) {
           </span>
         )}
         <div className="ms-auto flex flex-wrap items-center gap-1.5">
+          {(sideFilter || symbolFilter) && filtered.length > 0 && (
+            <button
+              type="button"
+              className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-primary hover:bg-muted/60"
+              onClick={() => downloadCsv(`trades_filtered_${run.run_id}.csv`, buildTradesCsv(filtered))}
+            >
+              <Download className="h-3.5 w-3.5" aria-hidden="true" />
+              {i18n.t("runDetail.downloadFilteredTrades")}
+            </button>
+          )}
           <div className="flex gap-1" role="group">
             {sideChips.map((chip) => (
               <button
                 key={chip.id || "all"}
+                aria-pressed={sideFilter === chip.id}
                 type="button"
                 onClick={() => { setSideFilter(chip.id); setVisibleCount(TRADES_PAGE_SIZE); }}
                 className={cn(
@@ -1027,15 +1199,27 @@ function TradesTab({ run }: { run: RunData }) {
         <table className="w-full text-sm">
           <thead>
             <tr className="border-b bg-muted/40 text-left text-[11px] uppercase tracking-wide text-muted-foreground [&_th]:font-medium">
-              <th className="py-2 ps-4 pr-4">{i18n.t("runDetail.time")}</th>
+              <th className="py-2 ps-4 pr-4" aria-sort={sortDesc ? "descending" : "ascending"}>
+                <button
+                  type="button"
+                  onClick={() => { setSortDesc((desc) => !desc); setVisibleCount(TRADES_PAGE_SIZE); }}
+                  className="inline-flex items-center gap-1 uppercase hover:text-foreground"
+                >
+                  {i18n.t("runDetail.time")}
+                  {sortDesc
+                    ? <ArrowDown className="h-3 w-3" aria-hidden="true" />
+                    : <ArrowUp className="h-3 w-3" aria-hidden="true" />}
+                </button>
+              </th>
               <th className="py-2 pr-4">{i18n.t("runDetail.code2")}</th>
               <th className="py-2 pr-4">{i18n.t("runDetail.side")}</th>
               <th className="py-2 pr-4 text-right">{i18n.t("runDetail.price")}</th>
               <th className="py-2 pr-4 text-right">{i18n.t("runDetail.qty")}</th>
+              {hasFee && <th className="py-2 pr-4 text-right">{i18n.t("paper.fee")}</th>}
               {hasPnl && <th className="py-2 pr-4 text-right">{i18n.t("runDetail.pnl")}</th>}
               {hasReturnPct && <th className="py-2 pr-4 text-right">{i18n.t("runDetail.returnPct")}</th>}
               {hasHoldingDays && <th className="py-2 pr-4 text-right">{i18n.t("runDetail.holdingDays")}</th>}
-              <th className="py-2">{i18n.t("runDetail.reason")}</th>
+              {hasReason && <th className="py-2">{i18n.t("runDetail.reason")}</th>}
             </tr>
           </thead>
           <tbody>
@@ -1045,7 +1229,7 @@ function TradesTab({ run }: { run: RunData }) {
               const returnPct = parseTradeNumber(tr.return_pct);
               return (
                 <tr key={i} className={cn("border-b last:border-0 hover:bg-muted/40", i % 2 === 1 && "bg-muted/10")}>
-                  <td className="py-2 ps-4 pr-4 font-mono text-xs">{tr.time || tr.timestamp}</td>
+                  <td className="py-2 ps-4 pr-4 font-mono text-xs">{formatBarTime(tradeTime(tr), timeMode)}</td>
                   <td className="py-2 pr-4 font-mono text-xs">{tr.code}</td>
                   <td className="py-2 pr-4">
                     <span className={cn(
@@ -1059,6 +1243,7 @@ function TradesTab({ run }: { run: RunData }) {
                   </td>
                   <td className="py-2 pr-4 text-right font-mono tabular-nums">{tr.price}</td>
                   <td className="py-2 pr-4 text-right font-mono tabular-nums">{tr.qty}</td>
+                  {hasFee && <td className="py-2 pr-4 text-right font-mono tabular-nums">{tr.fee || "—"}</td>}
                   {hasPnl && (
                     <td className={cn("py-2 pr-4 text-right font-mono tabular-nums", signedNumberClass(pnl))}>
                       {pnl != null ? formatSigned(pnl) : "—"}
@@ -1072,7 +1257,7 @@ function TradesTab({ run }: { run: RunData }) {
                   {hasHoldingDays && (
                     <td className="py-2 pr-4 text-right font-mono tabular-nums text-muted-foreground">{tr.holding_days ?? "—"}</td>
                   )}
-                  <td className="py-2 text-xs text-muted-foreground">{tr.reason}</td>
+                  {hasReason && <td className="py-2 text-xs text-muted-foreground">{tr.reason}</td>}
                 </tr>
               );
             })}

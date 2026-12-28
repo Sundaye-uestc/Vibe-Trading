@@ -110,6 +110,32 @@ describe("RunDetail page", () => {
     expect(screen.getByRole("tab", { name: /dashboard/i })).toHaveAttribute("aria-selected", "true");
   });
 
+  it("switches intraday display clocks without changing the order or raw timestamps of trades", async () => {
+    const trade_log = [
+      { code: "LONDON", timestamp: "2026-01-05T08:00:00+00:00", side: "BUY" },
+      { code: "SHANGHAI", timestamp: "2026-01-05T09:30:00+08:00", side: "SELL" },
+    ];
+    apiMock.getRun.mockResolvedValue({ status: "success", run_id: "intraday", trade_log });
+    apiMock.getRunCode.mockResolvedValue({});
+    renderRunDetail("/runs/intraday");
+    const local = await screen.findByRole("button", { name: "Local time" });
+    const original = screen.getByRole("button", { name: "Source time" });
+    try {
+      fireEvent.click(screen.getByRole("tab", { name: "Trades" }));
+      fireEvent.click(original);
+      expect(original).toHaveAttribute("aria-pressed", "true");
+      const rows = screen.getAllByRole("row");
+      expect(rows[1]).toHaveTextContent("2026-01-05 09:30 UTC+8");
+      expect(rows[2]).toHaveTextContent("2026-01-05 08:00 UTC");
+      expect(trade_log[0].code).toBe("LONDON");
+      expect(trade_log[1].timestamp).toBe("2026-01-05T09:30:00+08:00");
+    } finally {
+      fireEvent.click(local);
+    }
+    expect(local).toHaveAttribute("aria-pressed", "true");
+    expect(screen.queryByText("2026-01-05 09:30 UTC+8")).not.toBeInTheDocument();
+  });
+
   it("does not let an older route load replace the current run or code", async () => {
     const oldRun = deferred<RunData>();
     const oldCode = deferred<Record<string, string>>();
@@ -239,6 +265,7 @@ describe("RunDetail page", () => {
 
     const chartTab = screen.getByRole("tab", { name: "Chart" });
     const tradesTab = screen.getByRole("tab", { name: "Trades" });
+    expect(screen.queryByRole("group", { name: "Intraday timestamps" })).not.toBeInTheDocument();
     expect(chartTab).toHaveAttribute("aria-selected", "true");
     expect(chartTab).toHaveClass("font-medium");
     expect(tradesTab).toHaveAttribute("aria-selected", "false");

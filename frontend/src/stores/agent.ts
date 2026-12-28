@@ -1,4 +1,5 @@
 import { create } from "zustand";
+import type { SessionActivity } from "@/lib/api";
 import type { AgentMessage, SwarmRunStatus, ToolCallEntry } from "@/types/agent";
 
 const SESSION_CACHE_MAX = 5;
@@ -52,6 +53,9 @@ export interface AgentMessageMeta {
   requestText?: string;
   activity?: AgentActivity;
   partialAttemptId?: string;
+  swarmAttemptId?: string;
+  turnId?: string;
+  background?: boolean;
 }
 
 export type StoredAgentMessage = AgentMessage & { meta?: AgentMessageMeta };
@@ -70,6 +74,7 @@ interface AgentState {
   /** The session currently streaming on the backend. Survives switchSession
    *  so the sidebar spinner persists when the user navigates away. */
   streamingSessionId: string | null;
+  sessionActivities: SessionActivity[];
 
   toolCalls: ToolCallEntry[];
   activity: AgentActivity | null;
@@ -125,6 +130,7 @@ export const useAgentStore = create<AgentState>((set) => ({
   streamingText: "",
   reasoningTail: "",
   streamingSessionId: null,
+  sessionActivities: [],
   toolCalls: [],
   activity: null,
   swarmRuns: {},
@@ -160,10 +166,17 @@ export const useAgentStore = create<AgentState>((set) => ({
         s.swarmRuns[msg.swarmRunId] &&
         !historicalSwarmIds.has(msg.swarmRunId)
       ));
-      return {
-        messages: [...msgs, ...liveSwarmPlaceholders]
-          .sort((a, b) => a.timestamp - b.timestamp),
-      };
+      // The committed log is ordered by delivery, not by a turn's (earlier)
+      // start time. Keep live team cards next to their own attempt on reload.
+      const messages = [...msgs];
+      for (const placeholder of liveSwarmPlaceholders) {
+        const id = placeholder.meta?.swarmAttemptId;
+        const answer = id ? messages.findIndex(msg =>
+          (msg.type === "answer" || msg.type === "run_complete") && msg.meta?.turnId === id,
+        ) : -1;
+        messages.splice(answer < 0 ? messages.length : answer, 0, placeholder);
+      }
+      return { messages };
     }),
 
   addToolCall: (entry) =>
@@ -267,6 +280,7 @@ export const useAgentStore = create<AgentState>((set) => ({
             type: "swarm_status",
             content: "",
             swarmRunId: swarmStatus.runId,
+            meta: { swarmAttemptId: s.activity?.attemptId },
             timestamp: Date.now(),
           },
         ],
@@ -331,7 +345,7 @@ export const useAgentStore = create<AgentState>((set) => ({
     set({
       messages: [], status: "idle", streamingText: "", reasoningTail: "",
       sessionId: null, toolCalls: [], activity: null, swarmRuns: {}, sessionLoading: false,
-      streamingSessionId: null,
+      streamingSessionId: null, sessionActivities: [],
     });
   },
 }));

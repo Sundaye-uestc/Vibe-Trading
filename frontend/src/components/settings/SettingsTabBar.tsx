@@ -1,5 +1,5 @@
 import { useRef, type KeyboardEvent } from "react";
-import { Cpu, Database, MessagesSquare, SlidersHorizontal } from "lucide-react";
+import { Bell, Cpu, Database, MessagesSquare, SlidersHorizontal } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import "@/styles/settings-tabs.css";
 
@@ -7,6 +7,7 @@ const tabs = [
   { id: "models", icon: Cpu },
   { id: "data", icon: Database },
   { id: "channels", icon: MessagesSquare },
+  { id: "notifications", icon: Bell },
   { id: "general", icon: SlidersHorizontal },
 ] as const;
 

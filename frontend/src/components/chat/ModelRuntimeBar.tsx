@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Check, ChevronDown, Cpu } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import type { LLMSettings } from "@/lib/api";
@@ -16,6 +16,7 @@ interface Props {
   /** When provided the effort pill becomes an interactive picker. */
   onEffortChange?: (value: string) => void;
   disabled?: boolean;
+  tasks?: ReactNode;
 }
 
 export function ModelRuntimeBar({
@@ -26,6 +27,7 @@ export function ModelRuntimeBar({
   effortOverride,
   onEffortChange,
   disabled = false,
+  tasks,
 }: Props) {
   const { t } = useTranslation();
   const [menuOpen, setMenuOpen] = useState(false);
@@ -64,7 +66,7 @@ export function ModelRuntimeBar({
     if (disabled) setMenuOpen(false);
   }, [disabled]);
 
-  if (!settings) return null;
+  if (!settings) return tasks ? <div className="studio-runtime-bar shrink-0"><div className="studio-runtime-inner">{tasks}</div></div> : null;
 
   const providerId = runtimeProvider || settings.provider;
   const provider = settings.providers.find((item) => item.name === providerId);
@@ -93,6 +95,7 @@ export function ModelRuntimeBar({
           <span className="studio-model-divider" aria-hidden="true" />
           <span className="truncate text-[11px] text-muted-foreground" title={model}>{model}</span>
         </div>
+        {tasks}
         {onEffortChange ? (
           <div className="studio-effort-control relative" ref={menuRef}>
             <button

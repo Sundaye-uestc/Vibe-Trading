@@ -1,4 +1,7 @@
+import { downloadBlob } from "@/lib/download";
+import { JournalAttribution } from "@/components/portfolio/JournalAttribution";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { RebalanceProposal } from "@/components/portfolio/RebalanceProposal";
 import { useTranslation } from "react-i18next";
 import {
   AlertTriangle,
@@ -15,10 +18,14 @@ import {
   WalletCards,
   WifiOff,
 } from "lucide-react";
+import { AccountComparison } from "@/components/portfolio/AccountComparison";
+import { PortfolioChanges } from "@/components/portfolio/PortfolioChanges";
+import { ConnectionCenter } from "@/components/portfolio/ConnectionCenter";
 import { PortfolioSourceEditor } from "@/components/portfolio/PortfolioSourceEditor";
 import { PortfolioCompatibilityBadge } from "@/components/portfolio/PortfolioCompatibilityBadge";
 import {
   api,
+  ApiError,
   type PortfolioAccount,
   type PortfolioHistoryPoint,
   type PortfolioRefreshState,
@@ -26,7 +33,8 @@ import {
   type PortfolioSnapshot,
   type PortfolioSourceCatalogItem,
 } from "@/lib/api";
-import { echarts } from "@/lib/echarts";
+import { mountChart } from "@/lib/chart-lifecycle";
+import { escapeHtml } from "@/lib/escapeHtml";
 import { getChartTheme } from "@/lib/chart-theme";
 import { useThemeDark } from "@/lib/theme-store";
 import i18n from "@/i18n";
@@ -57,13 +65,26 @@ function uiLocale(): string {
   return i18n.language || "en";
 }
 
-function money(value: number | null | undefined, currency: "USD" | "CNY" = "USD") {
+function money(value: number | null | undefined, currency: string = "USD") {
   if (value == null || !Number.isFinite(value)) return "—";
   return new Intl.NumberFormat(uiLocale(), {
     style: "currency",
     currency,
-    maximumFractionDigits: currency === "USD" ? 2 : 0,
+    maximumFractionDigits: currency === "CNY" ? 0 : 2,
   }).format(value);
+}
+
+/** Convert only with the FX observation stored on this snapshot. */
+function displayValue(
+  usd: number | null | undefined, cny: number | null | undefined,
+  currency: string, fx: PortfolioSnapshot["fx"] | undefined,
+): number | null {
+  if (fx?.unavailable_currencies?.includes(currency)) return null;
+  if (currency === "CNY" && cny != null && Number.isFinite(cny)) return cny;
+  if (usd == null || !Number.isFinite(usd)) return null;
+  if (currency === "USD") return usd;
+  const rate = currency === "CNY" ? fx?.usd_cny : currency === "HKD" ? fx?.usd_hkd : fx?.rates?.[currency];
+  return rate != null && Number.isFinite(rate) && rate > 0 ? usd * rate : null;
 }
 
 function quantity(value: number | null | undefined) {
@@ -93,11 +114,11 @@ function slicePercentage(percent: number) {
   return percentage(percent / 100);
 }
 
-/** Compact USD tick label for the history axis, e.g. "$120K" / "1,2 Mio. $". */
-function compactUsd(value: number) {
+/** Compact tick label for the history axis, e.g. "$120K" / "¥12万". */
+function compactMoney(value: number, currency: string = "USD") {
   return new Intl.NumberFormat(uiLocale(), {
     style: "currency",
-    currency: "USD",
+    currency,
     notation: "compact",
     maximumFractionDigits: 1,
   }).format(value);
@@ -119,6 +140,18 @@ function dayKey(value: string) {
  * no totals; it contributes nothing to the headline figures and is rendered as
  * a failure card so the totals are never read as if those holdings counted.
  */
+function useSourceLabel() {
+  const { t } = useTranslation();
+  return (account: PortfolioAccount) => {
+    if (account.read_origin === "injected") return account.environment === "paper"
+      ? `${t("portfolio.env.paper")} · ${t("portfolio.notices.injected")}` : t("portfolio.notices.injected");
+    if (account.environment === "paper") return t("portfolio.env.paper");
+    if (account.environment === "live") return t("portfolio.env.live");
+    if (account.environment === "import") return t("portfolio.imports.source");
+    return t("reports.unknown");
+  };
+}
+
 export function Portfolio() {
   const { t } = useTranslation();
   const [snapshot, setSnapshot] = useState<PortfolioSnapshot | null>(null);
@@ -127,15 +160,43 @@ export function Portfolio() {
   const [refreshing, setRefreshing] = useState(false);
   const [reconnectingSource, setReconnectingSource] = useState<string | null>(null);
   const [refreshState, setRefreshState] = useState<PortfolioRefreshState | null>(null);
+  const [displayCurrencies, setDisplayCurrencies] = useState<string[]>();
   const [portfolioSettings, setPortfolioSettings] = useState<PortfolioSettings | null>(null);
   const [sourceCatalog, setSourceCatalog] = useState<PortfolioSourceCatalogItem[]>([]);
-  const [editorOpen, setEditorOpen] = useState(false);
+  const [editorOpen, setEditorOpen] = useState(() => window.location.hash === "#connections");
   const [savingSettings, setSavingSettings] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [query, setQuery] = useState("");
   const [sourceFilter, setSourceFilter] = useState<string>("all");
 
+  // A connection edit can finish while an older read or download is still in flight.
+  const generation = useRef(0);
+
+  function clearPortfolio() {
+    generation.current += 1;
+    setLoading(false);
+    setSnapshot(null);
+    setHistory([]);
+    setSourceFilter("all");
+    setRefreshState(null);
+    setRefreshing(false);
+  }
+
+  function handleInvalidScope(err: unknown) {
+    if (!(err instanceof ApiError) ||
+        (err.code !== "duplicate_connection_id" && err.code !== "invalid_portfolio_scope")) return false;
+    clearPortfolio();
+    setPortfolioSettings(null);
+    setSourceCatalog([]);
+    setRefreshState(null);
+    setEditorOpen(false);
+    setError(t(err.code === "duplicate_connection_id"
+      ? "portfolio.connections.duplicateIds" : "portfolio.connections.invalidScope"));
+    return true;
+  }
+
   async function load() {
+    const request = ++generation.current;
     setLoading(true);
     setError(null);
     try {
@@ -144,14 +205,18 @@ export function Portfolio() {
         api.getPortfolioHistory(),
         api.getPortfolioSettings(),
       ]);
+      if (request !== generation.current) return;
       setSnapshot(current.snapshot);
       setHistory(points.history ?? []);
+      setDisplayCurrencies(configuration.display_currencies);
       setPortfolioSettings(configuration.settings);
       setSourceCatalog(configuration.catalog);
     } catch (err) {
+      if (request !== generation.current) return;
+      if (handleInvalidScope(err)) return;
       setError(err instanceof Error ? err.message : t("portfolio.page.errorLoad"));
     } finally {
-      setLoading(false);
+      if (request === generation.current) setLoading(false);
     }
   }
 
@@ -162,6 +227,7 @@ export function Portfolio() {
       setEditorOpen(true);
       return;
     }
+    const request = ++generation.current;
     setRefreshing(true);
     setError(null);
     setRefreshState({
@@ -171,21 +237,30 @@ export function Portfolio() {
     });
     const timer = window.setInterval(() => {
       void api.getPortfolioRefreshStatus()
-        .then((result) => setRefreshState(normalizeRefreshState(result.refresh)))
+        .then((result) => {
+          if (request === generation.current) setRefreshState(normalizeRefreshState(result.refresh));
+        })
         .catch(() => undefined);
     }, 500);
     try {
       const result = await api.refreshPortfolio();
+      if (request !== generation.current) return;
       setSnapshot(result.snapshot);
+      setHistory([]);
       const points = await api.getPortfolioHistory();
+      if (request !== generation.current) return;
       setHistory(points.history ?? []);
       const status = await api.getPortfolioRefreshStatus();
-      setRefreshState(normalizeRefreshState(status.refresh));
+      if (request === generation.current) setRefreshState(normalizeRefreshState(status.refresh));
     } catch (err) {
-      setError(err instanceof Error ? err.message : t("portfolio.page.errorRefresh"));
+      if (request !== generation.current) return;
+      if (handleInvalidScope(err)) return;
+      setError(err instanceof ApiError && err.status === 409
+        ? t("portfolio.page.refreshBusy")
+        : err instanceof Error ? err.message : t("portfolio.page.errorRefresh"));
     } finally {
       window.clearInterval(timer);
-      setRefreshing(false);
+      if (request === generation.current) setRefreshing(false);
     }
   }
 
@@ -209,27 +284,33 @@ export function Portfolio() {
       }
       await refresh();
     } catch (err) {
+      if (handleInvalidScope(err)) return;
       setError(err instanceof Error ? err.message : t("portfolio.page.errorReconnect"));
     } finally {
       setReconnectingSource(null);
     }
   }
 
-  async function savePortfolioSettings(settings: PortfolioSettings) {
+  async function savePortfolioSettings(settings: PortfolioSettings, displayOnly: boolean) {
     setSavingSettings(true);
     setError(null);
     try {
       const result = await api.updatePortfolioSettings(settings);
+      clearPortfolio();
+      setDisplayCurrencies(result.display_currencies);
       setPortfolioSettings(result.settings);
       setSourceCatalog(result.catalog);
       setEditorOpen(false);
       setSourceFilter("all");
-      if (result.settings.sources.some((source) => source.enabled)) {
+      if (displayOnly) {
+        await load();
+      } else if (result.settings.sources.some((source) => source.enabled)) {
         await refresh(result.settings);
       } else {
         setSnapshot(null);
       }
     } catch (err) {
+      if (handleInvalidScope(err)) return;
       setError(err instanceof Error ? err.message : t("portfolio.page.errorSaveSettings"));
     } finally {
       setSavingSettings(false);
@@ -237,26 +318,45 @@ export function Portfolio() {
   }
 
   async function reloadConnections() {
-    const configuration = await api.getPortfolioSettings();
-    setPortfolioSettings(configuration.settings);
-    setSourceCatalog(configuration.catalog);
+    clearPortfolio();
+    await load();
   }
 
   async function download() {
+    if (!snapshot) return;
+    const request = generation.current;
     try {
-      const blob = await api.downloadPortfolioCsv();
-      const url = URL.createObjectURL(blob);
-      const anchor = document.createElement("a");
-      anchor.href = url;
-      anchor.download = `portfolio-${new Date().toISOString().slice(0, 10)}.csv`;
-      anchor.click();
-      URL.revokeObjectURL(url);
+      const blob = await api.downloadPortfolioCsv(snapshot.snapshot_id);
+      if (request !== generation.current) return;
+      downloadBlob(blob, `portfolio-${snapshot.snapshot_id}.csv`);
     } catch (err) {
+      if (request !== generation.current) return;
+      if (handleInvalidScope(err)) return;
       setError(err instanceof Error ? err.message : t("portfolio.page.errorExport"));
     }
   }
 
-  useEffect(() => { void load(); }, []);
+  async function downloadResearchSnapshot() {
+    if (!snapshot) return;
+    const request = generation.current;
+    try {
+      const result = await api.getPortfolioAnalysisContext(snapshot.snapshot_id);
+      if (request !== generation.current) return;
+      const blob = new Blob([JSON.stringify(result.context, null, 2)], { type: "application/json" });
+      downloadBlob(blob, `portfolio-research-${snapshot.snapshot_id}.json`);
+    } catch (err) {
+      if (request !== generation.current) return;
+      if (handleInvalidScope(err)) return;
+      setError(err instanceof Error ? err.message : t("portfolio.page.errorExport"));
+    }
+  }
+
+  useEffect(() => {
+    void load();
+    return () => { generation.current += 1; };
+  }, []);
+
+  const hasSources = portfolioSettings?.sources.some((source) => source.enabled);
 
   const positions = useMemo(() => {
     const needle = query.trim().toLowerCase();
@@ -267,29 +367,59 @@ export function Portfolio() {
       .sort((a, b) => (b.market_value_usd ?? 0) - (a.market_value_usd ?? 0));
   }, [snapshot, query, sourceFilter]);
 
+  const showExposure = positions.some(row => row.asset_type === "contract");
+  const sourceLabel = useSourceLabel();
+  const includedSources = [...new Set(snapshot?.accounts.filter(a => a.status === "ok").map(sourceLabel))].join(" + ");
+  const includesToss = snapshot?.accounts.some(a => a.broker === "toss" && a.status === "ok");
+  const partialValue = includesToss || snapshot?.accounts.some(a => a.status === "ok" && (
+    a.valuation_basis || a.source_kind === "extraetf" ||
+    (a.include_cash === false && a.broker !== "mt5" && a.broker !== "etoro")
+  ));
   const failedAccounts = useMemo(
     () => (snapshot?.accounts ?? []).filter((row) => row.status === "error"),
     [snapshot],
   );
 
+  const excludedForOverlap = failedAccounts.some(row => row.failure_kind === "configuration");
+  const readFailures = failedAccounts.filter(row => row.failure_kind !== "configuration").length;
+  const possibleOverlap = snapshot?.accounts.filter(row => row.broker === "longbridge" && row.status === "ok").length;
+  const exclusionNote = [
+    (possibleOverlap ?? 0) > 1 ? t("portfolio.accounts.checkOverlap") : "",
+    readFailures ? t("portfolio.metrics.excluded", { count: readFailures }) : "",
+    excludedForOverlap ? t("portfolio.accounts.overlapExcluded") : "",
+  ].filter(Boolean).join(" · ");
+
   const brokerAllocation = useMemo(() => (snapshot?.accounts ?? [])
     .filter((row) => row.status !== "error" && (row.total_usd ?? 0) > 0)
-    .map((row) => ({
-      id: row.source_id ?? row.broker,
-      name: row.label ?? row.broker.toUpperCase(),
-      value: row.total_usd ?? 0,
-      connector: row.broker,
-    })), [snapshot]);
+    .map((row, index, rows) => {
+      const name = row.label || row.broker.toUpperCase();
+      const repeated = rows.some(other => other !== row && (other.label || other.broker.toUpperCase()) === name);
+      return {
+        id: row.source_id ?? row.broker,
+        name: repeated ? `${name} · ${row.source_id || index + 1}` : name,
+        value: row.total_usd ?? 0,
+        connector: row.broker,
+      };
+    }), [snapshot]);
+
+  const partialHoldings = snapshot?.combined_holdings
+    ?.filter(row => row.valuation_incomplete && row.market_value_usd > 0)
+    .map(row => row.canonical_id || row.symbol) ?? [];
 
   const holdingAllocation = useMemo(() => {
     const rows = [...(snapshot?.combined_holdings ?? [])]
       .filter((row) => row.market_value_usd > 0)
       .sort((a, b) => b.market_value_usd - a.market_value_usd);
-    const shown = rows.slice(0, 7).map((row) => ({ name: row.symbol, value: row.market_value_usd }));
+    const shown = rows.slice(0, 7).map((row) => ({
+      name: row.canonical_id && rows.some((other) => other !== row && other.symbol === row.symbol)
+        ? row.canonical_id : row.symbol,
+      value: row.market_value_usd,
+    }));
     const other = rows.slice(7).reduce((sum, row) => sum + row.market_value_usd, 0);
     if (other > 0) shown.push({ name: t("portfolio.allocation.other"), value: other });
     const valuation = snapshot?.valuation;
-    if ((valuation?.cash_usd ?? 0) > 0.01) shown.push({ name: t("portfolio.allocation.cash"), value: valuation?.cash_usd ?? 0 });
+    const identifiedCash = valuation?.identified_cash_usd ?? valuation?.cash_usd ?? 0;
+    if (identifiedCash > 0.01) shown.push({ name: t("portfolio.allocation.cash"), value: identifiedCash });
     if ((valuation?.unpriced_or_other_usd ?? 0) > 0.01) shown.push({ name: t("portfolio.allocation.unpriced"), value: valuation?.unpriced_or_other_usd ?? 0 });
     if (!valuation && snapshot) {
       const priced = rows.reduce((sum, row) => sum + row.market_value_usd, 0);
@@ -299,21 +429,28 @@ export function Portfolio() {
     return shown;
   }, [snapshot, t]);
 
-  const dailyChange = useMemo(() => {
-    if (!snapshot || !history.length) return null;
-    const sameDay = history.filter((row) => dayKey(row.created_at) === dayKey(snapshot.created_at));
-    if (!sameDay.length) return null;
-    return snapshot.totals.usd - Number(sameDay[0].total_usd);
-  }, [snapshot, history]);
-
   const latestCompleteAt = history.length ? history[history.length - 1].created_at : undefined;
   const coverage = snapshot?.valuation?.identified_coverage ?? (() => {
     if (!snapshot?.totals.usd) return 0;
     return (snapshot.positions ?? []).reduce((sum, row) => sum + (row.priced ? row.market_value_usd : 0), 0) / snapshot.totals.usd;
   })();
   const displayCurrency = portfolioSettings?.display_currency ?? snapshot?.display_currency ?? "USD";
-  const totalDisplay = displayCurrency === "CNY" ? snapshot?.totals.cny : snapshot?.totals.usd;
+  const referenceCurrency = displayCurrency === "USD" ? "CNY" : displayCurrency;
+  const referenceRate = displayValue(1, null, referenceCurrency, snapshot?.fx);
+  const displayMoney = (usd?: number | null) => money(displayValue(usd, null, displayCurrency, snapshot?.fx), displayCurrency);
+  const totalDisplay = displayValue(snapshot?.totals.usd, snapshot?.totals.cny, displayCurrency, snapshot?.fx);
+  const dailyChange = useMemo(() => {
+    if (!snapshot?.complete || snapshot.fx?.stale !== false || totalDisplay == null) return null;
+    const baseline = history.find(row => row.complete && row.id !== snapshot.snapshot_id &&
+      dayKey(row.created_at) === dayKey(snapshot.created_at) &&
+      Date.parse(row.created_at) < Date.parse(snapshot.created_at));
+    const value = baseline && historyValue(baseline, displayCurrency);
+    // Match the snapshot's eight decimal places before currency formatting.
+    // For example, 11002.80 - 10313.875 otherwise falls just below 688.925.
+    return value == null ? null : Number((totalDisplay - value).toFixed(8));
+  }, [snapshot, history, displayCurrency, totalDisplay]);
 
+  const missingSettings = !portfolioSettings && !!error;
   return (
     <div className="min-h-screen p-4 sm:p-6 lg:p-8">
       <div className="mx-auto flex w-full max-w-[1500px] flex-col gap-6">
@@ -325,20 +462,27 @@ export function Portfolio() {
             </div>
             <h1 className="text-3xl font-semibold tracking-tight">{t("portfolio.page.title")}</h1>
             <p className="mt-2 text-sm text-muted-foreground">{t("portfolio.page.subtitle")}</p>
-            {snapshot ? (
+            {snapshot?.fx && referenceRate != null ? (
               <p className="mt-2 text-xs text-muted-foreground">
-                {t(snapshot.fx.stale ? "portfolio.page.fxCached" : "portfolio.page.fxFresh", { rate: snapshot.fx.usd_cny.toFixed(4) })}
+                {t(snapshot.fx.stale ? "portfolio.page.fxCached" : "portfolio.page.fxFresh", { currency: referenceCurrency, rate: referenceRate.toFixed(5) })}{snapshot.fx.as_of ? ` · ${snapshot.fx.as_of}` : ""}
+              </p>
+            ) : snapshot && displayCurrency !== "USD" ? (
+              <p className="mt-2 text-sm text-warning" role="status">
+                {t("portfolio.page.fxUnavailable", { currency: displayCurrency })}
               </p>
             ) : null}
           </div>
           <div className="flex flex-wrap gap-2">
             <button onClick={() => setEditorOpen(true)} className="inline-flex items-center gap-2 rounded-md border bg-card px-4 py-2 text-sm">
-              <Settings2 className="h-4 w-4" />{t("portfolio.page.manageAccounts")}
+              <Settings2 className="h-4 w-4" />{missingSettings ? t("portfolio.editor.openConnections") : t("portfolio.page.manageAccounts")}
             </button>
             <button onClick={() => void download()} disabled={!snapshot} className="inline-flex items-center gap-2 rounded-md border bg-card px-4 py-2 text-sm disabled:opacity-50">
               <Download className="h-4 w-4" />{t("portfolio.page.exportCsv")}
             </button>
-            <button onClick={() => void refresh()} disabled={refreshing || reconnectingSource !== null} className="inline-flex items-center gap-2 rounded-md bg-primary px-4 py-2 text-sm font-medium text-primary-foreground disabled:opacity-50">
+            <button onClick={() => void downloadResearchSnapshot()} disabled={!snapshot} className="inline-flex items-center gap-2 rounded-md border bg-card px-4 py-2 text-sm disabled:opacity-50" title={t("portfolio.page.researchSnapshotHint")}>
+              <Download className="h-4 w-4" />{t("portfolio.page.exportResearch")}
+            </button>
+            <button onClick={() => void (missingSettings ? load() : refresh())} disabled={loading || refreshing || reconnectingSource !== null} className="inline-flex items-center gap-2 rounded-md bg-primary px-4 py-2 text-sm font-medium text-primary-foreground disabled:opacity-50">
               {refreshing ? <Loader2 className="h-4 w-4 animate-spin" /> : <RefreshCw className="h-4 w-4" />}
               {refreshing ? t("portfolio.page.refreshing") : t("portfolio.page.refreshAll")}
             </button>
@@ -349,28 +493,33 @@ export function Portfolio() {
         {refreshing && refreshState ? <RefreshProgress state={refreshState} settings={portfolioSettings} /> : null}
         {loading ? <div className="flex h-56 items-center justify-center"><Loader2 className="h-6 w-6 animate-spin text-muted-foreground" /></div> : null}
 
-        {!loading && !snapshot ? (
+        {!loading && !missingSettings && !snapshot && <><AccountComparison /><JournalAttribution currencies={displayCurrencies} /></>}
+        {!loading && !missingSettings && !snapshot ? (
           <section className="rounded-xl border border-dashed p-12 text-center">
             <WalletCards className="mx-auto h-8 w-8 text-muted-foreground" />
             <h2 className="mt-4 font-medium">{t("portfolio.page.emptyTitle")}</h2>
-            <p className="mt-2 text-sm text-muted-foreground">{t("portfolio.page.emptyBody")}</p>
+            <p className="mt-2 text-sm text-muted-foreground">{hasSources ? t("portfolio.page.refreshBody", { command: "vibe-trading portfolio recover" }) : t("portfolio.page.emptyBody")}</p>
             <button onClick={() => setEditorOpen(true)} className="mt-5 inline-flex items-center gap-2 rounded-md bg-primary px-4 py-2 text-sm font-medium text-primary-foreground"><Settings2 className="h-4 w-4" />{t("portfolio.page.emptyAction")}</button>
           </section>
         ) : null}
 
         {snapshot ? (
           <>
+            {includesToss &&
+              <p className="text-sm text-muted-foreground">{t("portfolio.notices.toss")}</p>}
             <section className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
               <Metric
-                label={t("portfolio.metrics.total")}
+                label={<>{partialValue ? t("portfolio.metrics.includedValue") : t("portfolio.metrics.total")}
+                  {includedSources && <span className="ms-2 inline-block rounded bg-muted px-1.5 py-0.5 font-medium text-foreground">{includedSources}</span>}
+                </>}
                 value={money(totalDisplay, displayCurrency)}
-                note={displayCurrency === "USD" ? money(snapshot.totals.cny, "CNY") : money(snapshot.totals.usd)}
-                warningNote={failedAccounts.length ? t("portfolio.metrics.excluded", { count: failedAccounts.length }) : undefined}
+                note={displayCurrency === "USD" ? money(displayValue(snapshot.totals.usd, snapshot.totals.cny, "CNY", snapshot.fx), "CNY") : money(snapshot.totals.usd)}
+                warningNote={exclusionNote || undefined}
                 icon={<WalletCards className="h-4 w-4" />}
               />
               <Metric
                 label={t("portfolio.metrics.change")}
-                value={dailyChange == null ? "—" : `${dailyChange >= 0 ? "+" : ""}${money(dailyChange)}`}
+                value={dailyChange == null ? "—" : `${dailyChange >= 0 ? "+" : ""}${money(dailyChange, displayCurrency)}`}
                 note={t("portfolio.metrics.changeNote")}
                 tone={dailyChange == null ? undefined : dailyChange >= 0 ? "positive" : "danger"}
                 icon={<Clock3 className="h-4 w-4" />}
@@ -378,7 +527,7 @@ export function Portfolio() {
               <Metric
                 label={t("portfolio.metrics.coverage")}
                 value={percentage(coverage)}
-                note={t("portfolio.metrics.coverageNote", { priced: money(snapshot.valuation?.priced_usd), cash: money(snapshot.valuation?.cash_usd) })}
+                note={t("portfolio.metrics.coverageNote", { priced: displayMoney(snapshot.valuation?.priced_usd), cash: displayMoney(partialValue ? null : snapshot.valuation?.cash_usd) })}
                 icon={<Database className="h-4 w-4" />}
               />
               <Metric
@@ -390,26 +539,34 @@ export function Portfolio() {
               />
             </section>
 
+            <AccountComparison key={snapshot.snapshot_id + "-accounts"} snapshotId={snapshot.snapshot_id} />
+            <PortfolioChanges currency={displayCurrency} key={snapshot.snapshot_id} snapshot={snapshot} history={history} />
+            <JournalAttribution currencies={displayCurrencies} />
+
             <section className="grid gap-4 xl:grid-cols-2">
-              <AllocationPie title={t("portfolio.allocation.byAccount")} data={brokerAllocation} centerLabel={money(totalDisplay, displayCurrency)} onSelect={(id) => setSourceFilter(id)} />
-              <AllocationPie title={t("portfolio.allocation.byHolding")} data={holdingAllocation} centerLabel={t("portfolio.allocation.center")} />
+              <AllocationPie currency={displayCurrency} fx={snapshot.fx} title={t("portfolio.allocation.byAccount")} data={brokerAllocation} centerLabel={money(totalDisplay, displayCurrency)} onSelect={(id) => setSourceFilter(id)} />
+              <AllocationPie currency={displayCurrency} fx={snapshot.fx} title={t("portfolio.allocation.byHolding")} data={holdingAllocation} centerLabel={t("portfolio.allocation.center")}
+                note={partialHoldings.length ? t("portfolio.allocation.partialHoldings", {
+                  symbols: partialHoldings.map(id => `\u2068${id}\u2069`).join(" · "),
+                }) : undefined} />
             </section>
 
             {snapshot.warnings.length ? (
               <section className="rounded-lg border border-warning/30 bg-warning/5 p-4 text-sm">
                 <div className="mb-2 font-medium text-warning">{t("portfolio.page.warningsTitle")}</div>
-                <div className="space-y-1.5">{snapshot.warnings.map((warning) => <div key={warning} className="flex gap-2"><AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-warning" /><span>{warning}</span></div>)}</div>
+                <div className="space-y-1.5">{snapshot.warnings.map((warning, index) => <div key={index} className="flex gap-2"><AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-warning" /><span><PortfolioNotice detail={snapshot.warning_details?.[index]} fallback={warning} /></span></div>)}</div>
               </section>
             ) : null}
 
             <section>
               <div className="mb-3 flex items-end justify-between gap-3">
                 <div><h2 className="font-semibold">{t("portfolio.accounts.title")}</h2><p className="mt-1 text-xs text-muted-foreground">{t("portfolio.accounts.hint")}</p></div>
+                {sourceFilter !== "all" && snapshot.accounts.some(a => a.source_id === sourceFilter && a.can_reconcile_shadow) && <a className="text-xs text-primary" href={`/paper-ledger?personal&snapshot=${encodeURIComponent(snapshot.snapshot_id)}&source=${encodeURIComponent(sourceFilter)}`}>{t("paper.track")}</a>}
                 {sourceFilter !== "all" ? <button className="text-xs text-primary" onClick={() => setSourceFilter("all")}>{t("portfolio.accounts.clearFilter")}</button> : null}
               </div>
               <div className="grid gap-3 lg:grid-cols-3">
                 {snapshot.accounts.map((account) => (
-                  <AccountCard key={account.source_id ?? account.broker} account={account} active={sourceFilter === (account.source_id ?? account.broker)} displayCurrency={displayCurrency} onClick={() => { const id = account.source_id ?? account.broker; setSourceFilter((current) => current === id ? "all" : id); }} onReconnect={account.reconnect_required && account.source_id ? () => void reconnectSource(account.source_id!) : undefined} onRetry={!account.reconnect_required ? () => void refresh() : undefined} busy={refreshing || reconnectingSource === (account.source_id ?? account.broker)} actionsDisabled={refreshing || reconnectingSource !== null} />
+                  <AccountCard key={account.source_id ?? account.broker} account={account} active={sourceFilter === (account.source_id ?? account.broker)} displayCurrency={displayCurrency} fx={snapshot.fx} onClick={() => { const id = account.source_id ?? account.broker; setSourceFilter((current) => current === id ? "all" : id); }} onReconnect={account.reconnect_required && account.source_id ? () => void reconnectSource(account.source_id!) : undefined} onManage={account.failure_kind === "configuration" ? () => setEditorOpen(true) : undefined} onRetry={!account.reconnect_required && account.failure_kind !== "configuration" ? () => void refresh() : undefined} busy={refreshing || reconnectingSource === (account.source_id ?? account.broker)} actionsDisabled={refreshing || reconnectingSource !== null} />
                 ))}
               </div>
             </section>
@@ -421,18 +578,23 @@ export function Portfolio() {
               </div>
               <div className="overflow-x-auto">
                 <table className="w-full min-w-[1050px] text-sm">
-                  <thead className="bg-muted/40 text-left text-xs text-muted-foreground"><tr><Th>{t("portfolio.holdings.colBroker")}</Th><Th>{t("portfolio.holdings.colSymbol")}</Th><Th>{t("portfolio.holdings.colType")}</Th><Th>{t("portfolio.holdings.colQuantity")}</Th><Th>{t("portfolio.holdings.colCostPrice")}</Th><Th>{t("portfolio.holdings.colValue")}</Th><Th>{t("portfolio.holdings.colWeight")}</Th><Th>{t("portfolio.holdings.colPnl")}</Th><Th>{t("portfolio.holdings.colData")}</Th></tr></thead>
+                  <thead className="bg-muted/40 text-left text-xs text-muted-foreground"><tr><Th>{t("portfolio.holdings.colBroker")}</Th><Th>{t("portfolio.holdings.colSymbol")}</Th><Th>{t("portfolio.holdings.colType")}</Th><Th>{t("portfolio.holdings.colQuantity")}</Th>{showExposure && <Th>{t("portfolio.holdings.contractExposure")}</Th>}<Th>{t("portfolio.holdings.colCostPrice")}</Th><Th>{t("portfolio.holdings.colValue")}</Th><Th>{t("portfolio.holdings.colWeight")}</Th><Th>{t("portfolio.holdings.colPnl")}</Th><Th>{t("portfolio.holdings.colData")}</Th></tr></thead>
                   <tbody className="divide-y">
-                    {positions.map((row) => {
+                    {positions.map((row, index) => {
+                      const contract = row.asset_type === "contract" && ["mt5", "etoro"].includes(row.broker);
                       const weight = snapshot.totals.usd > 0 ? row.market_value_usd / snapshot.totals.usd : 0;
-                      return <tr key={`${row.source_id ?? row.broker}-${row.symbol}`} className="hover:bg-muted/20"><Td><div className="font-medium">{row.source_label ?? row.broker.toUpperCase()}</div><div className="mt-1 text-xs"><BrokerBadge broker={row.broker} /></div></Td><Td><div className="font-medium">{row.symbol}</div><div className="max-w-52 truncate text-xs text-muted-foreground">{row.name}</div></Td><Td><span className="capitalize text-muted-foreground">{row.asset_type}</span></Td><Td>{quantity(row.quantity)}</Td><Td><div>{price(row.cost_price)}</div><div className="text-xs text-muted-foreground">{price(row.market_price)}</div></Td><Td><div className="font-medium">{row.priced ? money(row.market_value_usd) : "—"}</div><div className="text-xs text-muted-foreground">{row.priced ? money(row.market_value_cny, "CNY") : t("portfolio.holdings.unpriced")}</div></Td><Td>{row.priced ? percentage(weight) : "—"}</Td><Td><span className={row.unrealized_pnl_usd == null ? "text-muted-foreground" : row.unrealized_pnl_usd >= 0 ? "text-positive" : "text-danger"}>{row.unrealized_pnl_usd == null ? "—" : money(row.unrealized_pnl_usd)}</span></Td><Td><DataBadge priced={row.priced} /></Td></tr>;
+                      const valueMain = row.priced ? money(displayValue(row.market_value_usd, row.market_value_cny, displayCurrency, snapshot.fx), displayCurrency) : "—";
+                      const valueAlt = row.priced ? (displayCurrency === "USD" ? money(displayValue(row.market_value_usd, row.market_value_cny, "CNY", snapshot.fx), "CNY") : money(row.market_value_usd)) : contract ? null : t("portfolio.holdings.unpriced");
+                      const pnlDisplay = displayValue(row.unrealized_pnl_usd, undefined, displayCurrency, snapshot.fx);
+                      return <tr key={`${row.source_id ?? row.broker}-${row.portfolio_id ?? ""}-${row.market}-${row.currency}-${row.symbol}-${index}`} className="hover:bg-muted/20"><Td><div className="font-medium">{row.source_label ?? row.broker.toUpperCase()}</div><div className="mt-1 text-xs"><BrokerBadge broker={row.broker} /></div></Td><Td><div className="font-medium">{row.symbol} <span className="text-xs text-muted-foreground">{[row.market, row.currency].filter(Boolean).join(" · ")}</span></div><div className="max-w-52 truncate text-xs text-muted-foreground">{row.name}</div>{row.portfolio_id && <div className="text-xs text-muted-foreground">{row.portfolio_name} · {row.portfolio_id}</div>}{row.source_mtime && <div className="text-xs text-muted-foreground">{t("portfolio.imports.mtime", { time: dateTime(row.source_mtime) })}</div>}</Td><Td><span className="capitalize text-muted-foreground">{contract ? t("portfolio.holdings.marginContract") : row.asset_type === "fund" ? t("desk.modes.fund") : row.asset_type}</span></Td><Td>{quantity(row.quantity)}</Td>{showExposure && <Td><bdi className="whitespace-nowrap tabular-nums">{row.asset_type === "contract" ? money(row.contract_exposure_usd) : "—"}</bdi></Td>}<Td><div>{price(row.cost_price)}</div><div className="text-xs text-muted-foreground">{price(row.market_price)}</div>{row.price_as_of && <div className="text-xs text-muted-foreground">{t(row.asset_type === "fund" ? "portfolio.navAsOf" : "portfolio.quoteAsOf", { time: dateTime(row.price_as_of) })}</div>}{row.price_error && !(contract && row.price_error === "Margin contract. See account equity and gross exposure.") && <div className="max-w-52 text-xs text-danger">{row.price_error}</div>}</Td><Td><div className="font-medium">{valueMain}</div><div className="text-xs text-muted-foreground">{valueAlt}</div></Td><Td>{row.priced ? percentage(weight) : "—"}</Td><Td><span className={pnlDisplay == null ? "text-muted-foreground" : pnlDisplay >= 0 ? "text-positive" : "text-danger"}>{pnlDisplay == null ? "—" : money(pnlDisplay, displayCurrency)}</span></Td><Td>{contract && row.contract_exposure_usd != null ? <span className="text-xs text-muted-foreground">{t("portfolio.holdings.exposureOnly")}</span> : <DataBadge priced={row.priced} />}</Td></tr>;
                     })}
                   </tbody>
                 </table>
               </div>
             </section>
 
-            <HistoryChart history={history} />
+            <RebalanceProposal key={snapshot.snapshot_id + displayCurrency} snapshot={snapshot} />
+            <HistoryChart history={history} currency={displayCurrency} />
 
             <section className="rounded-xl border bg-card p-5">
               <div className="mb-4 flex items-center gap-2"><KeyRound className="h-4 w-4 text-muted-foreground" /><h2 className="font-semibold">{t("portfolio.credentials.title")}</h2></div>
@@ -441,18 +603,20 @@ export function Portfolio() {
           </>
         ) : null}
       </div>
-      <PortfolioSourceEditor open={editorOpen} settings={portfolioSettings} catalog={sourceCatalog} saving={savingSettings} onClose={() => setEditorOpen(false)} onSave={savePortfolioSettings} onConnectionsChanged={reloadConnections} />
+      {missingSettings ? (
+        <ConnectionCenter open={editorOpen} onClose={() => setEditorOpen(false)} onChanged={reloadConnections} />
+      ) : <PortfolioSourceEditor hasRate={(currency) => !!snapshot && displayValue(1, null, currency, snapshot.fx) != null} displayCurrencies={displayCurrencies} open={editorOpen} settings={portfolioSettings} catalog={sourceCatalog} saving={savingSettings} onClose={() => setEditorOpen(false)} onSave={savePortfolioSettings} onConnectionsChanged={reloadConnections} />}
     </div>
   );
 }
 
 /** Headline figure tile; `warningNote` is the amber caveat under the value. */
-function Metric({ label, value, note, warningNote, icon, tone }: { label: string; value: string; note?: string; warningNote?: string; icon: ReactNode; tone?: "positive" | "danger" | "warning" }) {
+function Metric({ label, value, note, warningNote, icon, tone }: { label: ReactNode; value: string; note?: string; warningNote?: string; icon: ReactNode; tone?: "positive" | "danger" | "warning" }) {
   const toneClass = tone === "positive" ? "text-positive" : tone === "danger" ? "text-danger" : tone === "warning" ? "text-warning" : "";
   return <div className="rounded-xl border bg-card p-5">
     <div className="flex items-center justify-between text-xs text-muted-foreground"><span>{label}</span>{icon}</div>
     <div className={`mt-3 text-2xl font-semibold tracking-tight ${toneClass}`}>{value}</div>
-    {note ? <div className="mt-1 truncate text-xs text-muted-foreground" title={note}>{note}</div> : null}
+    {note ? <div className="mt-1 break-words text-xs text-muted-foreground" title={note}>{note}</div> : null}
     {warningNote ? <div className="mt-1 flex items-start gap-1.5 text-xs text-warning"><AlertTriangle className="mt-0.5 h-3 w-3 shrink-0" /><span>{warningNote}</span></div> : null}
   </div>;
 }
@@ -508,30 +672,76 @@ function RefreshProgress({ state, settings }: { state: PortfolioRefreshState; se
  * it renders the failure, the error text and the last successful read time
  * instead of a value, so nothing on the card suggests it is part of the total.
  */
-function AccountCard({ account, active, displayCurrency, onClick, onReconnect, onRetry, busy, actionsDisabled }: { account: PortfolioAccount; active: boolean; displayCurrency: "USD" | "CNY"; onClick: () => void; onReconnect?: () => void; onRetry?: () => void; busy: boolean; actionsDisabled: boolean }) {
+function AccountCard({ account, active, displayCurrency, fx, onClick, onReconnect, onManage, onRetry, busy, actionsDisabled }: { account: PortfolioAccount; active: boolean; displayCurrency: string; fx: PortfolioSnapshot["fx"]; onClick: () => void; onReconnect?: () => void; onManage?: () => void; onRetry?: () => void; busy: boolean; actionsDisabled: boolean }) {
   const { t } = useTranslation();
   const failed = account.status === "error";
+  const sourceLabel = useSourceLabel();
+  const accountDisplay = displayValue(account.total_usd, account.total_cny, displayCurrency, fx);
+  const accountError = new Map([
+    ["binance_restricted_location", t("portfolio.accounts.binanceRestrictedLocation")],
+    ["IbkrAccountOverlap", t("portfolio.accounts.ibkrOverlap")],
+    ["DuplicateBrokerAccount", t("portfolio.accounts.duplicateAccount")],
+    ["RobinhoodAccountMismatch", t("portfolio.accounts.accountMismatch")],
+  ]).get(account.error_code ?? "") ?? account.error;
   return <div role="button" tabIndex={0} onClick={onClick} onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") onClick(); }} className={`cursor-pointer rounded-xl border bg-card p-5 transition ${active ? "border-primary ring-1 ring-primary/20" : "hover:border-primary/40"}`}>
     <div className="flex items-center justify-between gap-3">
-      <div><div className="font-medium">{account.label ?? account.broker.toUpperCase()}</div><div className="mt-1 flex flex-wrap items-center gap-2 text-xs"><BrokerBadge broker={account.broker} /><PortfolioCompatibilityBadge compatibility={account.portfolio_compatibility} /></div></div>
-      {failed ? <WifiOff className="h-4 w-4 text-danger" /> : <CheckCircle2 className="h-4 w-4 text-positive" />}
+      <div><div className="font-medium">{account.label ?? account.broker.toUpperCase()}</div><div className="mt-1 flex flex-wrap items-center gap-2 text-xs"><BrokerBadge broker={account.broker} /><span className="text-muted-foreground">{sourceLabel(account)}</span><PortfolioCompatibilityBadge compatibility={account.portfolio_compatibility} /></div></div>
+      {onManage ? <AlertTriangle className="h-4 w-4 text-warning" /> : failed ? <WifiOff className="h-4 w-4 text-danger" /> : <CheckCircle2 className="h-4 w-4 text-positive" />}
     </div>
     {failed ? (
       <>
-        <p className="mt-4 text-sm text-danger">{t("portfolio.accounts.failed")}</p>
+        <p className={onManage ? "mt-4 text-sm text-warning" : "mt-4 text-sm text-danger"}>
+          {onManage ? t("portfolio.accounts.overlapExcluded") : t("portfolio.accounts.failed")}
+        </p>
         <p className="mt-2 text-xs text-muted-foreground">{account.last_success_at ? t("portfolio.accounts.lastSuccess", { time: dateTime(account.last_success_at) }) : t("portfolio.accounts.noSuccess")}</p>
       </>
     ) : (
       <>
-        <div className="mt-4 text-2xl font-semibold">{displayCurrency === "CNY" ? money(account.total_cny, "CNY") : money(account.total_usd)}</div>
-        <div className="mt-1 text-xs text-muted-foreground">{displayCurrency === "CNY" ? money(account.total_usd) : money(account.total_cny, "CNY")} · {t("portfolio.accounts.positions", { count: account.position_count ?? 0 })}</div>
-        <div className="mt-4 flex items-center justify-between border-t pt-3 text-xs"><span className="text-positive">{t("portfolio.accounts.fresh")}</span><span className="text-muted-foreground">{dateTime(account.last_success_at)}</span></div>
+        <div className="mt-4 text-2xl font-semibold">{money(accountDisplay, displayCurrency)}</div>
+        <div className="mt-1 text-xs text-muted-foreground">{displayCurrency === "USD" ? money(displayValue(account.total_usd, account.total_cny, "CNY", fx), "CNY") : money(account.total_usd)} · {t("portfolio.accounts.positions", { count: account.position_count ?? 0 })}</div>
+        <AccountBalanceDetails balances={account.balance_details} />
+        <div className="mt-4 flex items-center justify-between border-t pt-3 text-xs"><span className="text-positive">{account.source_kind === "extraetf" ? t("portfolio.imports.source") : t("portfolio.accounts.fresh")}</span><span className="text-muted-foreground">{dateTime(account.import_metadata?.source_mtime ?? account.last_success_at)}</span></div>
       </>
     )}
-    {failed && account.error ? <p className="mt-3 line-clamp-2 text-xs text-muted-foreground" title={account.error}>{account.error}</p> : null}
+    {failed && accountError ? <p className="mt-3 line-clamp-2 text-xs text-muted-foreground" title={accountError}>{accountError}</p> : null}
     {failed && onReconnect ? <button onClick={(event) => { event.stopPropagation(); onReconnect(); }} disabled={actionsDisabled} className="mt-3 inline-flex items-center gap-1.5 rounded-md border px-3 py-1.5 text-xs disabled:opacity-50">{busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RefreshCw className="h-3.5 w-3.5" />}{t("portfolio.accounts.reconnect")}</button> : null}
+    {failed && onManage ? <button onClick={(event) => { event.stopPropagation(); onManage(); }} disabled={actionsDisabled} className="mt-3 inline-flex items-center gap-1.5 rounded-md border px-3 py-1.5 text-xs disabled:opacity-50"><Settings2 className="h-3.5 w-3.5" />{t("portfolio.page.manageAccounts")}</button> : null}
     {failed && onRetry ? <button onClick={(event) => { event.stopPropagation(); onRetry(); }} disabled={actionsDisabled} className="mt-3 inline-flex items-center gap-1.5 rounded-md border px-3 py-1.5 text-xs disabled:opacity-50">{busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RefreshCw className="h-3.5 w-3.5" />}{t("portfolio.accounts.retryRead")}</button> : null}
   </div>;
+}
+
+function AccountBalanceDetails({ balances }: { balances: PortfolioAccount["balance_details"] }) {
+  const { t } = useTranslation();
+  const visible = balances?.filter((balance) => balance.cash_infos.length || balance.max_finance_amount != null || balance.remaining_finance_amount != null);
+  if (!visible?.length) return null;
+  const amount = (value: number | null, currency: string | null) => value == null ? "—" : currency ? money(value, currency) : value.toLocaleString();
+  return <details className="mt-4 border-t pt-3 text-xs" onClick={(event) => event.stopPropagation()} onKeyDown={(event) => event.stopPropagation()}>
+    <summary className="cursor-pointer font-medium">{t("portfolio.accounts.cashDetails")}</summary>
+    {visible.map((balance, index) => <div key={index} className="mt-3 space-y-3">
+      <div className="text-muted-foreground">{t("portfolio.accounts.reportingCurrency")}: {balance.currency ?? "—"}</div>
+      {(balance.max_finance_amount != null || balance.remaining_finance_amount != null) && <dl className="grid grid-cols-2 gap-2">
+        <div><dt className="text-muted-foreground">{t("portfolio.accounts.financingLimit")}</dt><dd>{amount(balance.max_finance_amount, balance.currency)}</dd></div>
+        <div><dt className="text-muted-foreground">{t("portfolio.accounts.financingRemaining")}</dt><dd>{amount(balance.remaining_finance_amount, balance.currency)}</dd></div>
+      </dl>}
+      {balance.cash_infos.map((cash, cashIndex) => <div key={cashIndex} className="rounded-lg bg-muted/50 p-3">
+        <div className="mb-2 font-medium">{cash.currency ?? "—"}</div>
+        <dl className="grid grid-cols-2 gap-2">
+          {("balance" in cash ? [
+            ["portfolio.allocation.cash", cash.balance],
+            ["portfolio.accounts.cashWithdrawable", cash.withdraw_cash],
+          ] as const : [
+            ["portfolio.accounts.cashAvailable", cash.available_cash],
+            ["portfolio.accounts.cashWithdrawable", cash.withdraw_cash],
+            ["portfolio.accounts.cashFrozen", cash.frozen_cash],
+            ["portfolio.accounts.cashSettling", cash.settling_cash],
+          ] as const).map(([key, value]) => <div key={key}>
+            <dt className="text-muted-foreground">{t(key)}</dt>
+            <dd className={value != null && value < 0 ? "text-danger" : ""}>{amount(value, cash.currency)}</dd>
+          </div>)}
+        </dl>
+      </div>)}
+    </div>)}
+  </details>;
 }
 
 function BrokerBadge({ broker }: { broker: string }) {
@@ -545,9 +755,35 @@ function DataBadge({ priced }: { priced: boolean }) {
   return <span className="rounded-full bg-positive/10 px-2 py-1 text-xs text-positive">{t("portfolio.holdings.priced")}</span>;
 }
 
+function PortfolioNotice({ detail, fallback }: {
+  detail?: NonNullable<PortfolioSnapshot["warning_details"]>[number]; fallback: string;
+}) {
+  const { t } = useTranslation();
+  if (!detail || detail.message !== fallback) return fallback;
+  const items = detail.items?.join(", ");
+  switch (detail.code) {
+    case "import": return <>{t("portfolio.imports.hint")} {t("portfolio.imports.mtime", { time: dateTime(detail.modified) })} · {t("portfolio.imports.expires", { time: dateTime(detail.expires) })}</>;
+    case "overlap": return t("portfolio.imports.overlap");
+    case "cachedFx": return t("portfolio.notices.cachedFx");
+    case "LongbridgePossibleOverlap": return t("portfolio.accounts.longbridgeOverlap");
+    case "IbkrAccountOverlap": return <><bdi>{items}</bdi> · {t("portfolio.accounts.ibkrOverlap")}</>;
+    case "DuplicateBrokerAccount": return <><bdi>{items}</bdi> · {t("portfolio.accounts.duplicateAccount")}</>;
+    case "RobinhoodAccountMismatch": return <><bdi>{items}</bdi> · {t("portfolio.accounts.accountMismatch")}</>;
+    case "failed": return <>{t("portfolio.accounts.failed")} · <bdi>{items}</bdi></>;
+    case "unpriced": return <>{t("portfolio.holdings.unpriced")} · <bdi>{items}</bdi></>;
+    case "excluded": return <>{t("portfolio.notices.excluded")} · <bdi>{items}</bdi></>;
+    case "experimental": return <>{t("portfolio.notices.experimental")} · <bdi>{items}</bdi></>;
+    case "usdtReference": return <>{t("portfolio.notices.usdtReference")} <bdi>{detail.rate}</bdi> · {dateTime(detail.observed)}</>;
+    default: return fallback;
+  }
+}
+
 function CredentialCard({ account }: { account: PortfolioAccount }) {
   const { t } = useTranslation();
   const auth = account.auth;
+  const notice = auth?.readonly && (account.broker === "kis" || account.broker === "upbit" || account.broker === "toss")
+    ? t(`portfolio.notices.${account.broker}`) : null;
+  if (account.source_kind === "extraetf") return <div className="rounded-lg border p-4"><div className="font-medium">{account.label}</div><p className="mt-2 text-sm">{t("portfolio.imports.hint")}</p>{account.import_metadata && <><p className="mt-2 text-xs">{t("portfolio.imports.mtime", { time: dateTime(account.import_metadata.source_mtime) })}</p><p className="text-xs">{t("portfolio.imports.expires", { time: dateTime(account.import_metadata.expires_at) })}</p></>}</div>;
   const renewal = auth?.renewal === "automatic"
     ? t("portfolio.credentials.renewalAutomatic")
     : auth?.renewal === "session"
@@ -558,23 +794,42 @@ function CredentialCard({ account }: { account: PortfolioAccount }) {
       <div><span className="font-medium">{account.label ?? account.broker.toUpperCase()}</span><div className="mt-1 text-xs text-muted-foreground">{account.broker.toUpperCase()}</div></div>
       <span className={`shrink-0 rounded-full px-2 py-1 text-xs ${auth?.readonly ? "bg-positive/10 text-positive" : "bg-warning/10 text-warning"}`}>{auth?.readonly ? t("portfolio.credentials.readOnlyProfile") : t("portfolio.credentials.writableProfile")}</span>
     </div>
-    <div className="mt-3 text-sm">{auth?.method ?? "—"} · {renewal}</div>
-    <p className="mt-1 text-xs text-muted-foreground">{auth?.detail ?? "—"}</p>
+    <div className="mt-3 text-sm">{notice ? t("settings.apiKey") : auth?.method ?? "—"} · {renewal}</div>
+    <p className="mt-1 text-xs text-muted-foreground">{notice ?? auth?.detail ?? "—"}</p>
   </div>;
 }
 
 type AllocationDatum = { id?: string; name: string; value: number; connector?: string };
 
-function AllocationPie({ title, data, centerLabel, onSelect }: { title: string; data: AllocationDatum[]; centerLabel: string; onSelect?: (id: string) => void }) {
+function AllocationPie({ title, data, centerLabel, onSelect, currency, fx, note }: { note?: string; currency: string; fx: PortfolioSnapshot["fx"]; title: string; data: AllocationDatum[]; centerLabel: string; onSelect?: (id: string) => void }) {
   const ref = useRef<HTMLDivElement>(null);
   const { i18n: instance } = useTranslation();
   const dark = useThemeDark();
   useEffect(() => {
     if (!ref.current || ref.current.clientWidth === 0) return;
     const theme = getChartTheme();
-    const chart = echarts.init(ref.current);
+    const element = ref.current;
+    const needsCompactLegend = () => element.clientWidth < 460;
+    let compact = needsCompactLegend();
+    const total = data.reduce((sum, item) => sum + item.value, 0);
+    const shares = new Map(data.map(item => [item.name, percentage(total ? item.value / total : null)]));
+    const legendLayout = () => ({
+      orient: compact ? "vertical" : "horizontal",
+      height: compact ? 54 : 24,
+      itemWidth: 12,
+      itemHeight: 10,
+      formatter: (name: string) => compact && shares.has(name) ? `${name}  ${shares.get(name)}` : name,
+    });
+    const mounted = mountChart(element, false, () => {
+      const next = needsCompactLegend();
+      if (next !== compact) {
+        compact = next;
+        mounted.chart.setOption({ legend: legendLayout(), series: [{ label: { show: !compact }, labelLine: { show: !compact } }] });
+      }
+    });
+    const chart = mounted.chart;
     const brokerPalette = data.map((item) => BROKER_COLORS[(item.connector ?? item.name).toUpperCase()]).filter(Boolean);
-    const palette = brokerPalette.length === data.length ? brokerPalette : HOLDING_COLORS;
+    const palette = new Set(brokerPalette).size === data.length ? brokerPalette : HOLDING_COLORS;
     chart.setOption({
       backgroundColor: "transparent",
       color: palette,
@@ -583,29 +838,42 @@ function AllocationPie({ title, data, centerLabel, onSelect }: { title: string; 
         backgroundColor: theme.tooltipBg,
         borderColor: theme.tooltipBorder,
         textStyle: { color: theme.tooltipText },
-        formatter: (params: { name: string; value: number; percent: number }) => `${params.name}<br/>${money(params.value)} · ${slicePercentage(params.percent)}`,
+        formatter: (params: { name: string; value: number; percent: number }) => `${escapeHtml(params.name)}<br/>${money(displayValue(params.value, null, currency, fx), currency)} · ${slicePercentage(params.percent)}`,
       },
-      legend: { type: "scroll", bottom: 0, left: "center", textStyle: { color: theme.textColor }, pageTextStyle: { color: theme.textColor } },
-      series: [{ type: "pie", radius: ["46%", "70%"], center: ["50%", "43%"], avoidLabelOverlap: true, padAngle: 2, itemStyle: { borderRadius: 5 }, label: { show: true, color: theme.textColor, formatter: (params: { name: string; percent: number }) => params.percent >= 2 ? `${params.name}\n${slicePercentage(params.percent)}` : "", fontSize: 12 }, labelLine: { length: 10, length2: 7, lineStyle: { color: theme.gridColor } }, labelLayout: { hideOverlap: true }, data }],
+      legend: { type: "scroll", ...legendLayout(), bottom: 0, left: "center", textStyle: { color: theme.textColor }, pageTextStyle: { color: theme.textColor } },
+      series: [{ type: "pie", radius: ["46%", "70%"], center: ["50%", "43%"], avoidLabelOverlap: true, padAngle: 2, itemStyle: { borderRadius: 5 }, label: { show: !compact, color: theme.textColor, formatter: (params: { name: string; percent: number }) => params.percent >= 2 ? `${params.name}\n${slicePercentage(params.percent)}` : "", fontSize: 12 }, labelLine: { show: !compact, length: 10, length2: 7, lineStyle: { color: theme.gridColor } }, labelLayout: { hideOverlap: true }, data }],
       graphic: [{ type: "text", left: "center", top: "39%", style: { text: centerLabel, textAlign: "center", fill: theme.textColor, fontSize: 12, fontWeight: 600 } }],
     });
-    const resize = () => chart.resize();
     const select = (params: { dataIndex?: number }) => { const item = params.dataIndex == null ? undefined : data[params.dataIndex]; if (item && onSelect) onSelect(item.id ?? item.name); };
     chart.on("click", select);
-    window.addEventListener("resize", resize);
-    return () => { window.removeEventListener("resize", resize); chart.off("click", select); chart.dispose(); };
-  }, [data, centerLabel, onSelect, dark, instance.language]);
-  return <div className="rounded-xl border bg-card p-5"><h2 className="font-semibold">{title}</h2><div ref={ref} className="h-80 w-full" /></div>;
+    return () => { chart.off("click", select); mounted.dispose(); };
+  }, [data, centerLabel, onSelect, currency, fx, dark, instance.language]);
+  return <div className="min-w-0 rounded-xl border bg-card p-5">
+    <h2 className="font-semibold">{title}</h2>
+    <div ref={ref} className="h-80 w-full" />
+    {note && <p className="mt-2 flex items-start gap-2 border-t pt-3 text-sm text-muted-foreground">
+      <AlertTriangle aria-hidden className="mt-0.5 size-4 shrink-0 text-warning" />
+      <span className="break-words">{note}</span>
+    </p>}
+  </div>;
 }
 
-function HistoryChart({ history }: { history: PortfolioHistoryPoint[] }) {
+function historyValue(row: PortfolioHistoryPoint, currency: string) {
+  if (row.fx_stale) return null;
+  const value = currency === "USD" ? row.total_usd : currency === "CNY" ? row.total_cny
+    : row.converted_totals?.[currency] ?? (currency === "HKD" ? row.total_hkd : currency === "EUR" ? row.total_eur : null);
+  return value == null || !Number.isFinite(Number(value)) ? null : Number(value);
+}
+
+function HistoryChart({ history, currency = "USD" }: { history: PortfolioHistoryPoint[]; currency?: string }) {
   const ref = useRef<HTMLDivElement>(null);
   const { t, i18n: instance } = useTranslation();
   const dark = useThemeDark();
   useEffect(() => {
     if (!ref.current || ref.current.clientWidth === 0) return;
     const theme = getChartTheme();
-    const chart = echarts.init(ref.current);
+    const mounted = mountChart(ref.current);
+    const chart = mounted.chart;
     const rows = history.slice(-180);
     chart.setOption({
       backgroundColor: "transparent",
@@ -615,21 +883,25 @@ function HistoryChart({ history }: { history: PortfolioHistoryPoint[] }) {
         backgroundColor: theme.tooltipBg,
         borderColor: theme.tooltipBorder,
         textStyle: { color: theme.tooltipText },
-        formatter: (items: Array<{ dataIndex: number; value: number }>) => { const item = items[0]; const row = rows[item.dataIndex]; return `${dateTime(row?.created_at)}<br/>${money(Number(item?.value))}`; },
+        formatter: (items: Array<{ dataIndex: number }>) => {
+          const row = rows[items[0]?.dataIndex];
+          if (!row) return "";
+          const value = historyValue(row, currency);
+          return `${dateTime(row.created_at)}<br/>${money(value, currency)}`;
+        },
       },
       xAxis: { type: "category", boundaryGap: false, data: rows.map((row) => new Date(row.created_at).toLocaleString(uiLocale(), { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" })), axisLabel: { color: theme.textColor, hideOverlap: true }, axisLine: { lineStyle: { color: theme.gridColor } } },
-      yAxis: { type: "value", scale: true, axisLabel: { color: theme.textColor, formatter: compactUsd }, splitLine: { lineStyle: { color: theme.gridColor, opacity: 0.45 } } },
-      series: [{ type: "line", data: rows.map((row) => Number(row.total_usd)), smooth: true, symbol: rows.length < 30 ? "circle" : "none", lineStyle: { width: 2, color: "#4f6edb" }, itemStyle: { color: "#4f6edb" }, areaStyle: { color: "rgba(79,110,219,0.10)" } }],
+      yAxis: { type: "value", scale: true, axisLabel: { color: theme.textColor, formatter: (v: number) => compactMoney(v, currency) }, splitLine: { lineStyle: { color: theme.gridColor, opacity: 0.45 } } },
+      series: [{ type: "line", data: rows.map(row => historyValue(row, currency)), connectNulls: false, smooth: false, symbol: rows.length < 30 || rows.some(row => historyValue(row, currency) == null) ? "circle" : "none", lineStyle: { width: 2, color: "#4f6edb" }, itemStyle: { color: "#4f6edb" }, areaStyle: { color: "rgba(79,110,219,0.10)" } }],
     });
-    const resize = () => chart.resize();
-    window.addEventListener("resize", resize);
-    return () => { window.removeEventListener("resize", resize); chart.dispose(); };
-  }, [history, dark, instance.language]);
+    return () => mounted.dispose();
+  }, [history, dark, instance.language, currency]);
   return <section className="rounded-xl border bg-card p-5">
     <div className="flex items-start justify-between gap-3">
       <div><h2 className="font-semibold">{t("portfolio.history.title")}</h2><p className="mt-1 text-xs text-muted-foreground">{t("portfolio.history.hint")}</p></div>
       <span className="rounded-full bg-positive/10 px-2 py-1 text-xs text-positive">{t("portfolio.history.count", { count: history.length })}</span>
     </div>
+    {history.some(row => row.fx_stale) && <p className="mt-2 text-xs text-muted-foreground">{t("portfolio.history.fxGap")}</p>}
     {history.length ? <div ref={ref} className="mt-4 h-64 w-full" /> : <div className="flex h-44 items-center justify-center text-sm text-muted-foreground">{t("portfolio.history.empty")}</div>}
   </section>;
 }

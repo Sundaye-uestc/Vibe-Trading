@@ -2,6 +2,12 @@ import { Suspense, lazy, type ComponentType } from "react";
 import { createBrowserRouter } from "react-router";
 import { Layout } from "@/components/layout/Layout";
 
+const Desk = lazy(() => import("@/pages/Desk").then(m => ({ default: m.Desk })));
+const DeskEdit = lazy(() => import("@/pages/DeskEdit").then(m => ({ default: m.DeskEdit })));
+const DeskRun = lazy(() => import("@/pages/DeskRun").then(m => ({ default: m.DeskRun })));
+const Projects = lazy(() => import("@/pages/Projects").then(m => ({ default: m.Projects })));
+const ResearchLab = lazy(() => import("@/pages/ResearchLab").then(m => ({ default: m.ResearchLab })));
+const PaperLedger = lazy(() => import("@/pages/PaperLedger").then(m => ({ default: m.PaperLedger })));
 const Home = lazy(() => import("@/pages/Home").then((m) => ({ default: m.Home })));
 const Agent = lazy(() => import("@/pages/Agent").then((m) => ({ default: m.Agent })));
 const RunDetail = lazy(() =>
@@ -11,7 +17,7 @@ const Compare = lazy(() =>
   import("@/pages/Compare").then((m) => ({ default: m.Compare })),
 );
 const Settings = lazy(() =>
-  import("@/pages/Settings").then((m) => ({ default: m.Settings })),
+  import("@/pages/Settings").then((m) => ({ default: m.SettingsRoute })),
 );
 const Runtime = lazy(() =>
   import("@/pages/Runtime").then((m) => ({ default: m.Runtime })),
@@ -65,6 +71,13 @@ export const router = createBrowserRouter([
       { path: "/about", element: wrap(Home) },
       { path: "/agent", element: wrap(Agent) },
       { path: "/runtime", element: wrap(Runtime) },
+      { path: "/desk", element: wrap(Desk) },
+      { path: "/desk/edit", element: wrap(DeskEdit) },
+      { path: "/desk/runs/:runId", element: wrap(DeskRun) },
+      { path: "/projects", element: wrap(Projects) },
+      { path: "/projects/:projectId", element: wrap(Projects) },
+      { path: "/research-lab", element: wrap(ResearchLab) },
+      { path: "/paper-ledger", element: wrap(PaperLedger) },
       { path: "/scheduled", element: wrap(Scheduled) },
       { path: "/reports", element: wrap(Reports) },
       { path: "/portfolio", element: wrap(Portfolio) },

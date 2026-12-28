@@ -1,3 +1,4 @@
+import { formatBarTime, useBarTimeMode } from "@/lib/barTime";
 import { useEffect, useRef, useState, useMemo, useCallback } from "react";
 import i18n from "@/i18n";
 import { cn } from "@/lib/utils";
@@ -35,6 +36,7 @@ interface Props {
 }
 
 export function CandlestickChart({ data, markers, indicators, height = 500 }: Props) {
+  const timeMode = useBarTimeMode();
   const containerRef = useRef<HTMLDivElement>(null);
   const chartRef = useRef<ReturnType<typeof echarts.init> | null>(null);
   const [sub, setSub] = useState<Sub>("vol");
@@ -116,6 +118,7 @@ export function CandlestickChart({ data, markers, indicators, height = 500 }: Pr
     if (!chart || data.length === 0) return;
 
     const t = getChartTheme();
+    const barLabel = (value: string) => formatBarTime(String(value), timeMode);
     const { dates, closes, opens, candle } = baseData;
 
     // Overlay series
@@ -221,7 +224,7 @@ export function CandlestickChart({ data, markers, indicators, height = 500 }: Pr
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
         formatter: (params: any) => {
           if (!Array.isArray(params) || !params.length) return "";
-          let html = `<b>${params[0].axisValue}</b>`;
+          let html = `<b>${escapeHtml(barLabel(params[0].axisValue))}</b>`;
           for (const p of params) {
             if (p.seriesName === "K" && Array.isArray(p.value)) {
               const [open, close, low, high] = p.value;
@@ -233,7 +236,7 @@ export function CandlestickChart({ data, markers, indicators, height = 500 }: Pr
             } else if (p.seriesName === "Vol") {
               html += `<br/>Vol: ${abbreviateNum(Number(p.value))}`;
             } else if (p.value != null) {
-              html += `<br/>${p.marker} ${p.seriesName}: ${Number(p.value).toFixed(2)}`;
+              html += `<br/>${p.marker} ${escapeHtml(String(p.seriesName))}: ${Number(p.value).toFixed(2)}`;
             }
           }
           return html;
@@ -249,8 +252,8 @@ export function CandlestickChart({ data, markers, indicators, height = 500 }: Pr
         { left: 8, right: 8, top: "66%", height: "22%", containLabel: true },
       ],
       xAxis: [
-        { type: "category", data: dates, gridIndex: 0, axisLine: { lineStyle: { color: t.axisColor } }, axisLabel: { color: t.textColor, fontSize: 10 }, boundaryGap: true },
-        { type: "category", data: dates, gridIndex: 1, axisLine: { lineStyle: { color: t.axisColor } }, axisLabel: { show: false }, boundaryGap: true },
+        { type: "category", data: dates, gridIndex: 0, axisLine: { lineStyle: { color: t.axisColor } }, axisLabel: { color: t.textColor, fontSize: 10, formatter: barLabel }, axisPointer: { label: { formatter: (p: { value: string }) => barLabel(p.value) } }, boundaryGap: true },
+        { type: "category", data: dates, gridIndex: 1, axisLine: { lineStyle: { color: t.axisColor } }, axisLabel: { show: false }, axisPointer: { label: { formatter: (p: { value: string }) => barLabel(p.value) } }, boundaryGap: true },
       ],
       yAxis: [
         { scale: true, gridIndex: 0, splitLine: { lineStyle: { color: t.gridColor } }, axisLabel: { color: t.textColor, fontSize: 10 } },
@@ -258,7 +261,7 @@ export function CandlestickChart({ data, markers, indicators, height = 500 }: Pr
       ],
       dataZoom: [
         { type: "inside", xAxisIndex: [0, 1], start: defaultStart, end: 100 },
-        { type: "slider", xAxisIndex: [0, 1], bottom: 4, height: 20, labelFormatter: (val: string) => val },
+        { type: "slider", xAxisIndex: [0, 1], bottom: 4, height: 20, labelFormatter: (_value: number, label: string) => barLabel(label) },
       ],
       series: [
         {
@@ -271,7 +274,7 @@ export function CandlestickChart({ data, markers, indicators, height = 500 }: Pr
         ...subSeries,
       ],
     }, true);
-  }, [data, markers, baseData, indicatorCache, extraIndicators, sub, range, overlays, dark]);
+  }, [data, markers, baseData, indicatorCache, extraIndicators, sub, range, overlays, dark, timeMode]);
 
   if (data.length === 0) {
     return <div className="text-muted-foreground text-sm p-4">{i18n.t("charts.noPriceData")}</div>;

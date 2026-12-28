@@ -11,6 +11,7 @@ interface ConfirmDialogProps {
   tone?: "primary" | "destructive";
   onConfirm: () => void;
   onCancel: () => void;
+  initialFocus?: "confirm" | "cancel";
   /** Extra summary content rendered between the description and the action buttons. */
   children?: ReactNode;
 }
@@ -29,8 +30,10 @@ export function ConfirmDialog({
   tone = "primary",
   onConfirm,
   onCancel,
+  initialFocus = "confirm",
   children,
 }: ConfirmDialogProps) {
+  const cancelRef = useRef<HTMLButtonElement>(null);
   const confirmRef = useRef<HTMLButtonElement>(null);
   const dialogRef = useRef<HTMLDivElement>(null);
   const onCancelRef = useRef(onCancel);
@@ -44,7 +47,7 @@ export function ConfirmDialog({
     const app = document.getElementById("root");
     const wasInert = app?.inert ?? false;
     if (app) app.inert = true;
-    confirmRef.current?.focus();
+    (initialFocus === "cancel" ? cancelRef : confirmRef).current?.focus();
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         e.preventDefault();
@@ -80,7 +83,7 @@ export function ConfirmDialog({
       if (app) app.inert = wasInert;
       if (previouslyFocused?.isConnected) previouslyFocused.focus();
     };
-  }, [open]);
+  }, [open, initialFocus]);
 
   if (!open) return null;
 
@@ -105,6 +108,7 @@ export function ConfirmDialog({
         <div className="mt-4 flex justify-end gap-2">
           <button
             type="button"
+            ref={cancelRef}
             onClick={onCancel}
             className="rounded-lg border px-3 py-1.5 text-xs font-medium text-muted-foreground transition-colors hover:text-foreground"
           >

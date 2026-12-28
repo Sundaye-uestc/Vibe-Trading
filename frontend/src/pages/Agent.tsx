@@ -1,6 +1,10 @@
+import { DeskLeadCard } from "@/components/desk/DeskLeadCard";
+import { ProjectAttachControl } from "@/components/chat/ProjectAttachControl";
+import { ProjectAttachedLine, projectChangesFromThread } from "@/components/chat/ProjectAttachedLine";
+import type { DeskRunSummary } from "@/components/desk/types";
 import { useTranslation } from 'react-i18next';
 import { useEffect, useRef, useState, useMemo, useCallback } from "react";
-import { useSearchParams } from "react-router";
+import { useLocation, useSearchParams } from "react-router";
 import { ArrowDown } from "lucide-react";
 import { toast } from "sonner";
 import {
@@ -10,6 +14,9 @@ import {
   type StoredAgentMessage,
 } from "@/stores/agent";
 import { useSSE } from "@/hooks/useSSE";
+import { useSessionWork } from "@/hooks/useSessionWork";
+import { BackgroundTasks } from "@/components/chat/BackgroundTasks";
+import { QueuedInputs } from "@/components/chat/QueuedInputs";
 import { ApiError, AUTH_REQUIRED_MESSAGE, api, isAuthRequiredError, type GoalSnapshot, type MandateProposal, type MandateCommitted, type ScheduledResearchProposal, type LiveAction, type LiveHalted, type LLMSettings } from "@/lib/api";
 import {
   extractUploadedAttachments,
@@ -63,6 +70,9 @@ function groupMessages(msgs: StoredAgentMessage[]): MsgGroup[] {
   };
   for (const [msgIdx, m] of msgs.entries()) {
     if (["thinking", "tool_call", "tool_result"].includes(m.type)) {
+      // Legacy tool events share a row. A durable activity is already a
+      // complete turn, even if the next turn has no intervening user bubble.
+      if (m.meta?.activity || buf[0]?.meta?.activity) flush();
       if (bufStartIdx < 0) bufStartIdx = msgIdx;
       buf.push(m);
     } else {
@@ -215,6 +225,7 @@ function goalContinuePrompt(snapshot: GoalSnapshot): string {
 interface PendingChatSend {
   id: string;
   stopped: boolean;
+  optimisticId?: string;
   sending?: { sid: string; response: ReturnType<typeof api.sendMessage> };
 }
 
@@ -223,6 +234,14 @@ export function Agent() {
   const [searchParams, setSearchParams] = useSearchParams();
   const listRef = useRef<HTMLDivElement>(null);
   const composerRef = useRef<ComposerHandle>(null);
+  const paperLocation = useLocation();
+  const paperDraftKey = useRef<string | null>(null);
+  useEffect(() => {
+    const draft = paperLocation.state?.paperDraft;
+    if (typeof draft !== "string" || paperDraftKey.current === paperLocation.key) return;
+    paperDraftKey.current = paperLocation.key;
+    composerRef.current?.fill(draft);
+  }, [paperLocation]);
   const liveRuntimeRef = useRef<LiveRuntimePanelHandle>(null);
   const goalOpenRequestRef = useRef(0);
   const sseSessionRef = useRef<string | null>(null);
@@ -266,6 +285,8 @@ export function Agent() {
   // runtime/settings value; a string (incl. "") is sent with the next message.
   const [effortOverride, setEffortOverride] = useState<string | null>(null);
   const [compacting, setCompacting] = useState(false);
+  const [forking, setForking] = useState(false);
+  const backgroundAttemptRef = useRef<string | null>(null);
 
   const messages = useAgentStore(s => s.messages);
   const streamingText = useAgentStore(s => s.streamingText);
@@ -273,11 +294,33 @@ export function Agent() {
   const sessionId = useAgentStore(s => s.sessionId);
   const activity = useAgentStore(s => s.activity);
   const reasoningTail = useAgentStore(s => s.reasoningTail);
+  const [researchRevision, refreshResearch] = useState(0);
+  const [research, setResearch] = useState<{
+    sessionId: string;
+    runs: DeskRunSummary[];
+    changes: ReturnType<typeof projectChangesFromThread>;
+  }>();
+  useEffect(() => {
+    if (!sessionId) { setResearch(undefined); return; }
+    let active = true;
+    void Promise.all([
+      Promise.resolve().then(() => api.desk.runs(sessionId)).catch(() => []),
+      Promise.resolve().then(() => api.getSessionThread(sessionId, { limit: 1000 }))
+        .then(page => projectChangesFromThread(page.items)).catch(() => []),
+    ]).then(([runs, changes]) => {
+      if (active) setResearch({ sessionId, runs, changes });
+    });
+    return () => { active = false; };
+  }, [sessionId, researchRevision]);
   const swarmRuns = useAgentStore(s => s.swarmRuns);
   const sessionLoading = useAgentStore(s => s.sessionLoading);
   const previousStatusRef = useRef(status);
 
   const { connect, disconnect, onStatusChange } = useSSE();
+  const {
+    activities, inputs, unavailable, queueInput, removeInput,
+    refresh: refreshWork, refreshActivity,
+  } = useSessionWork(sessionId);
 
   const urlSessionId = searchParams.get("session");
   const visibleRuntimeIdentity = runtimeIdentity.sessionId === urlSessionId
@@ -387,12 +430,15 @@ export function Agent() {
       activity: finished,
       idPrefix: "live_",
     });
+    const ownsTeam = (msg: StoredAgentMessage) => msg.type === "swarm_status"
+      && msg.meta?.swarmAttemptId === finished.attemptId;
     useAgentStore.setState((state) => ({
       messages: [
         ...state.messages.filter(
-          (message) => message.meta?.activity?.attemptId !== finished.attemptId,
+          (message) => message.meta?.activity?.attemptId !== finished.attemptId && !ownsTeam(message),
         ),
         activityMessage,
+        ...state.messages.filter(ownsTeam),
       ],
       activity: null,
       toolCalls: [],
@@ -486,6 +532,7 @@ export function Agent() {
       act().setSseStatus(s);
       if (s === "connected") {
         const connectedSid = sseSessionRef.current;
+        refreshWork();
         window.clearTimeout(replayCheckTimerRef.current);
         replayCheckTimerRef.current = window.setTimeout(() => {
           const store = act();
@@ -503,7 +550,7 @@ export function Agent() {
       else if (s === "connected" && prevSseStatusRef.current === "reconnecting") toast.success(t('agent.connectionRestored'));
       prevSseStatusRef.current = s;
     });
-  }, [onStatusChange, t]);
+  }, [onStatusChange, refreshWork, t]);
 
   const doDisconnect = useCallback(() => {
     cancelPendingStreamFlush();
@@ -539,6 +586,7 @@ export function Agent() {
 
   const loadSessionMessages = useCallback(async (sid: string, gen: number) => {
     try {
+      const initial = new Set(act().messages.map(message => message.id));
       const msgs = await api.getSessionMessages(sid);
       if (genRef.current !== gen) return;
       const agentMsgs: StoredAgentMessage[] = [];
@@ -546,6 +594,10 @@ export function Agent() {
       for (const m of msgs) {
         const meta = m.metadata as Record<string, unknown> | undefined;
         const runId = meta?.run_id as string | undefined;
+        const replyMeta = m.role === "assistant" && !meta?.partial
+          && (meta?.status === "completed" || meta?.status == null)
+          ? { turnId: m.linked_attempt_id || m.message_id, background: meta?.origin === "background" }
+          : undefined;
         const metrics = meta?.metrics as Record<string, number> | undefined;
         const elapsedMs = typeof meta?.elapsed_ms === "number" ? meta.elapsed_ms : undefined;
         if (
@@ -627,11 +679,12 @@ export function Agent() {
           });
         } else if (runId) {
           // Show text answer first (if non-empty), then chart card
-          if (m.content && m.content !== "Strategy execution completed.") {
-            agentMsgs.push({ id: m.message_id + "_ans", type: "answer", content: m.content, elapsed_ms: elapsedMs, degraded: meta?.degraded === true, timestamp: assistantTs });
+          const hasText = m.content && m.content !== "Strategy execution completed.";
+          if (hasText) {
+            agentMsgs.push({ id: m.message_id + "_ans", type: "answer", content: m.content, meta: replyMeta, elapsed_ms: elapsedMs, degraded: meta?.degraded === true, timestamp: assistantTs });
           }
           if (metrics && Object.keys(metrics).length > 0) {
-            agentMsgs.push({ id: m.message_id, type: "run_complete", content: "", runId, metrics, timestamp: assistantTs + 1 });
+            agentMsgs.push({ id: m.message_id, type: "run_complete", content: "", meta: !hasText ? replyMeta : undefined, runId, metrics, timestamp: assistantTs + 1 });
           } else {
             // Fetch run data to check report-worthiness; show fallback card if fetch fails
             let fetchedMetrics: Record<string, number> | undefined;
@@ -654,6 +707,7 @@ export function Agent() {
                 id: m.message_id,
                 type: "run_complete",
                 content: "",
+                meta: !hasText ? replyMeta : undefined,
                 runId,
                 metrics: fetchedMetrics,
                 equityCurve: fetchedCurve,
@@ -662,7 +716,7 @@ export function Agent() {
             }
           }
         } else {
-          agentMsgs.push({ id: m.message_id, type: "answer", content: m.content, elapsed_ms: elapsedMs, degraded: meta?.degraded === true, timestamp: assistantTs });
+          agentMsgs.push({ id: m.message_id, type: "answer", content: m.content, meta: replyMeta, elapsed_ms: elapsedMs, degraded: meta?.degraded === true, timestamp: assistantTs });
         }
       }
       if (genRef.current !== gen) return;
@@ -681,6 +735,14 @@ export function Agent() {
         && msgs[msgs.length - 1].role === "assistant"
       ) {
         act().clearStreamingSession(sid);
+      }
+      // A delivery can land while an older history response is still loading.
+      // Reconcile by durable message ID so equal, intentional inputs survive.
+      const committed = new Set(agentMsgs.map(message => message.id));
+      for (const message of act().messages) {
+        if (message.type === "user" && !initial.has(message.id) && !committed.has(message.id)) {
+          agentMsgs.push(message);
+        }
       }
       act().loadHistory(agentMsgs);
       // The live activity is carried across a same-session re-mount so its
@@ -744,6 +806,36 @@ export function Agent() {
     }
     return false;
   }, [clearStreamingView, markBackgroundCompletion, refreshSessionMessages]);
+
+  const receiveUserMessage = useCallback((sid: string, id: string, content: string) => {
+    const store = act();
+    if (store.sessionId !== sid || !id || !content || store.messages.some(msg => msg.id === id)) return;
+    const display = toDisplayPrompt(content);
+    store.addMessage({ id, type: "user", content: display.content, meta: display.meta, timestamp: Date.now() });
+    scrollToBottom();
+  }, [scrollToBottom]);
+
+  // Reconcile missed starts and completions when the event ring rolled over.
+  // Require an observed running → idle transition: an initial empty snapshot
+  // can race a POST and cannot prove the new attempt has ended.
+  const observedRun = useRef<{ sid: string; attemptId: string } | null>(null);
+  useEffect(() => {
+    const store = act();
+    if (unavailable || !sessionId || store.sessionId !== sessionId) return;
+    const current = activities.find(item => item.session_id === sessionId);
+    const previous = observedRun.current;
+    if (!current?.running || !current.attempt_id) {
+      observedRun.current = null;
+      if (previous?.sid === sessionId && store.activity?.attemptId === previous.attemptId) {
+        void syncCompletedAttempt(sessionId, previous.attemptId);
+      }
+      return;
+    }
+    observedRun.current = { sid: sessionId, attemptId: current.attempt_id };
+    if (store.activity || store.messages.some(msg => msg.meta?.activity?.attemptId === current.attempt_id)) return;
+    store.startActivity(current.attempt_id, current.started_at ? current.started_at * 1000 : undefined);
+    store.setStatus("streaming");
+  }, [activities, sessionId, syncCompletedAttempt, unavailable]);
 
   const setupSSE = useCallback((sid: string) => {
     if (sseSessionRef.current === sid) return;
@@ -906,32 +998,39 @@ export function Agent() {
 
       compact: () => { touch(); },
 
+      "input.queued": () => { touch(); refreshWork(); },
+      "input.discarded": (d) => {
+        touch();
+        removeInput(sid, String(d.input_id || ""));
+      },
+      "input.delivered": (d) => {
+        touch();
+        removeInput(sid, String(d.input_id || ""));
+        receiveUserMessage(sid, String(d.message_id || ""), String(d.content || ""));
+      },
+      "background.changed": () => { touch(); void refreshActivity(); },
       "message.received": (d) => {
         touch();
-        if (String(d.role || "") !== "user") return;
-        const messageId = String(d.message_id || "");
-        const requestText = String(d.content || "");
-        if (!messageId || !requestText || act().messages.some((msg) => msg.id === messageId)) return;
-        const now = Date.now();
-        const optimisticDuplicate = act().messages.some((msg) => (
-          msg.type === "user" &&
-          msg.meta?.requestText === requestText &&
-          now - msg.timestamp < 10_000
-        ));
-        if (optimisticDuplicate) return;
-        const displayPrompt = toDisplayPrompt(requestText);
-        act().addMessage({
-          id: messageId,
-          type: "user",
-          content: displayPrompt.content,
-          meta: displayPrompt.meta,
-          timestamp: now,
-        });
-        scrollToBottom();
+        if (d.role !== "user" || act().sessionId !== sid) return;
+        const id = String(d.message_id || "");
+        const content = String(d.content || "");
+        const pending = pendingSendRef.current;
+        if (id && pending?.sending?.sid === sid && pending.optimisticId) {
+          const optimistic = act().messages.find(msg => msg.id === pending.optimisticId);
+          if (optimistic?.meta?.requestText === content) {
+            useAgentStore.setState(state => ({
+              messages: state.messages.map(msg => msg === optimistic ? { ...msg, id } : msg),
+            }));
+            return;
+          }
+        }
+        receiveUserMessage(sid, id, content);
       },
 
       "attempt.created": (d) => {
         touch();
+        backgroundAttemptRef.current = d.origin === "background" ? String(d.attempt_id) : null;
+        void refreshActivity();
         replayAttemptSeenRef.current = true;
         if (!identifyActivity(d, "thinking")) return;
         // Backend has created a new attempt — ensure streaming state is active
@@ -941,6 +1040,8 @@ export function Agent() {
 
       "attempt.started": (d) => {
         touch();
+        if (d.origin === "background") backgroundAttemptRef.current = String(d.attempt_id);
+        void refreshActivity();
         replayAttemptSeenRef.current = true;
         if (!identifyActivity(d, "thinking")) return;
         // Backend has begun executing the attempt. Re-affirm streaming state
@@ -950,12 +1051,15 @@ export function Agent() {
 
       "attempt.completed": async (d) => {
         touch();
+        refreshWork();
         const attemptId = String(d.attempt_id || "");
         markBackgroundCompletion(sid, attemptId);
         if (act().sessionId !== sid) {
           act().clearStreamingSession(sid);
           return;
         }
+        if (attemptId && act().activity && act().activity?.attemptId !== attemptId
+            && !act().activity?.attemptId.startsWith("pending-")) return;
         if (attemptId && act().messages.some(
           (message) => (
             message.meta?.activity?.attemptId === attemptId
@@ -1016,11 +1120,13 @@ export function Agent() {
         const runId = runDir ? runDir.split(/[/\\]/).pop() : undefined;
         const summary = String(d.summary || "");
         const finalAnswer = summary.trim() ? summary : streamedAnswer;
+        const replyMeta = { turnId: attemptId, background: backgroundAttemptRef.current === attemptId || d.origin === "background" };
         if (finalAnswer) {
           s.addMessage({
             id: "",
             type: "answer",
             content: finalAnswer,
+            meta: replyMeta,
             elapsed_ms: Number(d.elapsed_ms || 0) || undefined,
             degraded: d.degraded === true,
             timestamp: Date.now(),
@@ -1039,7 +1145,7 @@ export function Agent() {
 
         // First completed exchange → ask the backend for a Codex-style
         // summary title, then nudge the sidebar to re-list sessions.
-        if (act().messages.filter((message) => message.type === "user").length === 1) {
+        if (!replyMeta.background && act().messages.filter((message) => message.type === "user").length === 1) {
           api.autoTitleSession(sid)
             .then(() => window.dispatchEvent(new Event("vibe:sessions-refresh")))
             .catch(() => {});
@@ -1059,6 +1165,8 @@ export function Agent() {
 
         // Show RunCompleteCard when the turn produced backtest metrics or a shadow report
         if (runId) {
+          // The next queued turn can finish while this report is loading.
+          const anchor = act().messages[act().messages.length - 1]?.id;
           let runMetrics: Record<string, number> | undefined;
           let runCurve: Array<{ time: string; equity: number }> | undefined;
           let showCard = false;
@@ -1072,13 +1180,21 @@ export function Agent() {
           } catch {
             showCard = true; // fetch failed → show link as fallback
           }
+          if (act().sessionId !== sid) return;
           if (showCard || shadowId) {
-            s.addMessage({
-              id: "", type: "run_complete", content: "", runId,
-              metrics: showCard ? runMetrics : undefined,
-              equityCurve: showCard ? runCurve : undefined,
-              shadowId,
-              timestamp: Date.now(),
+            useAgentStore.setState(state => {
+              const at = state.messages.findIndex(msg => msg.id === anchor);
+              if (at < 0) return {};
+              const messages = [...state.messages];
+              messages.splice(at + 1, 0, {
+                id: `report_${completedAttemptId}`, type: "run_complete", content: "", runId,
+                meta: !finalAnswer ? replyMeta : undefined,
+                metrics: showCard ? runMetrics : undefined,
+                equityCurve: showCard ? runCurve : undefined,
+                shadowId,
+                timestamp: completedEndedAt,
+              });
+              return { messages };
             });
           }
         } else if (shadowId) {
@@ -1090,7 +1206,10 @@ export function Agent() {
 
       "attempt.failed": (d) => {
         touch();
+        refreshWork();
         const attemptId = String(d.attempt_id || "");
+        const live = act().activity;
+        if (attemptId && live && live.attemptId !== attemptId && !live.attemptId.startsWith("pending-")) return;
         if (act().sessionId !== sid) {
           act().clearStreamingSession(sid);
           return;
@@ -1131,6 +1250,7 @@ export function Agent() {
       // to avoid showing an error bubble.
       "attempt.cancelled": (d) => {
         touch();
+        refreshWork();
         const attemptId = String(d.attempt_id || "");
         if (act().sessionId !== sid) {
           act().clearStreamingSession(sid);
@@ -1169,6 +1289,11 @@ export function Agent() {
         touch();
         loadGoalSnapshot(sid);
       },
+
+      "desk.started": () => refreshResearch(n => n + 1),
+      "desk.finished": () => refreshResearch(n => n + 1),
+      "session.project": () => refreshResearch(n => n + 1),
+      "project.attached": () => refreshResearch(n => n + 1),
 
       "swarm.started": (d) => {
         touchSwarmAttempt(d);
@@ -1301,6 +1426,10 @@ export function Agent() {
     disconnect,
     flushPendingStreamUpdate,
     loadGoalSnapshot,
+    receiveUserMessage,
+    refreshActivity,
+    refreshWork,
+    removeInput,
     markBackgroundCompletion,
     queueStreamUpdate,
     scrollToBottom,
@@ -1450,7 +1579,11 @@ export function Agent() {
   }, [setSearchParams, setupSSE]);
 
   const beginSend = useCallback(() => {
-    const pending: PendingChatSend = { id: `pending-${Date.now()}-${++sendSequenceRef.current}`, stopped: false };
+    const prompts = act().messages;
+    const pending: PendingChatSend = {
+      id: `pending-${Date.now()}-${++sendSequenceRef.current}`, stopped: false,
+      optimisticId: prompts[prompts.length - 1]?.id,
+    };
     pendingSendRef.current = pending;
     act().startActivity(pending.id);
     act().setStatus("streaming");
@@ -1462,20 +1595,113 @@ export function Agent() {
     pending.sending = { sid, response };
     try {
       const sent = await response;
-      if (act().sessionId === sid && act().activity?.attemptId === pending.id) {
+      if (act().sessionId !== sid) return;
+      if ("input_id" in sent) {
+        // Another client started the turn before our POST arrived.
+        useAgentStore.setState(state => ({
+          messages: state.messages.filter(msg => msg.id !== pending.optimisticId),
+        }));
+        queueInput(sid, sent, content);
+        if (act().activity?.attemptId === pending.id) {
+          if (sent.attempt_id) act().setActivityAttemptId(sent.attempt_id);
+          else {
+            act().clearActivity();
+            act().setStatus("idle");
+          }
+        }
+        return;
+      }
+      if (sent.message_id) {
+        useAgentStore.setState(state => ({
+          messages: state.messages.map(msg => msg.id === pending.optimisticId
+            ? { ...msg, id: sent.message_id } : msg),
+        }));
+      }
+      if (act().activity?.attemptId === pending.id) {
         act().setActivityAttemptId(sent.attempt_id);
       }
       void syncCompletedAttempt(sid, sent.attempt_id);
     } finally {
       if (pendingSendRef.current === pending) pendingSendRef.current = null;
     }
-  }, [effortOverride, syncCompletedAttempt]);
+  }, [effortOverride, queueInput, syncCompletedAttempt]);
+
+  const trackStartedTurn = useCallback((sid: string, attemptId: string) => {
+    const store = act();
+    if (store.sessionId !== sid) return;
+    if (!store.activity && !store.messages.some(msg => msg.meta?.activity?.attemptId === attemptId)) {
+      store.startActivity(attemptId);
+      store.setStatus("streaming");
+    }
+    void syncCompletedAttempt(sid, attemptId);
+  }, [syncCompletedAttempt]);
+
+  const appendInput = useCallback(async (sid: string, content: string) => {
+    try {
+      const sent = await api.sendMessage(sid, content, effortOverride ?? undefined);
+      if (act().sessionId !== sid) return;
+      if ("input_id" in sent) {
+        queueInput(sid, sent, content);
+      } else {
+        // The old turn finished between the keystroke and the POST.
+        receiveUserMessage(sid, sent.message_id, content);
+        trackStartedTurn(sid, sent.attempt_id);
+      }
+      forceScrollToBottom();
+    } catch (error) {
+      toast.error(isAuthRequiredError(error) ? AUTH_REQUIRED_MESSAGE
+        : error instanceof ApiError && error.status === 409 ? error.message : t("agent.failedToSend"));
+      refreshWork();
+      return false as const;
+    }
+  }, [effortOverride, forceScrollToBottom, queueInput, receiveUserMessage, refreshWork, trackStartedTurn, t]);
+
+  const resumeInputs = useCallback(async (sid: string) => {
+    try {
+      const sent = await api.resumeInputs(sid);
+      if (sent.message_id && sid === sessionId) {
+        const delivered = inputs.find(item => item.input_id === sent.message_id);
+        if (delivered) {
+          removeInput(sid, delivered.input_id);
+          receiveUserMessage(sid, sent.message_id, delivered.content);
+        }
+      }
+      trackStartedTurn(sid, sent.attempt_id);
+    } catch {
+      toast.error(t("agent.failedToContinue"));
+    } finally {
+      refreshWork();
+    }
+  }, [sessionId, inputs, refreshWork, removeInput, receiveUserMessage, trackStartedTurn, t]);
+
+  const forkFromTurn = useCallback(async (turnId: string) => {
+    const sid = act().sessionId;
+    if (!sid || forking) return;
+    setForking(true);
+    try {
+      const fork = await api.forkSession(sid, turnId);
+      window.dispatchEvent(new Event("vibe:sessions-refresh"));
+      if (act().sessionId === sid) setSearchParams({ session: fork.session_id });
+      toast.success(t("agent.duplex.forked"));
+    } catch {
+      toast.error(t("agent.duplex.forkFailed"));
+    } finally {
+      setForking(false);
+    }
+  }, [forking, setSearchParams, t]);
 
   const runPrompt = useCallback(async (
     prompt: string,
     attachments: ComposerAttachment[] = [],
   ) => {
-    if ((!prompt.trim() && attachments.length === 0) || status === "streaming") return;
+    if (!prompt.trim() && attachments.length === 0) return;
+    if (status === "streaming" || (inputs.length > 0 && !goalComposerActive)) {
+      if (!sessionId || goalComposerActive) return false as const;
+      const content = prependUploadedAttachments(swarmPreset ? SWARM_PROMPT_PREFIX + prompt : prompt, attachments);
+      const accepted = await appendInput(sessionId, content);
+      if (accepted !== false && swarmPreset) setSwarmPreset(null);
+      return accepted;
+    }
     clearStreamingView();
 
     if (goalComposerActive) {
@@ -1550,6 +1776,7 @@ export function Agent() {
     } catch (error) {
       if (pendingSendRef.current === pending) pendingSendRef.current = null;
       if (pending.stopped && !pending.sending) return;
+      if (pending.sending && pending.sending.sid !== act().sessionId) return;
       archiveActivity("failed");
       act().setStatus("error");
       const message = isAuthRequiredError(error) ? AUTH_REQUIRED_MESSAGE : t('agent.failedToSend');
@@ -1557,9 +1784,12 @@ export function Agent() {
       act().addMessage({ id: "", type: "error", content: message, timestamp: Date.now() });
     }
   }, [
+    appendInput,
     archiveActivity,
     beginSend,
     clearStreamingView,
+    inputs.length,
+    sessionId,
     ensureGoalSession,
     forceScrollToBottom,
     sendPendingTurn,
@@ -1604,6 +1834,7 @@ export function Agent() {
         sid = pending.sending.sid;
         const sent = await pending.sending.response.catch(() => null);
         if (!sent) return; // The submitter surfaces the failed send; no run was accepted.
+        if ("input_id" in sent) return;
         attemptId = sent.attempt_id;
       } else if (sid && (!attemptId || attemptId.startsWith("pending-"))) {
         const session = await api.getSession(sid);
@@ -1612,6 +1843,7 @@ export function Agent() {
       }
       if (!sid || !attemptId) return;
       const result = await api.cancelSession(sid, attemptId);
+      refreshWork();
       const now = act();
       if (now.sessionId !== sid || (now.activity && now.activity.attemptId !== attemptId)) return;
       if (result.status !== "cancelled") {
@@ -1634,6 +1866,7 @@ export function Agent() {
     archiveActivity,
     flushPendingStreamUpdate,
     persistPartialAnswer,
+    refreshWork,
     syncCompletedAttempt,
     t,
   ]);
@@ -1641,7 +1874,8 @@ export function Agent() {
   useEffect(() => {
     if (status !== "streaming") return;
     const cancelOnEscape = (event: KeyboardEvent) => {
-      if (event.key !== "Escape" || event.repeat) return;
+      if (event.key !== "Escape" || event.repeat || event.defaultPrevented
+          || document.querySelector('[role="dialog"][aria-modal="true"]')) return;
       event.preventDefault();
       void handleCancel();
     };
@@ -1811,19 +2045,33 @@ export function Agent() {
     setVisibleRowCount(TIMELINE_WINDOW_SIZE);
   }, [sessionId]);
 
-  /* Merge message groups with live-channel items, ordered by timestamp, so a
-   * mandate proposal / live-action chip renders inline at the point it arrived. */
+  /* Transcript order comes from the persisted log or ordered events. An
+   * activity starts on the server, while live answers use the browser clock.
+   * Their timestamps only locate standalone live-channel cards, never reorder
+   * a turn across another turn's answer or a delivered correction. */
   type TimelineRow =
     | { sort: number; render: "group"; group: MsgGroup; key: string }
+    | { sort: number; render: "desk"; run: DeskRunSummary; key: string }
+    | { sort: number; render: "project"; change: ReturnType<typeof projectChangesFromThread>[number]; key: string }
     | { sort: number; render: "live"; item: LiveItem; key: string };
   const timelineRows = useMemo<TimelineRow[]>(() => {
+    let cursor = 0;
     const rows: TimelineRow[] = groups.map((g, i) => {
       const ts = g.kind === "timeline" ? g.msgs[0].timestamp : g.msg.timestamp;
+      if (Number.isFinite(ts)) cursor = Math.max(cursor, ts);
       const key = g.kind === "timeline"
         ? `${sessionId ?? "draft"}_timeline_${g.msgIdx}_${g.msgs[0].id || g.msgs[0].timestamp}`
         : `${sessionId ?? "draft"}_message_${g.msgIdx}_${g.msg.id || g.msg.timestamp}_${i}`;
-      return { sort: ts, render: "group", group: g, key };
+      return { sort: cursor, render: "group", group: g, key };
     });
+    if (research && research.sessionId === sessionId) {
+      for (const run of research.runs) {
+        rows.push({ sort: Date.parse(run.created_at) || cursor, render: "desk", run, key: "desk_" + run.id });
+      }
+      for (const change of research.changes) {
+        rows.push({ sort: change.timestamp, render: "project", change, key: "project_" + change.timestamp });
+      }
+    }
     for (const item of liveItems) {
       const key = item.kind === "proposal"
         ? `${sessionId ?? "draft"}_lp_${item.proposal.proposal_id}`
@@ -1833,7 +2081,7 @@ export function Agent() {
       rows.push({ sort: item.timestamp, render: "live", item, key });
     }
     return rows.sort((a, b) => a.sort - b.sort);
-  }, [groups, liveItems, sessionId]);
+  }, [groups, liveItems, sessionId, research]);
 
   const visibleCountForSession = visibleRowsSessionRef.current === sessionId
     ? visibleRowCount
@@ -1874,6 +2122,15 @@ export function Agent() {
         effortOverride={effortOverride}
         onEffortChange={handleEffortChange}
         disabled={status === "streaming"}
+        tasks={<BackgroundTasks
+          activities={activities}
+          current={sessionId}
+          unavailable={unavailable}
+          refresh={refreshWork}
+          onSelect={sid => setSearchParams({ session: sid })}
+          onResume={resumeInputs}
+          onStop={handleCancel}
+        />}
       />
       <div
         ref={listRef}
@@ -1922,6 +2179,12 @@ export function Agent() {
               mountRowCountRef.current !== null &&
               rowIdx >= mountRowCountRef.current
             );
+            if (row.render === "desk") {
+              return <DeskLeadCard key={row.key} runId={row.run.id} title={row.run.display_name} />;
+            }
+            if (row.render === "project") {
+              return <ProjectAttachedLine key={row.key} event={row.change.event} />;
+            }
             if (row.render === "live") {
               if (row.item.kind === "proposal") {
                 return (
@@ -1985,7 +2248,8 @@ export function Agent() {
                 data-msg-idx={g.msgIdx}
                 className={shouldAnimate ? "msg-enter" : undefined}
               >
-                <MessageBubble msg={g.msg} onRetry={g.msg.type === "error" ? handleRetry : undefined} />
+                <MessageBubble msg={g.msg} onRetry={g.msg.type === "error" ? handleRetry : undefined}
+                  onFork={forkFromTurn} forking={forking} />
               </div>
             );
           })}
@@ -2024,14 +2288,32 @@ export function Agent() {
         className="studio-composer-dock"
       >
         <div className="studio-reading-column mx-auto">
+          {sessionId && (
+            <div className="mb-1.5 flex min-h-6 flex-wrap items-center px-2">
+              <ProjectAttachControl key={sessionId} sessionId={sessionId} refreshKey={researchRevision} />
+            </div>
+          )}
+          {sessionId && <QueuedInputs
+            key={sessionId}
+            sid={sessionId}
+            inputs={inputs}
+            streaming={status === "streaming"}
+            display={toDisplayPrompt}
+            onResume={resumeInputs}
+            onRemove={removeInput}
+            refresh={refreshWork}
+          />}
           <LiveRuntimePanel
             ref={liveRuntimeRef}
             sessionId={sessionId}
             hasLiveItems={liveItems.length > 0}
           >
             <Composer
+              key={sessionId}
               ref={composerRef}
               streaming={status === "streaming"}
+              canQueue={!!sessionId && !goalComposerActive && !activity?.attemptId.startsWith("pending-")}
+              hasPendingInputs={!!inputs.length}
               activityVerb={activity?.verb}
               hasCompletedTurn={hasCompletedTurn}
               showExport={sessionId != null}

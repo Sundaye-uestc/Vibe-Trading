@@ -1,3 +1,4 @@
+import { fetchWithTimeout } from "@/lib/apiTransport";
 import { useEffect, useId, useState, type FormEvent } from "react";
 import { ExternalLink, KeyRound, Loader2, Save, SearchCheck } from "lucide-react";
 import { useTranslation } from "react-i18next";
@@ -55,16 +56,17 @@ async function requestJson<T>(path: string, options?: RequestInit): Promise<T> {
     });
   }
 
-  const response = await fetch(path, { ...rest, headers: mergedHeaders });
-  if (!response.ok) {
-    let message = `HTTP ${response.status}`;
-    try {
-      const body = await response.json();
-      message = body.detail || body.message || message;
-    } catch { /* ignore */ }
-    throw new Error(message);
-  }
-  return response.json() as Promise<T>;
+  return fetchWithTimeout(path, { ...rest, headers: mergedHeaders }, async (response) => {
+    if (!response.ok) {
+      let message = `HTTP ${response.status}`;
+      try {
+        const body = await response.json();
+        message = body.detail || body.message || message;
+      } catch { /* ignore */ }
+      throw new Error(message);
+    }
+    return response.json() as Promise<T>;
+  });
 }
 
 function formFromConfig(config: QVerisConfig): QVerisForm {

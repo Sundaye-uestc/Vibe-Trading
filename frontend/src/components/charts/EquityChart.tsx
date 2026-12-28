@@ -1,3 +1,4 @@
+import { formatBarTime, useBarTimeMode } from "@/lib/barTime";
 import { useRef } from "react";
 import i18n from "@/i18n";
 import type { EquityPoint } from "@/lib/api";
@@ -14,10 +15,12 @@ interface Props {
 }
 
 export function EquityChart({ data, height = 300, drawdownZones }: Props) {
+  const timeMode = useBarTimeMode();
   const ref = useRef<HTMLDivElement>(null);
 
   useChartLifecycle(ref, () => {
     const t = getChartTheme();
+    const barLabel = (value: string) => formatBarTime(String(value), timeMode);
     const zones = drawdownZones ?? [];
 
     const dates = data.map((d) => d.time);
@@ -36,12 +39,12 @@ export function EquityChart({ data, height = 300, drawdownZones }: Props) {
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
         formatter: (params: any) => {
           if (!Array.isArray(params) || !params.length) return "";
-          let html = `<b>${escapeHtml(String(params[0].axisValue))}</b>`;
+          let html = `<b>${escapeHtml(barLabel(params[0].axisValue))}</b>`;
           for (const p of params) {
             const val = p.seriesName === "Drawdown%"
               ? `${p.value}%`
               : Number(p.value).toLocaleString();
-            html += `<br/>${p.marker} ${p.seriesName}: <b>${val}</b>`;
+            html += `<br/>${p.marker} ${escapeHtml(String(p.seriesName))}: <b>${val}</b>`;
           }
           return html;
         },
@@ -60,8 +63,8 @@ export function EquityChart({ data, height = 300, drawdownZones }: Props) {
         { left: 8, right: 8, top: "68%", height: "20%", containLabel: true },
       ],
       xAxis: [
-        { type: "category", data: dates, gridIndex: 0, axisLine: { lineStyle: { color: t.axisColor } }, axisLabel: { color: t.textColor, fontSize: 10 } },
-        { type: "category", data: dates, gridIndex: 1, axisLine: { lineStyle: { color: t.axisColor } }, axisLabel: { show: false } },
+        { type: "category", data: dates, gridIndex: 0, axisLine: { lineStyle: { color: t.axisColor } }, axisLabel: { color: t.textColor, fontSize: 10, formatter: barLabel }, axisPointer: { label: { formatter: (p: { value: string }) => barLabel(p.value) } } },
+        { type: "category", data: dates, gridIndex: 1, axisLine: { lineStyle: { color: t.axisColor } }, axisLabel: { show: false }, axisPointer: { label: { formatter: (p: { value: string }) => barLabel(p.value) } } },
       ],
       yAxis: [
         {
@@ -111,7 +114,7 @@ export function EquityChart({ data, height = 300, drawdownZones }: Props) {
         },
       ],
     };
-  }, [data, drawdownZones]);
+  }, [data, drawdownZones, timeMode]);
 
   if (data.length === 0) {
     return <div className="text-muted-foreground text-sm p-4">{i18n.t("charts.noEquityData")}</div>;

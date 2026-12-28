@@ -4,6 +4,7 @@ import path from "path";
 
 const PROXY_PATHS = [
   "/api",
+  "/data",
   "/auth",
   "/swarm/presets",
   "/swarm/runs",

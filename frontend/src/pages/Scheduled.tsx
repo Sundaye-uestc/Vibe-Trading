@@ -1,8 +1,13 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import type { Target } from "@/components/settings/NotificationPanel";
+import { TaskInbox } from "./TaskInbox";
+import { AutomationPanel, ResearchControls } from "./AutomationPanel";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { Link, useSearchParams } from "react-router";
 import { useTranslation } from "react-i18next";
-import { CalendarClock, Loader2, Plus, Trash2 } from "lucide-react";
+import { CalendarClock, FolderKanban, Loader2, Pencil, Plus, Save, Trash2, X } from "lucide-react";
 import { cn } from "@/lib/utils";
-import { api, ApiError, type ScheduledRun } from "@/lib/api";
+import { StatusPill } from "@/components/StatusPill";
+import { api, request, ApiError, type ChannelAdapterStatus, type ProjectSummary, type ScheduledRun } from "@/lib/api";
 import {
   describeCadence,
   formatIntervalMs,
@@ -19,6 +24,14 @@ const POLL_MS = 15_000;
 
 type DaysChoice = "every" | "weekdays";
 type ComposerMode = "time" | "advanced";
+type EmailDeliveryFormat = "" | "html" | "pdf";
+
+function isWeekdayCadence(weekdays: number[]): boolean {
+  return (
+    weekdays.length === 5 &&
+    weekdays.every((day, index) => day === index + 1)
+  );
+}
 
 function browserTimezone(): string {
   try {
@@ -26,6 +39,15 @@ function browserTimezone(): string {
   } catch {
     return "UTC";
   }
+}
+
+function maskDeliveryTarget(target: string): string {
+  if (target.length <= 2) return "•".repeat(target.length);
+  if (target.length <= 6) {
+    return `${target.slice(0, 1)}${"•".repeat(target.length - 2)}${target.slice(-1)}`;
+  }
+  const prefixLength = target.startsWith("-100") ? 4 : 3;
+  return `${target.slice(0, prefixLength)}••••${target.slice(-2)}`;
 }
 
 function timezoneOptions(): string[] {
@@ -56,32 +78,33 @@ function formatInZone(epochMs: number, zone: string, locale: string): string {
   }
 }
 
-function StatusPill({ label, tone }: { label: string; tone: "success" | "danger" | "warning" | "neutral" }) {
-  return (
-    <span
-      className={cn(
-        "inline-flex items-center rounded px-2 py-0.5 text-xs font-medium",
-        tone === "success" && "bg-success/10 text-success",
-        tone === "danger" && "bg-danger/10 text-danger",
-        tone === "warning" && "bg-warning/10 text-warning",
-        tone === "neutral" && "bg-muted text-muted-foreground",
-      )}
-    >
-      {label}
-    </span>
-  );
-}
-
 export function Scheduled() {
   const { t, i18n } = useTranslation();
   const locale = i18n.language;
 
   const [runs, setRuns] = useState<ScheduledRun[]>([]);
+  const [params] = useSearchParams();
+  const job = params.has("task") ? null : params.get("job");
+  const created = params.get("created");
+  const target = job && runs.find(run => run.id === job && String(run.created_at) === created);
+  const linkedJob = useRef<HTMLLIElement>(null);
+  const found = !!target;
+  useLayoutEffect(() => {
+    if (found) {
+      linkedJob.current?.focus({ preventScroll: true });
+      linkedJob.current?.scrollIntoView?.({ block: "center" });
+    }
+  }, [job, created, found]);
   const [loading, setLoading] = useState(true);
   const [listError, setListError] = useState<string | null>(null);
-  const [pendingDelete, setPendingDelete] = useState<string | null>(null);
+  const [pendingDelete, setPendingDelete] = useState<ScheduledRun | null>(null);
+  const [editing, setEditing] = useState<ScheduledRun | null>(null);
+  const editingId = editing?.id;
+  const [channelStatus, setChannelStatus] = useState<Record<string, ChannelAdapterStatus>>({});
+  const [channelLoadError, setChannelLoadError] = useState(false);
 
-  const [prompt, setPrompt] = useState("");
+  const [projectId, setProjectId] = useState(() => new URLSearchParams(location.search).get("project") ?? "");
+  const [prompt, setPrompt] = useState(() => projectId ? t("scheduled.projectReviewPrompt") : "");
   const [mode, setMode] = useState<ComposerMode>("time");
   const [time, setTime] = useState("09:00");
   const [days, setDays] = useState<DaysChoice>("weekdays");
@@ -91,13 +114,19 @@ export function Scheduled() {
   // it means the briefing stays in the app.
   const [deliveryChannel, setDeliveryChannel] = useState("");
   const [deliveryTarget, setDeliveryTarget] = useState("");
-  const [deliveryFormat, setDeliveryFormat] = useState<"" | "html" | "pdf">("");
+  const [savedTargets, setSavedTargets] = useState<Target[]>([]);
+  const [deliveryTargetRef, setDeliveryTargetRef] = useState<string | null>(null);
+  const [deliveryFormat, setDeliveryFormat] = useState<EmailDeliveryFormat>("");
   const [protectPdf, setProtectPdf] = useState(false);
+  const [emailPdfPasswordConfigured, setEmailPdfPasswordConfigured] = useState(false);
+  const [projects, setProjects] = useState<ProjectSummary[]>([]);
   const [saving, setSaving] = useState(false);
   const [composerError, setComposerError] = useState<string | null>(null);
 
-  const zonesRef = useRef<string[] | null>(null);
-  if (zonesRef.current === null) zonesRef.current = timezoneOptions();
+  // Keep the full IANA list stable across composer keystrokes and background polls.
+  const zones = useMemo(() => timezoneOptions().map(zone => (
+    <option key={zone} value={zone}>{zone}</option>
+  )), []);
 
   // Stale-response guard: each refresh aborts the previous request and only
   // the newest sequence number may write state, so a slow 15s poll can never
@@ -113,7 +142,7 @@ export function Scheduled() {
     try {
       const rows = await api.listScheduledRuns(controller.signal);
       if (seq !== refreshSeq.current) return;
-      setRuns(rows);
+      setRuns(rows.filter(row => !["system:thesis-review","system:paper-settle","system:memory-consolidation"].includes(row.id)));
       setListError(null);
     } catch (error) {
       if (seq !== refreshSeq.current || controller.signal.aborted) return;
@@ -133,6 +162,54 @@ export function Scheduled() {
     };
   }, [refresh]);
 
+  useEffect(() => {
+    let cancelled = false;
+    void request<{ targets: Target[] }>("/api/notifications?limit=1")
+      .then(response => { if (!cancelled) setSavedTargets(response.targets ?? []); })
+      .catch(() => { if (!cancelled) setChannelLoadError(true); });
+    void api.getChannelStatus()
+      .then((status) => {
+        if (cancelled) return;
+        setChannelStatus(status.channels ?? {});
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setChannelStatus({});
+        setChannelLoadError(true);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    void api.getChannelsConfig()
+      .then((config) => {
+        if (!cancelled) {
+          setEmailPdfPasswordConfigured(config.channels.email?.pdf_password_configured === true);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setEmailPdfPasswordConfigured(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    // All statuses, so a job whose project was archived still shows its name.
+    Promise.resolve()
+      .then(() => api.listProjects("all"))
+      .then((result) => { if (!cancelled) setProjects(result.projects ?? []); })
+      .catch(() => { if (!cancelled) setProjects([]); });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
   // Auto-disarm an armed delete after a few seconds (blur is unreliable on
   // Safari/iOS, where buttons do not take focus on click).
   useEffect(() => {
@@ -151,7 +228,55 @@ export function Scheduled() {
     return `${Number(match[2])} ${Number(match[1])} * * ${days === "every" ? "*" : "1-5"}`;
   }
 
-  async function handleCreate(event: React.FormEvent) {
+  function resetComposer() {
+    setEditing(null);
+    setPrompt("");
+    setMode("time");
+    setTime("09:00");
+    setDays("weekdays");
+    setAdvanced("");
+    setTimezone(browserTimezone());
+    setDeliveryChannel("");
+    setDeliveryTarget("");
+    setDeliveryTargetRef(null);
+    setDeliveryFormat("");
+    setProtectPdf(false);
+    setProjectId("");
+    setComposerError(null);
+  }
+
+  function beginEdit(run: ScheduledRun) {
+    const cadence = describeCadence(run.schedule);
+    setPendingDelete(null);
+    setEditing(run);
+    setPrompt(run.prompt);
+    setTimezone(displayZone(run));
+    setDeliveryChannel(run.delivery_channel ?? "");
+    setDeliveryTarget(run.delivery_target ?? "");
+    setDeliveryTargetRef(run.delivery_target_ref);
+    setDeliveryFormat(run.delivery_format === "html" || run.delivery_format === "pdf" ? run.delivery_format : "");
+    setProtectPdf(run.protect_pdf === true);
+    setProjectId(run.project_id ?? "");
+    setComposerError(null);
+
+    if (cadence.kind === "daily") {
+      setMode("time");
+      setDays("every");
+      setTime(formatWallTime(cadence.hour, cadence.minute));
+      setAdvanced("");
+    } else if (cadence.kind === "weekly" && isWeekdayCadence(cadence.weekdays)) {
+      setMode("time");
+      setDays("weekdays");
+      setTime(formatWallTime(cadence.hour, cadence.minute));
+      setAdvanced("");
+    } else {
+      setMode("advanced");
+      setAdvanced(run.schedule);
+    }
+
+  }
+
+  async function handleSubmit(event: React.FormEvent) {
     event.preventDefault();
     setComposerError(null);
     if (!prompt.trim()) {
@@ -167,28 +292,28 @@ export function Scheduled() {
     try {
       const channel = deliveryChannel.trim();
       const target = deliveryTarget.trim();
-      if (channel && !target) {
+      if (channel && !target && !deliveryTargetRef) {
         setComposerError(t("scheduled.deliveryTargetRequired"));
         return;
       }
-      if (deliveryFormat && channel !== "email") {
-        setComposerError(t("scheduled.deliveryFormatEmailOnly", { defaultValue: "HTML/PDF delivery is available only for the email channel" }));
-        return;
-      }
-      if (protectPdf && deliveryFormat !== "pdf") {
-        setComposerError(t("scheduled.deliveryProtectionRequiresPdf", { defaultValue: "PDF protection requires PDF delivery" }));
-        return;
-      }
-      await api.createScheduledRun({
+      const payload = {
         prompt: prompt.trim(),
         schedule,
         timezone,
         delivery_channel: channel || null,
-        delivery_target: channel ? target : null,
-        delivery_format: deliveryFormat || null,
-        protect_pdf: protectPdf,
-      });
-      setPrompt("");
+        delivery_target: channel && !deliveryTargetRef ? target : null,
+        delivery_format: channel === "email" && deliveryFormat ? deliveryFormat : null,
+        protect_pdf: channel === "email" && deliveryFormat === "pdf" && protectPdf,
+        delivery_target_ref: channel ? deliveryTargetRef : null,
+        // On edit, null removes the project; an unchanged id leaves the job's note in place.
+        project_id: projectId || null,
+      };
+      if (editing) {
+        await api.updateScheduledRun(editing.id, payload, editing.revision);
+      } else {
+        await api.createScheduledRun(payload);
+      }
+      resetComposer();
       await refresh();
     } catch (error) {
       setComposerError(error instanceof ApiError ? error.message : String(error));
@@ -197,10 +322,11 @@ export function Scheduled() {
     }
   }
 
-  async function handleConfirmedDelete(id: string) {
+  async function handleConfirmedDelete({ id, revision }: ScheduledRun) {
     setPendingDelete(null);
     try {
-      await api.deleteScheduledRun(id);
+      await api.deleteScheduledRun(id, revision);
+      if (editingId === id) resetComposer();
       await refresh();
     } catch (error) {
       setListError(error instanceof ApiError ? error.message : String(error));
@@ -272,6 +398,15 @@ export function Scheduled() {
   }
 
   function statusLabel(run: ScheduledRun): { label: string; tone: "success" | "danger" | "warning" | "neutral" } {
+    if (run.paused) return { label: t("automation.paused"), tone: "neutral" };
+    if (run.execution_result && run.status === "completed") {
+      switch (run.execution_result) {
+        case "queued": return { label: t("automation.queued"), tone: "warning" };
+        case "skipped": return { label: t("automation.skipped"), tone: "neutral" };
+        case "completed": return { label: t("scheduled.statusCompleted"), tone: "success" };
+        default: return { label: t("scheduled.statusFailed"), tone: "danger" };
+      }
+    }
     switch (run.status) {
       case "completed":
         return { label: t("scheduled.statusCompleted"), tone: "success" };
@@ -288,6 +423,24 @@ export function Scheduled() {
     }
   }
 
+  const configuredDeliveryChannels = Object.values(channelStatus)
+    .filter((channel) => channel.configured && channel.enabled && channel.available)
+    .sort((a, b) => a.display_name.localeCompare(b.display_name));
+
+  const selectedChannel = deliveryChannel ? channelStatus[deliveryChannel] : undefined;
+  const selectedChannelIsAvailable = configuredDeliveryChannels.some(
+    (channel) => channel.name === deliveryChannel,
+  );
+  const targetLabel = t(`scheduled.deliveryTargetKind_${selectedChannel?.delivery_target_kind || "destination"}`, {
+    defaultValue: selectedChannel?.delivery_target_label || t("scheduled.deliveryTargetLabel"),
+  });
+  const targetPlaceholder = t(`scheduled.deliveryTargetPlaceholder_${selectedChannel?.delivery_target_kind || "destination"}`, {
+    defaultValue: selectedChannel?.delivery_target_placeholder || t("scheduled.deliveryTargetPlaceholder"),
+  });
+  const targetInputType =
+    selectedChannel?.delivery_target_input_type === "email" ? "email" : "text";
+  const targetSuggestions = selectedChannel?.delivery_target_suggestions ?? [];
+
   return (
     <div className="mx-auto max-w-4xl space-y-6 p-6">
       <header className="flex items-center gap-3">
@@ -298,7 +451,24 @@ export function Scheduled() {
         </div>
       </header>
 
-      <form onSubmit={handleCreate} className="space-y-4 rounded-lg border bg-card p-4">
+      <TaskInbox />
+      {job && !loading && !found && !listError &&
+        <p role="alert" className="text-sm text-destructive">{t("notices.resultUnavailable")}</p>}
+      <AutomationPanel />
+      <form onSubmit={handleSubmit} className="space-y-4 rounded-lg border bg-card p-4">
+        {editingId && (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border bg-muted/40 px-3 py-2">
+            <p className="text-sm">{t("scheduled.editingHint")}</p>
+            <button
+              type="button"
+              onClick={resetComposer}
+              className="inline-flex items-center gap-1.5 text-xs text-muted-foreground transition hover:text-foreground"
+            >
+              <X className="h-3.5 w-3.5" aria-hidden />
+              {t("scheduled.cancelEdit")}
+            </button>
+          </div>
+        )}
         <div className="space-y-1.5">
           <label htmlFor="scheduled-prompt" className={labelClass}>
             {t("scheduled.promptLabel")}
@@ -306,7 +476,7 @@ export function Scheduled() {
           <textarea
             id="scheduled-prompt"
             required
-            rows={2}
+            rows={projectId ? 5 : 2}
             value={prompt}
             onChange={(e) => setPrompt(e.target.value)}
             placeholder={t("scheduled.promptPlaceholder")}
@@ -387,13 +557,36 @@ export function Scheduled() {
               onChange={(e) => setTimezone(e.target.value)}
               className={fieldClass}
             >
-              {zonesRef.current.map((zone) => (
-                <option key={zone} value={zone}>
-                  {zone}
-                </option>
-              ))}
+              {zones}
             </select>
           </div>
+        </div>
+
+        <div className="space-y-1.5">
+          <label htmlFor="scheduled-project" className={labelClass}>
+            {t("scheduled.projectLabel")}
+          </label>
+          <select
+            id="scheduled-project"
+            value={projectId}
+            onChange={(e) => setProjectId(e.target.value)}
+            className={fieldClass}
+          >
+            <option value="">{t("scheduled.projectNone")}</option>
+            {projects
+              .filter((project) => project.status === "active" || project.project_id === projectId)
+              .map((project) => (
+                <option key={project.project_id} value={project.project_id}>
+                  {project.status === "archived"
+                    ? `${project.name} · ${t("projects.status_archived")}`
+                    : project.name}
+                </option>
+              ))}
+            {projectId && !projects.some((project) => project.project_id === projectId) && (
+              <option value={projectId}>{projectId}</option>
+            )}
+          </select>
+          <p className={hintClass}>{t("scheduled.projectHint")}</p>
         </div>
 
         <div className="grid gap-4 sm:grid-cols-2">
@@ -401,59 +594,154 @@ export function Scheduled() {
             <label htmlFor="scheduled-delivery-channel" className={labelClass}>
               {t("scheduled.deliveryChannelLabel")}
             </label>
-            <input
-              id="scheduled-delivery-channel"
-              value={deliveryChannel}
-              onChange={(e) => setDeliveryChannel(e.target.value)}
-              placeholder={t("scheduled.deliveryChannelPlaceholder")}
-              className={fieldClass}
-            />
-            <p className={hintClass}>{t("scheduled.deliveryHint")}</p>
-          </div>
-          <div className="space-y-1.5">
-            <label htmlFor="scheduled-delivery-target" className={labelClass}>
-              {t("scheduled.deliveryTargetLabel")}
-            </label>
-            <input
-              id="scheduled-delivery-target"
-              value={deliveryTarget}
-              onChange={(e) => setDeliveryTarget(e.target.value)}
-              placeholder={t("scheduled.deliveryTargetPlaceholder")}
-              className={fieldClass}
-            />
-          </div>
-        </div>
-
-        <div className="grid gap-4 sm:grid-cols-2">
-          <div className="space-y-1.5">
-            <label htmlFor="scheduled-delivery-format" className={labelClass}>
-              {t("scheduled.deliveryFormatLabel", { defaultValue: "Email report format" })}
-            </label>
             <select
-              id="scheduled-delivery-format"
-              value={deliveryFormat}
+              id="scheduled-delivery-channel"
+              value={deliveryTargetRef ? "ref:" + deliveryTargetRef : deliveryChannel}
               onChange={(e) => {
-                const value = e.target.value as "" | "html" | "pdf";
-                setDeliveryFormat(value);
-                if (value !== "pdf") setProtectPdf(false);
+                const selection = savedTargets.find(t => "ref:" + t.ref === e.target.value);
+                if (selection) {
+                  setDeliveryTargetRef(selection.ref);
+                  setDeliveryChannel(selection.channel);
+                  setDeliveryTarget("");
+                  if (selection.channel !== "email") {
+                    setDeliveryFormat("");
+                    setProtectPdf(false);
+                  }
+                  return;
+                }
+                const nextChannel = e.target.value;
+                if (nextChannel !== deliveryChannel || deliveryTargetRef) {
+                  setDeliveryTarget("");
+                  setDeliveryTargetRef(null);
+                }
+                setDeliveryChannel(nextChannel);
+                if (nextChannel !== "email") {
+                  setDeliveryFormat("");
+                  setProtectPdf(false);
+                }
               }}
               className={fieldClass}
             >
-              <option value="">{t("scheduled.deliveryFormatPlain", { defaultValue: "Plain text" })}</option>
-              <option value="html">HTML</option>
-              <option value="pdf">PDF attachment</option>
+              <option value="">{t("scheduled.deliveryInApp")}</option>
+              {savedTargets.map(item => (
+                <option key={item.ref} value={"ref:" + item.ref}>{item.label} · {item.channel}</option>
+              ))}
+              {deliveryTargetRef && !savedTargets.some(item => item.ref === deliveryTargetRef) && (
+                <option value={"ref:" + deliveryTargetRef}>{t("scheduled.deliveryUnknownTarget")}</option>
+              )}
+              {deliveryChannel && !deliveryTargetRef && !selectedChannelIsAvailable && (
+                <option value={deliveryChannel}>
+                  {t("scheduled.deliveryChannelUnavailable", {
+                    channel: selectedChannel?.display_name || deliveryChannel,
+                  })}
+                </option>
+              )}
+              {configuredDeliveryChannels.map((channel) => (
+                <option key={channel.name} value={channel.name}>
+                  {channel.display_name}
+                </option>
+              ))}
             </select>
-            <p className={hintClass}>{t("scheduled.deliveryFormatHint", { defaultValue: "Choose HTML or PDF when delivery channel is email." })}</p>
+            {channelLoadError ? (
+              <p className="text-xs text-danger">{t("scheduled.deliveryChannelsLoadFailed")}</p>
+            ) : configuredDeliveryChannels.length === 0 && !savedTargets.length && !deliveryChannel ? (
+              <p className={hintClass}>{t("scheduled.deliveryNoChannels")}</p>
+            ) : (
+              <p className={hintClass}>{t("scheduled.deliveryHint")}</p>
+            )}
           </div>
-          <label className="flex items-center gap-2 self-end pb-2 text-sm">
+          <div className="space-y-1.5">
+            <label htmlFor="scheduled-delivery-target" className={labelClass}>
+              {targetLabel}
+            </label>
             <input
-              type="checkbox"
-              checked={protectPdf}
-              disabled={deliveryFormat !== "pdf"}
-              onChange={(e) => setProtectPdf(e.target.checked)}
+              id="scheduled-delivery-target"
+              type={deliveryTargetRef ? "text" : targetInputType}
+              disabled={!deliveryChannel || !!deliveryTargetRef}
+              value={deliveryTargetRef ? (savedTargets.find(x => x.ref === deliveryTargetRef)?.label ?? t("scheduled.deliveryUnknownTarget")) : deliveryTarget}
+              onChange={(e) => {
+                setDeliveryTarget(e.target.value);
+                setDeliveryTargetRef(null);
+              }}
+              placeholder={
+                deliveryChannel
+                  ? targetPlaceholder
+                  : t("scheduled.deliveryTargetDisabled")
+              }
+              className={fieldClass}
             />
-            {t("scheduled.protectPdf", { defaultValue: "Password-protect PDF (uses Email channel password)" })}
-          </label>
+            {deliveryChannel && !deliveryTargetRef && targetSuggestions.length > 0 && (
+              <select
+                aria-label={t("scheduled.deliveryKnownTargetLabel")}
+                value=""
+                onChange={(e) => {
+                  if (!e.target.value) return;
+                  setDeliveryTarget(e.target.value);
+                  setDeliveryTargetRef(null);
+                }}
+                className={fieldClass}
+              >
+                <option value="">{t("scheduled.deliveryKnownTargetPlaceholder")}</option>
+                {targetSuggestions.map((suggestion) => {
+                  const label = suggestion.kind
+                    ? t(`scheduled.deliverySuggestionKind_${suggestion.kind}`, {
+                        defaultValue: suggestion.label || suggestion.target,
+                      })
+                    : suggestion.label || suggestion.target;
+                  return (
+                    <option
+                      key={`${suggestion.kind || "target"}:${suggestion.target}`}
+                      value={suggestion.target}
+                    >
+                      {label} · {maskDeliveryTarget(suggestion.target)}
+                    </option>
+                  );
+                })}
+              </select>
+            )}
+          </div>
+          {deliveryChannel.trim() === "email" && (
+            <div className="space-y-1.5 sm:col-span-2">
+              <label htmlFor="scheduled-delivery-format" className={labelClass}>
+                {t("scheduled.deliveryFormatLabel")}
+              </label>
+              <select
+                id="scheduled-delivery-format"
+                value={deliveryFormat}
+                onChange={(e) => {
+                  const nextFormat = e.target.value as EmailDeliveryFormat;
+                  setDeliveryFormat(nextFormat);
+                  if (nextFormat !== "pdf") setProtectPdf(false);
+                }}
+                className={fieldClass}
+              >
+                <option value="">{t("scheduled.deliveryFormatDefault")}</option>
+                <option value="html">{t("scheduled.deliveryFormatHtml")}</option>
+                <option value="pdf">{t("scheduled.deliveryFormatPdf")}</option>
+              </select>
+              <p className={hintClass}>
+                {deliveryFormat === "html"
+                  ? t("scheduled.deliveryFormatHtmlHint")
+                  : deliveryFormat === "pdf"
+                    ? t("scheduled.deliveryFormatPdfHint")
+                    : t("scheduled.deliveryFormatDefaultHint")}
+              </p>
+              {deliveryFormat === "pdf" && (
+                <label className="flex items-center gap-2 text-sm">
+                  <input
+                    type="checkbox"
+                    checked={protectPdf}
+                    disabled={!emailPdfPasswordConfigured && !protectPdf}
+                    onChange={(e) => setProtectPdf(e.target.checked)}
+                  />
+                  <span>{t("scheduled.deliveryProtectPdf")}</span>
+                </label>
+              )}
+              {deliveryFormat === "pdf" && !emailPdfPasswordConfigured && !protectPdf && (
+                <p className={hintClass}>{t("scheduled.deliveryProtectPdfUnavailable")}</p>
+              )}
+            </div>
+          )}
         </div>
 
         {composerError && (
@@ -468,9 +756,25 @@ export function Scheduled() {
             disabled={saving}
             className="inline-flex items-center gap-2 rounded-md bg-primary px-4 py-2 text-sm font-medium text-primary-foreground transition hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-60"
           >
-            {saving ? <Loader2 className="h-4 w-4 animate-spin" aria-hidden /> : <Plus className="h-4 w-4" aria-hidden />}
-            {t("scheduled.create")}
+            {saving ? (
+              <Loader2 className="h-4 w-4 animate-spin" aria-hidden />
+            ) : editingId ? (
+              <Save className="h-4 w-4" aria-hidden />
+            ) : (
+              <Plus className="h-4 w-4" aria-hidden />
+            )}
+            {editingId ? t("scheduled.saveChanges") : t("scheduled.create")}
           </button>
+          {editingId && (
+            <button
+              type="button"
+              disabled={saving}
+              onClick={resetComposer}
+              className="rounded-md border px-3 py-2 text-sm text-muted-foreground transition hover:bg-muted disabled:opacity-60"
+            >
+              {t("scheduled.cancelEdit")}
+            </button>
+          )}
           <p className={hintClass}>{t("scheduled.executorHint")}</p>
         </div>
       </form>
@@ -504,9 +808,13 @@ export function Scheduled() {
           <ul className="divide-y">
             {runs.map((run) => {
               const status = statusLabel(run);
+              const latest = run.run_history?.[0];
               const zone = displayZone(run);
               return (
-                <li key={run.id} className="flex flex-wrap items-start gap-3 p-4">
+                <li key={run.id} ref={run === target ? linkedJob : undefined}
+                  tabIndex={run === target ? -1 : undefined}
+                  className={cn("flex flex-wrap items-start gap-3 p-4",
+                    run === target && "border-s-2 border-primary bg-primary/5")}>
                   <div className="min-w-0 flex-1 space-y-1">
                     <div className="flex flex-wrap items-center gap-2">
                       {run.title && <span className="font-semibold">{run.title}</span>}
@@ -514,9 +822,9 @@ export function Scheduled() {
                       <span className={hintClass}>{zone}</span>
                       <StatusPill label={status.label} tone={status.tone} />
                     </div>
-                    <p className="truncate text-sm text-muted-foreground">{run.prompt}</p>
+                    <p className="line-clamp-2 break-words text-sm text-muted-foreground">{run.prompt}</p>
                     <p className={hintClass}>
-                      {run.status === "expired"
+                      {run.paused || run.status === "expired" || run.status === "failed"
                         ? t("scheduled.noFurtherRuns", { defaultValue: "No further runs" })
                         : t("scheduled.nextRun", {
                             when: formatInZone(run.next_run_at, zone, locale),
@@ -530,69 +838,148 @@ export function Scheduled() {
                         })}
                       </p>
                     )}
+                    {run.project_id && (
+                      <p className={cn(hintClass, "flex items-center gap-1")}>
+                        <FolderKanban className="h-3.5 w-3.5" aria-hidden />
+                        {t("scheduled.projectSummary")}{" "}
+                        <Link
+                          to={`/projects/${encodeURIComponent(run.project_id)}${run.project_note_id ? `?note=${encodeURIComponent(run.project_note_id)}` : ""}`}
+                          className="text-foreground hover:text-primary hover:underline"
+                        >
+                          {projects.find((project) => project.project_id === run.project_id)?.name ?? run.project_id}
+                        </Link>
+                      </p>
+                    )}
+                    {latest?.project_attachment_failed && (
+                      <p className="text-xs text-warning">{t("scheduled.filing.unattached")}</p>
+                    )}
+                    {latest?.project_filing && (
+                      <p className={cn("text-xs", latest.project_filing === "failed" ? "text-danger"
+                        : latest.project_filing === "pending" ? "text-warning" : "text-muted-foreground")}>
+                        {t(`scheduled.filing.${latest.project_filing}`)}
+                        {latest.project_filing === "pending" && !run.paused && latest.filing_retry_at != null &&
+                          <> · {t("scheduled.filing.retry", { when: formatInZone(latest.filing_retry_at, zone, locale) })}</>}
+                      </p>
+                    )}
                     {run.last_error && (
                       <p className="break-words text-xs text-danger">
                         {t("scheduled.lastError", { error: run.last_error })}
                       </p>
                     )}
                     {run.delivery_channel && (
-                      <p
-                        className={
-                          run.delivery_status === "failed"
-                            ? "break-words text-xs text-danger"
-                            : hintClass
-                        }
-                      >
-                        {t(`scheduled.delivery_${run.delivery_status}`, {
-                          channel: run.delivery_channel,
-                          defaultValue: t("scheduled.delivery_none", {
-                            channel: run.delivery_channel,
-                          }),
-                        })}
-                        {run.delivery_status === "failed" && run.delivery_error
-                          ? ` — ${run.delivery_error}`
-                          : ""}
-                      </p>
-                    )}
-                    {run.delivery_format && (
-                      <p className={hintClass}>
-                        {run.delivery_format.toUpperCase()}{run.protect_pdf ? " · " + t("scheduled.pdfProtected", { defaultValue: "password protected" }) : ""}
-                      </p>
+                      <>
+                        <p className={hintClass}>
+                          {t("scheduled.deliverySummary", {
+                            channel:
+                              channelStatus[run.delivery_channel]?.display_name ||
+                              run.delivery_channel,
+                            target:
+                              run.delivery_target_label ||
+                              run.delivery_target ||
+                              t("scheduled.deliveryUnknownTarget"),
+                          })}
+                        </p>
+                        <p
+                          className={
+                            run.delivery_status === "failed"
+                              ? "break-words text-xs text-danger"
+                              : hintClass
+                          }
+                        >
+                          {["unknown", "partial", "revoked"].includes(run.delivery_status)
+                            ? t(`notices.${run.delivery_status as "unknown" | "partial" | "revoked"}`)
+                            : t(`scheduled.delivery_${run.delivery_status}`, {
+                            channel:
+                              channelStatus[run.delivery_channel]?.display_name ||
+                              run.delivery_channel,
+                            defaultValue: t("scheduled.delivery_none", {
+                              channel:
+                                channelStatus[run.delivery_channel]?.display_name ||
+                                run.delivery_channel,
+                            }),
+                          })}
+                          {run.delivery_status === "failed" && run.delivery_error
+                            ? ` — ${run.delivery_error}`
+                            : ""}
+                        </p>
+                      </>
                     )}
                     {verdictCell(run)}
+                    {!!run.run_history?.length && (
+                      <details className={hintClass}>
+                        <summary className="cursor-pointer">{t("automation.history")}</summary>
+                        {run.run_history.map((entry, index) => (
+                          <div key={index} className="mt-2 flex flex-wrap gap-3">
+                            {entry.session_id ? (
+                              <Link className="underline" to={"/?session=" + encodeURIComponent(entry.session_id)}>
+                                {formatInZone(entry.at, zone, locale)}
+                              </Link>
+                            ) : formatInZone(entry.at, zone, locale)}
+                            <span>{entry.result === "queued" ? t("automation.queued") :
+                              entry.result === "completed" ? t("scheduled.statusCompleted") : t("scheduled.statusFailed")}</span>
+                            {entry.project_attachment_failed && index > 0 && <span>{t("scheduled.filing.unattached")}</span>}
+                            {entry.project_filing && index > 0 && <span>{t(`scheduled.filing.${entry.project_filing}`)}</span>}
+                            {entry.project_filing === "filed" && entry.filed_project_id && entry.project_revision && (
+                              <Link className="text-primary underline"
+                                to={`/projects/${encodeURIComponent(entry.filed_project_id)}?note=${encodeURIComponent(entry.project_revision)}`}>
+                                {t("projects.filedReview")}
+                              </Link>
+                            )}
+                            {entry.tokens != null && <span>{entry.tokens.toLocaleString()} {t("agent.tokenUsage.live")}</span>}
+                          </div>
+                        ))}
+                      </details>
+                    )}
                   </div>
-                  {pendingDelete === run.id ? (
-                    <div className="flex items-center gap-1.5">
-                      {/* Cancel first so it inherits the Delete button's spot —
-                          an accidental double-click disarms instead of destroying. */}
-                      <button
-                        type="button"
-                        onClick={() => setPendingDelete(null)}
-                        className="rounded-md border px-2.5 py-1.5 text-xs text-muted-foreground transition hover:bg-muted"
-                      >
-                        {t("layout.cancel")}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => void handleConfirmedDelete(run.id)}
-                        aria-label={t("scheduled.confirmDeleteAria", { prompt: run.prompt })}
-                        className="inline-flex items-center gap-1.5 rounded-md border border-danger bg-danger/10 px-2.5 py-1.5 text-xs text-danger transition"
-                      >
-                        <Trash2 className="h-3.5 w-3.5" aria-hidden />
-                        {t("scheduled.confirmDelete")}
-                      </button>
-                    </div>
-                  ) : (
+                  {run.source_type!=="system"&&<div className="flex flex-wrap items-center gap-1.5">
+                    {!["expired","cancelled","running"].includes(run.status)&&<ResearchControls id={run.id} revision={run.revision} paused={run.paused} failed={run.status==="failed"} refresh={refresh} />}
                     <button
                       type="button"
-                      onClick={() => setPendingDelete(run.id)}
-                      aria-label={t("scheduled.deleteAria", { prompt: run.prompt })}
-                      className="inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs text-muted-foreground transition hover:bg-muted"
+                      onClick={() => beginEdit(run)}
+                      disabled={(run.status === "running" || run.delivery_status === "sending")}
+                      aria-label={t("scheduled.editAria", { prompt: run.prompt })}
+                      title={
+                        (run.status === "running" || run.delivery_status === "sending")
+                          ? t("scheduled.editRunningDisabled")
+                          : undefined
+                      }
+                      className="inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs text-muted-foreground transition hover:bg-muted disabled:cursor-not-allowed disabled:opacity-50"
                     >
-                      <Trash2 className="h-3.5 w-3.5" aria-hidden />
-                      {t("scheduled.delete")}
+                      <Pencil className="h-3.5 w-3.5" aria-hidden />
+                      {t("scheduled.edit")}
                     </button>
-                  )}
+                    {pendingDelete?.id === run.id && pendingDelete.revision === run.revision ? (
+                      <>
+                        {/* Cancel first so an accidental double-click disarms instead of destroying. */}
+                        <button
+                          type="button"
+                          onClick={() => setPendingDelete(null)}
+                          className="rounded-md border px-2.5 py-1.5 text-xs text-muted-foreground transition hover:bg-muted"
+                        >
+                          {t("layout.cancel")}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleConfirmedDelete(pendingDelete)}
+                          aria-label={t("scheduled.confirmDeleteAria", { prompt: run.prompt })}
+                          className="inline-flex items-center gap-1.5 rounded-md border border-danger bg-danger/10 px-2.5 py-1.5 text-xs text-danger transition"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" aria-hidden />
+                          {t("scheduled.confirmDelete")}
+                        </button>
+                      </>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => setPendingDelete(run)}
+                        aria-label={t("scheduled.deleteAria", { prompt: run.prompt })}
+                        className="inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs text-muted-foreground transition hover:bg-muted"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" aria-hidden />
+                        {t("scheduled.delete")}
+                      </button>
+                    )}
+                  </div>}
                 </li>
               );
             })}

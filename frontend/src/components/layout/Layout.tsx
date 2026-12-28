@@ -1,7 +1,7 @@
 import { useTranslation } from "react-i18next";
-import { useEffect, useRef, useState, useCallback } from "react";
+import { useEffect, useRef, useState, useCallback, useMemo } from "react";
 import { Link, Outlet, useLocation, useSearchParams } from "react-router";
-import { Activity, BarChart3, Bot, CalendarClock, CandlestickChart, Check, ChevronDown, FileText, FlaskConical, Languages, Moon, Sun, Plus, Trash2, Pencil, MessageSquare, ChevronsLeft, ChevronsRight, Settings, Layers, Loader2, WalletCards, Package, Image, Menu, X, UserRound, ArrowUpRight } from "lucide-react";
+import { Network, FolderKanban, Microscope, ChartNoAxesCombined, Activity, BarChart3, Bot, CalendarClock, CandlestickChart, Check, ChevronDown, FileText, FlaskConical, Languages, Moon, Sun, Plus, Trash2, Pencil, MessageSquare, ChevronsLeft, ChevronsRight, Settings, Layers, Loader2, WalletCards, Package, Image, Menu, X, UserRound, ArrowUpRight } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { useDarkMode } from "@/hooks/useDarkMode";
 import { api, type SessionItem } from "@/lib/api";
@@ -34,6 +34,11 @@ export function Layout() {
   const sseStatus = useAgentStore(s => s.sseStatus);
   const sseRetryAttempt = useAgentStore(s => s.sseRetryAttempt);
   const streamingSessionId = useAgentStore(s => s.streamingSessionId);
+  const activities = useAgentStore(s => s.sessionActivities);
+  const runningSessions = useMemo(() => new Set(
+    activities.filter(item => item.running || item.background_tasks.some(task => task.status === "running"))
+      .map(item => item.session_id),
+  ), [activities]);
   const activeSessionId = searchParams.get("session");
   const [sidebarWidth, setSidebarWidth] = useState(() => {
     const value = parseInt(safeGet("qa-sidebar-width") ?? "", 10);
@@ -63,13 +68,17 @@ export function Layout() {
   const groups = [
     { label: t("layout.workspaceGroup", { defaultValue: zh ? "工作空间" : "WORKSPACE" }), items: [
       { to: "/", icon: Bot, label: t("layout.agent") },
+      { to: "/desk", icon: Network, label: t("layout.desk") },
+      { to: "/projects", icon: FolderKanban, label: t("layout.projects") },
       { to: "/portfolio", icon: WalletCards, label: t("layout.portfolio") },
       { to: "/paper-trading", icon: FlaskConical, label: t("layout.paperTrading") },
+      { to: "/paper-ledger", icon: ChartNoAxesCombined, label: t("layout.paperLedger") },
       { to: "/reports", icon: FileText, label: t("layout.reports") },
       { to: "/scheduled", icon: CalendarClock, label: t("layout.scheduled") },
       { to: "/runtime", icon: Activity, label: t("layout.runtime") },
     ] },
     { label: t("layout.researchGroup", { defaultValue: zh ? "研究工具" : "RESEARCH TOOLS" }), items: [
+      { to: "/research-lab", icon: Microscope, label: t("layout.researchLab") },
       { to: "/alpha-zoo", icon: Layers, label: t("layout.alphaZoo") },
       { to: "/options", icon: CandlestickChart, label: t("layout.optionsLab") },
       { to: "/correlation", icon: BarChart3, label: t("layout.correlation") },
@@ -245,7 +254,7 @@ export function Layout() {
             <div className="studio-session-list">
               {sessions.map(session => <div className={cn("studio-session-row group", session.session_id === activeSessionId && "is-active")} key={session.session_id}>
                 <Link to={`/agent?session=${session.session_id}`} onClick={closeDrawer} title={session.title || session.session_id} aria-current={session.session_id === activeSessionId ? "page" : undefined}>
-                  {streamingSessionId === session.session_id ? <Loader2 size={13} className="animate-spin text-primary shrink-0" /> : <MessageSquare size={13} strokeWidth={1.4} className="shrink-0" />}
+                  {streamingSessionId === session.session_id || runningSessions.has(session.session_id) ? <Loader2 size={13} className="animate-spin text-primary shrink-0" /> : <MessageSquare size={13} strokeWidth={1.4} className="shrink-0" />}
                   <span className="min-w-0 truncate">{session.title || session.session_id.slice(0, 16)}</span>
                 </Link>
                 <div className="studio-session-actions group-focus-within:opacity-100">

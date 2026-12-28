@@ -19,13 +19,16 @@ export function useChartLifecycle(
   ref: RefObject<HTMLDivElement | null>,
   buildOption: () => EChartsCoreOption,
   deps: readonly unknown[],
+  linked = true,
 ): void {
   const dark = useThemeDark();
   useEffect(() => {
     if (!ref.current) return;
     const chart = echarts.init(ref.current);
-    chart.group = CHART_GROUP;
-    connectCharts();
+    if (linked) {
+      chart.group = CHART_GROUP;
+      connectCharts();
+    }
     chart.setOption(buildOption());
 
     let resizeFrame: number | null = null;
@@ -43,5 +46,5 @@ export function useChartLifecycle(
       chart.dispose();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [...deps, dark]);
+  }, [...deps, dark, linked]);
 }

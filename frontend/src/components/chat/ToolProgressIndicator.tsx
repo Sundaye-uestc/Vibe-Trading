@@ -71,6 +71,47 @@ function detailFor(entry: ToolCallEntry): string {
   return fallback ? truncateDetail(fallback.trim()) : "";
 }
 
+// A preview can also contain a truncated provider response or an old trace.
+// Only the compact, bounded market diagnostic is intended for display.
+const MARKET_ISSUES = [
+  "network_failure", "fetch_failed", "source_unavailable", "no_data",
+  "invalid_data", "unsupported_interval", "unknown_symbol",
+] as const;
+// The backend verifies registered source IDs. Avoid a second provider registry here.
+const MARKET_SOURCE = /^[a-z][a-z0-9_]{0,19}$/;
+const MARKET_CODE = /^(?=.{1,24}$)(?:local:)?(?!sk-|ark-|gh[pous]_)\^?[a-z0-9]+(?:[./=_-][a-z0-9]+){0,3}$/i;
+
+interface MarketIssue {
+  market_issue: typeof MARKET_ISSUES[number];
+  sources: string[];
+  missing: string[];
+}
+
+function readMarketIssue(entry: ToolCallEntry): MarketIssue | null {
+  const { preview, status } = entry;
+  if (
+    entry.tool !== "get_market_data" || status === "running" || status === "needs_resolution"
+    || typeof preview !== "string" || preview.length > 200 || !preview.includes('"market_issue"')
+  ) return null;
+
+  try {
+    const data = JSON.parse(preview);
+    if (!data || typeof data !== "object" || Object.keys(data).length !== 3) return null;
+    const { market_issue, sources, missing } = data;
+    if (
+      !MARKET_ISSUES.includes(market_issue)
+      || !Array.isArray(sources) || sources.length > 3
+      || !sources.every((source) => typeof source === "string" && MARKET_SOURCE.test(source))
+      || !Array.isArray(missing) || missing.length > 3
+      || !missing.every((code) => typeof code === "string" && MARKET_CODE.test(code))
+      || (!missing.length && !sources.length)
+    ) return null;
+    return { market_issue, sources, missing };
+  } catch {
+    return null;
+  }
+}
+
 function entryElapsedSeconds(entry: ToolCallEntry): number | undefined {
   if (entry.elapsed_s != null) return entry.elapsed_s;
   if (entry.elapsed_ms != null) return entry.elapsed_ms / 1000;
@@ -123,9 +164,10 @@ function ProgressRing({ current, total }: RingProps): JSX.Element {
 interface RowProps {
   entries: ToolCallEntry[];
   eta: number | null;
+  issue: MarketIssue | null;
 }
 
-function ToolRow({ entries, eta }: RowProps): JSX.Element {
+function ToolRow({ entries, eta, issue }: RowProps): JSX.Element {
   const { t } = useTranslation();
   const entry = entries[entries.length - 1];
   const progress = entries.length === 1 ? entry.progress : undefined;
@@ -152,11 +194,11 @@ function ToolRow({ entries, eta }: RowProps): JSX.Element {
         : <Loader2 className="h-3 w-3 animate-spin text-primary shrink-0" />;
 
   const localized = localizeToolName(entry.tool);
-  const details = [...new Set(entries.map(detailFor).filter(Boolean))];
+  const details = issue ? [] : [...new Set(entries.map(detailFor).filter(Boolean))];
   const detailText = details.slice(0, 3).join(", ") + (details.length > 3 ? ` +${details.length - 3}` : "");
 
   return (
-    <div className="flex flex-col sm:flex-row sm:items-center gap-x-2 gap-y-0.5 text-xs min-w-0">
+    <div className={`flex flex-col sm:flex-row sm:items-center gap-x-2 gap-y-0.5 text-xs min-w-0${issue ? " sm:flex-wrap" : ""}`}>
       {/* Primary row */}
       <div className="flex items-center gap-2 min-w-0">
         {icon}
@@ -168,6 +210,9 @@ function ToolRow({ entries, eta }: RowProps): JSX.Element {
         </span>
         {(needsResolution || noData) && (
           <span className="shrink-0 text-amber-700 dark:text-amber-400">{t((noData ? "toolProgress.noData" : "toolProgress.needsResolution") as never)}</span>
+        )}
+        {issue && entry.status === "ok" && (
+          <span className="text-amber-700 dark:text-amber-400">{t("toolProgress.market.partial")}</span>
         )}
         {detailText && (
           <span className="min-w-0 truncate text-muted-foreground/80">{detailText}</span>
@@ -181,6 +226,19 @@ function ToolRow({ entries, eta }: RowProps): JSX.Element {
           </span>
         )}
       </div>
+      {issue && (
+        <div className="flex flex-wrap gap-x-3 gap-y-0.5 ps-5 sm:basis-full text-muted-foreground">
+          <span className={entry.status === "error" ? "text-danger" : "text-amber-700 dark:text-amber-400"}>
+            {t(`toolProgress.market.${issue.market_issue}`)}
+          </span>
+          {issue.sources.length > 0 && (
+            <span>{t("toolProgress.market.sources")} <bdi dir="ltr">{issue.sources.join(" → ")}</bdi></span>
+          )}
+          {issue.missing.length > 0 && (
+            <span>{t("toolProgress.market.missing")} <bdi dir="ltr">{issue.missing.join(", ")}</bdi></span>
+          )}
+        </div>
+      )}
       {/* Secondary row: stage + progress bar (+ ETA) */}
       {(progress && (hasDeterminate || stage)) && (
         <div className="flex items-center gap-2 min-w-0 sm:flex-1">
@@ -240,21 +298,22 @@ export const ToolProgressIndicator = memo(function ToolProgressIndicator({
   const etaSamplesRef = useRef<Map<string, EtaSample>>(new Map());
 
   const { rows, running } = useMemo(() => {
-    const rows: ToolCallEntry[][] = [];
+    const rows: Omit<RowProps, "eta">[] = [];
     const running: ToolCallEntry[] = [];
 
     for (const entry of toolCalls) {
       if (entry.status === "running") running.push(entry);
+      const issue = readMarketIssue(entry);
       const lastGroup = rows[rows.length - 1];
       if (
         entry.status === "ok"
-        && lastGroup
-        && lastGroup[0].status === "ok"
-        && lastGroup[0].tool === entry.tool
+        && !issue && lastGroup && !lastGroup.issue
+        && lastGroup.entries[0].status === "ok"
+        && lastGroup.entries[0].tool === entry.tool
       ) {
-        lastGroup.push(entry);
+        lastGroup.entries.push(entry);
       } else {
-        rows.push([entry]);
+        rows.push({ entries: [entry], issue });
       }
     }
     return { rows, running };
@@ -296,10 +355,11 @@ export const ToolProgressIndicator = memo(function ToolProgressIndicator({
 
   return (
     <div className="min-w-0 space-y-1 border-s border-border/40 ps-3">
-      {rows.map((entries) => (
+      {rows.map(({ entries, issue }) => (
         <ToolRow
           key={entries[0].id}
           entries={entries}
+          issue={issue}
           eta={etaById.get(entries[entries.length - 1].id) ?? null}
         />
       ))}

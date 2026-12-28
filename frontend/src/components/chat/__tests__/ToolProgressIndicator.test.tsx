@@ -27,6 +27,93 @@ function makeTc(overrides: Partial<ToolCallEntry> = {}): ToolCallEntry {
 }
 
 describe("ToolProgressIndicator", () => {
+  const failure = {
+    market_issue: "network_failure",
+    sources: ["yahoo", "yfinance"],
+    missing: ["AA.US", "^IXIC", "GC=F"],
+  };
+
+  it("shows the market failure reason and attempted fallback chain without repeating the source argument", () => {
+    const { container } = render(<ToolProgressIndicator toolCalls={[
+      makeTc({ tool: "get_market_data", status: "error", arguments: { source: "yahoo" }, preview: JSON.stringify(failure) }),
+    ]} />);
+    expect(screen.getByText("toolProgress.market.network_failure")).toBeInTheDocument();
+    expect(screen.getByText("yahoo → yfinance")).toBeInTheDocument();
+    expect(screen.getByText("AA.US, ^IXIC, GC=F")).toBeInTheDocument();
+    expect(screen.queryByText("yahoo")).not.toBeInTheDocument();
+    expect(container.querySelector("svg.text-danger")).toBeInTheDocument();
+    expect(container).not.toHaveTextContent("market_issue");
+  });
+
+  it("keeps partial market results distinct between groups of successful calls", () => {
+    const marketCall = makeTc({ tool: "get_market_data", status: "ok" });
+    const { container } = render(<ToolProgressIndicator toolCalls={[
+      { ...marketCall, id: "ok-1" },
+      { ...marketCall, id: "ok-2" },
+      { ...marketCall, id: "partial", preview: JSON.stringify(failure) },
+      { ...marketCall, id: "ok-3" },
+    ]} />);
+    expect(screen.getByText("×2")).toBeInTheDocument();
+    expect(screen.getByText("toolProgress.market.partial")).toBeInTheDocument();
+    expect(screen.getByText("toolProgress.market.network_failure")).toBeInTheDocument();
+    expect(container.querySelectorAll("svg.text-success")).toHaveLength(3);
+    expect(container.querySelector("svg.text-danger")).not.toBeInTheDocument();
+  });
+
+  it("can identify a new provider without requiring a UI registry update", () => {
+    const preview = JSON.stringify({ ...failure, sources: ["new_source_2026"], missing: [] });
+    render(<ToolProgressIndicator toolCalls={[makeTc({ tool: "get_market_data", status: "error", preview })]} />);
+    expect(screen.getByText("new_source_2026")).toBeInTheDocument();
+    expect(screen.queryByText("toolProgress.market.missing")).not.toBeInTheDocument();
+  });
+
+  it.each(["fetch_failed", "source_unavailable", "no_data", "invalid_data", "unsupported_interval", "unknown_symbol"])(
+    "maps %s to a translation and omits empty fields", (reason) => {
+      const preview = JSON.stringify({ market_issue: reason, sources: [], missing: ["600522.SH"] });
+      render(<ToolProgressIndicator toolCalls={[
+        makeTc({ tool: "get_market_data", status: "no_data", preview }),
+      ]} />);
+      expect(screen.getByText(`toolProgress.market.${reason}`)).toBeInTheDocument();
+      expect(screen.getByText("600522.SH")).toBeInTheDocument();
+      expect(screen.queryByText("toolProgress.market.sources")).not.toBeInTheDocument();
+      expect(screen.queryByText("toolProgress.market.partial")).not.toBeInTheDocument();
+    },
+  );
+
+  it("leaves other tools and pending calls alone, even for a valid market preview", () => {
+    const preview = JSON.stringify(failure);
+    const { container } = render(<ToolProgressIndicator toolCalls={[
+      makeTc({ tool: "get_stock_news", status: "error", preview }),
+      makeTc({ id: "live", tool: "get_market_data", status: "running", preview }),
+      makeTc({ id: "held", tool: "get_market_data", status: "needs_resolution", preview }),
+    ]} />);
+    expect(container).not.toHaveTextContent("toolProgress.market");
+    expect(container).not.toHaveTextContent("yahoo");
+    expect(screen.getByText("toolProgress.needsResolution")).toBeInTheDocument();
+  });
+
+  it("never exposes raw, truncated, malformed or untrusted preview data", () => {
+    const previews = [
+      undefined, "", "null", "provider: secret", '{"_unresolved":["OLD.US"]}',
+      JSON.stringify(failure).slice(0, -1),
+      JSON.stringify({ ...failure, market_issue: "secret" }),
+      JSON.stringify({ ...failure, error: "secret" }),
+      JSON.stringify({ ...failure, missing: "secret" }),
+      JSON.stringify({ ...failure, missing: ["sk-secret"] }),
+      JSON.stringify({ ...failure, missing: ["https://secret"] }),
+      JSON.stringify({ ...failure, missing: ["A", "B", "C", "D"] }),
+      JSON.stringify({ ...failure, sources: ["Bearer secret"] }),
+      JSON.stringify({ ...failure, sources: [{}] }),
+    ];
+    const { container } = render(<ToolProgressIndicator toolCalls={previews.map((preview, i) =>
+      makeTc({ id: String(i), tool: "get_market_data", status: "ok", preview, arguments: { symbol: "SPY" } })
+    )} />);
+    expect(container).not.toHaveTextContent("toolProgress.market");
+    expect(container).not.toHaveTextContent(/secret|OLD.US|yahoo/);
+    expect(screen.getByText("SPY")).toBeInTheDocument();
+    expect(screen.getByText(`×${previews.length}`)).toBeInTheDocument();
+  });
+
   it("labels the held instrument and keeps a separate red icon for actual source failures", () => {
     const { container } = render(<ToolProgressIndicator toolCalls={[
       makeTc({ tool: "get_market_data", status: "needs_resolution", arguments: { codes: "MSFT.US", source: "yahoo" } }),

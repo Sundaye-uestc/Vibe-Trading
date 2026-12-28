@@ -62,10 +62,10 @@ def test_a_briefing_is_read_only_once_its_run_is_terminal(
     assert scheduled_routes._read_scheduled_briefing("s1") == ("completed", "VERDICT: hold")
 
 
-def test_the_briefing_is_the_reply_the_user_would_see(
+def test_the_briefing_excludes_private_followup_replies(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The last terminal reply, so the channel and the app never disagree."""
+    """The first scheduled reply is the only one authorized for delivery."""
     _with_messages(
         monkeypatch,
         [
@@ -75,7 +75,7 @@ def test_the_briefing_is_the_reply_the_user_would_see(
         ],
     )
 
-    assert scheduled_routes._read_scheduled_briefing("s1") == ("completed", "final answer")
+    assert scheduled_routes._read_scheduled_briefing("s1") == ("completed", "first pass")
 
 
 def test_a_failed_run_reports_its_status_rather_than_nothing(

@@ -1,13 +1,16 @@
 """Matrix (Element) channel — inbound sync + outbound message/media delivery."""
 
+from __future__ import annotations
+
 import asyncio
 import json
+import logging
 import mimetypes
 import time
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal, TypeAlias
+from typing import TYPE_CHECKING, Any, Literal, TypeAlias
 from urllib.parse import quote, urlparse
 
 from pydantic import Field
@@ -18,31 +21,6 @@ try:
     import aiohttp
     import nh3
     from mistune import create_markdown
-    from nio import (
-        AsyncClient,
-        AsyncClientConfig,
-        InviteEvent,
-        JoinError,
-        KeyVerificationCancel,
-        KeyVerificationEvent,
-        KeyVerificationKey,
-        KeyVerificationMac,
-        KeyVerificationStart,
-        LoginResponse,
-        MatrixRoom,
-        RoomEncryptedMedia,
-        RoomMessage,
-        RoomMessageMedia,
-        RoomMessageText,
-        RoomSendError,
-        RoomSendResponse,
-        RoomTypingError,
-        SyncError,
-        ToDeviceError,
-        UploadError,
-    )
-    from nio.crypto.attachments import decrypt_attachment
-    from nio.exceptions import EncryptionError
 except ImportError as e:
     raise ImportError(
         "Matrix dependencies not installed. Run: pip install vibe-trading-ai[matrix]"
@@ -55,7 +33,6 @@ from src.channels.utils import get_media_dir, get_runtime_subdir
 from src.config.paths import get_data_dir
 from pydantic import BaseModel
 from src.channels.utils import safe_filename
-from src.utils.logging_bridge import redirect_lib_logging
 
 TYPING_NOTICE_TIMEOUT_MS = 30_000
 # Must stay below TYPING_NOTICE_TIMEOUT_MS so the indicator doesn't expire mid-processing.
@@ -68,8 +45,10 @@ _ATTACH_UPLOAD_FAILED = "[attachment: {} - upload failed]"
 _DEFAULT_ATTACH_NAME = "attachment"
 _MSGTYPE_MAP = {"m.image": "image", "m.audio": "audio", "m.video": "video", "m.file": "file"}
 
-MATRIX_MEDIA_EVENT_FILTER = (RoomMessageMedia, RoomEncryptedMedia)
-MatrixMediaEvent: TypeAlias = RoomMessageMedia | RoomEncryptedMedia
+if TYPE_CHECKING:
+    import nio
+
+    MatrixMediaEvent: TypeAlias = nio.RoomMessageMedia | nio.RoomEncryptedMedia
 
 
 class _MediaTooLargeError(Exception):
@@ -217,6 +196,7 @@ class MatrixChannel(BaseChannel):
 
     name = "matrix"
     display_name = "Matrix"
+    hot_reload_noop_keys = frozenset({"allow_from"})
     _STREAM_EDIT_INTERVAL = 2 # min seconds between edit_message_text calls
     monotonic_time = time.monotonic
 
@@ -235,7 +215,11 @@ class MatrixChannel(BaseChannel):
         if isinstance(config, dict):
             config = MatrixConfig.model_validate(config)
         super().__init__(config, bus)
-        self.client: AsyncClient | None = None
+        # Discovery and the settings form need the schema, not the sync SDK.
+        import nio
+
+        self._nio = nio
+        self.client: nio.AsyncClient | None = None
         self._sync_task: asyncio.Task | None = None
         self._typing_tasks: dict[str, asyncio.Task] = {}
         self._restrict_to_workspace = bool(restrict_to_workspace)
@@ -255,7 +239,8 @@ class MatrixChannel(BaseChannel):
         """Start Matrix client and begin sync loop."""
         self._running = True
         self._started_at_ms = int(time.time() * 1000)
-        redirect_lib_logging("nio", level="WARNING")
+        # Keep the chatty nio SDK loggers at WARNING+ during the sync loop.
+        logging.getLogger("nio").setLevel(logging.WARNING)
 
         # The nio E2E store + session.json hold credentials, so they live under
         # the runtime dir (NOT the agent-readable uploads root that
@@ -273,11 +258,11 @@ class MatrixChannel(BaseChannel):
         # Replace ':' with '_' to produce a Windows-safe filename
         safe_store_name = self.config.user_id.replace(":", "_") + f"_{self.config.device_id}.db"
 
-        self.client = AsyncClient(
+        self.client = self._nio.AsyncClient(
             homeserver=self.config.homeserver,
             user=self.config.user_id,
             store_path=self.store_path,
-            config=AsyncClientConfig(
+            config=self._nio.AsyncClientConfig(
                 store_sync_tokens=True,
                 encryption_enabled=self.config.e2ee_enabled,
                 store_name=safe_store_name,
@@ -297,7 +282,7 @@ class MatrixChannel(BaseChannel):
 
             create_new_session = True
             if self.session_path.exists():
-                self.logger.info("Found session.json at {}; attempting to use existing session...", self.session_path)
+                self.logger.info("Found session.json at %s; attempting to use existing session...", self.session_path)
                 try:
                     with open(self.session_path, "r", encoding="utf-8") as f:
                         session = json.load(f)
@@ -308,17 +293,17 @@ class MatrixChannel(BaseChannel):
                     self.logger.info("Successfully loaded from existing session")
                     create_new_session = False
                 except Exception as e:
-                    self.logger.warning("Failed to load from existing session: {}", e)
+                    self.logger.warning("Failed to load from existing session: %s", e)
                     self.logger.info("Falling back to password login...")
 
             if create_new_session:
                 self.logger.info("Using password login...")
                 resp = await self.client.login(self.config.password)
-                if isinstance(resp, LoginResponse):
+                if isinstance(resp, self._nio.LoginResponse):
                     self.logger.info("Logged in using a password; saving details to disk")
                     self._write_session_to_disk(resp)
                 else:
-                    self.logger.error("Failed to log in: {}", resp)
+                    self.logger.error("Failed to log in: %s", resp)
                     return
 
         elif self.config.access_token and self.config.device_id:
@@ -329,7 +314,7 @@ class MatrixChannel(BaseChannel):
                 self.client.load_store()
                 self.logger.info("Successfully loaded from existing session")
             except Exception as e:
-                self.logger.warning("Failed to load from existing session: {}", e)
+                self.logger.warning("Failed to load from existing session: %s", e)
 
         else:
             self.logger.warning("Unable to load a session due to missing password, access_token, or device_id; encryption may not work")
@@ -355,7 +340,7 @@ class MatrixChannel(BaseChannel):
         if self.client:
             await self.client.close()
 
-    def _write_session_to_disk(self, resp: LoginResponse) -> None:
+    def _write_session_to_disk(self, resp: nio.LoginResponse) -> None:
         """Save login session to disk for persistence across restarts."""
         session = {
             "access_token": resp.access_token,
@@ -364,9 +349,9 @@ class MatrixChannel(BaseChannel):
         try:
             with open(self.session_path, "w", encoding="utf-8") as f:
                 json.dump(session, f, indent=2)
-            self.logger.info("Session saved to {}", self.session_path)
+            self.logger.info("Session saved to %s", self.session_path)
         except Exception as e:
-            self.logger.warning("Failed to save session: {}", e)
+            self.logger.warning("Failed to save session: %s", e)
 
     def _is_workspace_path_allowed(self, path: Path) -> bool:
         """Check path is inside workspace (when restriction enabled)."""
@@ -416,7 +401,7 @@ class MatrixChannel(BaseChannel):
         return bool(getattr(room, "encrypted", False))
 
     async def _send_room_content(self, room_id: str,
-                                 content: dict[str, Any]) -> None | RoomSendResponse | RoomSendError:
+                                 content: dict[str, Any]) -> None | nio.RoomSendResponse | nio.RoomSendError:
         """Send m.room.message with E2EE options."""
         if not self.client:
             return None
@@ -488,7 +473,7 @@ class MatrixChannel(BaseChannel):
 
         upload_response = upload_result[0] if isinstance(upload_result, tuple) else upload_result
         encryption_info = upload_result[1] if isinstance(upload_result, tuple) and isinstance(upload_result[1], dict) else None
-        if isinstance(upload_response, UploadError):
+        if isinstance(upload_response, self._nio.UploadError):
             return fail
         mxc_url = getattr(upload_response, "content_uri", None)
         if not isinstance(mxc_url, str) or not mxc_url.startswith("mxc://"):
@@ -544,10 +529,16 @@ class MatrixChannel(BaseChannel):
 
         if meta.get("_stream_end"):
             buf = self._stream_bufs.pop(chat_id, None)
-            if not buf or not buf.event_id or not buf.text:
+            if not buf or not buf.text:
                 return
 
             await self._stop_typing_keepalive(chat_id, clear_typing=True)
+
+            # buf.event_id can still be None here: every periodic edit above
+            # is wrapped in try/except, so a transient send failure (or the
+            # client being briefly unset during a reconnect) leaves it unset
+            # while buf.text keeps accumulating. Send the accumulated reply
+            # as a brand-new message in that case instead of discarding it.
 
             content = _build_matrix_text_content(
                 buf.text,
@@ -586,26 +577,26 @@ class MatrixChannel(BaseChannel):
 
 
     def _register_event_callbacks(self) -> None:
-        self.client.add_event_callback(self._on_message, RoomMessageText)
-        self.client.add_event_callback(self._on_media_message, MATRIX_MEDIA_EVENT_FILTER)
-        self.client.add_event_callback(self._on_room_invite, InviteEvent)
+        self.client.add_event_callback(self._on_message, self._nio.RoomMessageText)
+        self.client.add_event_callback(self._on_media_message, (self._nio.RoomMessageMedia, self._nio.RoomEncryptedMedia))
+        self.client.add_event_callback(self._on_room_invite, self._nio.InviteEvent)
 
     def _register_to_device_callbacks(self) -> None:
         if self.config.e2ee_enabled and self.config.sas_verification:
             self.client.add_to_device_callback(
                 self._on_key_verification_event,
-                (KeyVerificationEvent,),
+                (self._nio.KeyVerificationEvent,),
             )
 
     def _register_response_callbacks(self) -> None:
-        self.client.add_response_callback(self._on_sync_error, SyncError)
-        self.client.add_response_callback(self._on_join_error, JoinError)
-        self.client.add_response_callback(self._on_send_error, RoomSendError)
+        self.client.add_response_callback(self._on_sync_error, self._nio.SyncError)
+        self.client.add_response_callback(self._on_join_error, self._nio.JoinError)
+        self.client.add_response_callback(self._on_send_error, self._nio.RoomSendError)
 
     def _is_sas_sender_allowed(self, sender: str) -> bool:
         return bool(sender and self.is_allowed(sender))
 
-    async def _on_key_verification_event(self, event: KeyVerificationEvent) -> None:
+    async def _on_key_verification_event(self, event: nio.KeyVerificationEvent) -> None:
         try:
             await self._handle_key_verification_event(event)
         except asyncio.CancelledError:
@@ -613,7 +604,7 @@ class MatrixChannel(BaseChannel):
         except Exception:
             self.logger.exception("Matrix SAS verification handling failed")
 
-    async def _handle_key_verification_event(self, event: KeyVerificationEvent) -> None:
+    async def _handle_key_verification_event(self, event: nio.KeyVerificationEvent) -> None:
         if not (self.config.e2ee_enabled and self.config.sas_verification):
             return
         if not self.client:
@@ -624,39 +615,39 @@ class MatrixChannel(BaseChannel):
         if not transaction_id or not self._is_sas_sender_allowed(sender):
             return
 
-        if isinstance(event, KeyVerificationStart):
+        if isinstance(event, self._nio.KeyVerificationStart):
             if "emoji" not in (getattr(event, "short_authentication_string", None) or []):
                 self.logger.info(
-                    "Ignoring Matrix SAS verification from {} without emoji support",
+                    "Ignoring Matrix SAS verification from %s without emoji support",
                     sender,
                 )
                 return
 
             response = await self.client.accept_key_verification(transaction_id)
-            if isinstance(response, ToDeviceError):
-                self.logger.warning("Matrix SAS accept failed for {}: {}", sender, response)
+            if isinstance(response, self._nio.ToDeviceError):
+                self.logger.warning("Matrix SAS accept failed for %s: %s", sender, response)
             return
 
-        if isinstance(event, KeyVerificationKey):
+        if isinstance(event, self._nio.KeyVerificationKey):
             responses = await self.client.send_to_device_messages()
-            if any(isinstance(response, ToDeviceError) for response in responses):
-                self.logger.warning("Matrix SAS key share failed for {}", sender)
+            if any(isinstance(response, self._nio.ToDeviceError) for response in responses):
+                self.logger.warning("Matrix SAS key share failed for %s", sender)
                 return
 
             response = await self.client.confirm_short_auth_string(transaction_id)
-            if isinstance(response, ToDeviceError):
-                self.logger.warning("Matrix SAS confirm failed for {}: {}", sender, response)
+            if isinstance(response, self._nio.ToDeviceError):
+                self.logger.warning("Matrix SAS confirm failed for %s: %s", sender, response)
             return
 
-        if isinstance(event, KeyVerificationMac):
+        if isinstance(event, self._nio.KeyVerificationMac):
             sas = getattr(self.client, "key_verifications", {}).get(transaction_id)
             if sas is not None and getattr(sas, "verified", False):
-                self.logger.info("Matrix SAS verification completed for {}", sender)
+                self.logger.info("Matrix SAS verification completed for %s", sender)
             return
 
-        if isinstance(event, KeyVerificationCancel):
+        if isinstance(event, self._nio.KeyVerificationCancel):
             self.logger.info(
-                "Matrix SAS verification cancelled by {}: {}",
+                "Matrix SAS verification cancelled by %s: %s",
                 sender,
                 getattr(event, "reason", ""),
             )
@@ -671,7 +662,7 @@ class MatrixChannel(BaseChannel):
         is_fatal = self._is_fatal_auth_response(response)
         (self.logger.error if is_fatal else self.logger.warning)("{} failed: {}", label, response)
 
-    async def _on_sync_error(self, response: SyncError) -> None:
+    async def _on_sync_error(self, response: nio.SyncError) -> None:
         self._log_response_error("sync", response)
         if self._is_fatal_auth_response(response):
             # Auth errors won't recover by retry; stop the sync loop instead of
@@ -682,10 +673,10 @@ class MatrixChannel(BaseChannel):
                 with suppress(Exception):
                     self.client.stop_sync_forever()
 
-    async def _on_join_error(self, response: JoinError) -> None:
+    async def _on_join_error(self, response: nio.JoinError) -> None:
         self._log_response_error("join", response)
 
-    async def _on_send_error(self, response: RoomSendError) -> None:
+    async def _on_send_error(self, response: nio.RoomSendError) -> None:
         self._log_response_error("send", response)
 
     async def _set_typing(self, room_id: str, typing: bool) -> None:
@@ -695,8 +686,8 @@ class MatrixChannel(BaseChannel):
         with suppress(Exception):
             response = await self.client.room_typing(room_id=room_id, typing_state=typing,
                                                      timeout=TYPING_NOTICE_TIMEOUT_MS)
-            if isinstance(response, RoomTypingError):
-                self.logger.debug("typing failed for {}: {}", room_id, response)
+            if isinstance(response, self._nio.RoomTypingError):
+                self.logger.debug("typing failed for %s: %s", room_id, response)
 
     async def _start_typing_keepalive(self, room_id: str) -> None:
         """Start periodic typing refresh (spec-recommended keepalive)."""
@@ -735,15 +726,15 @@ class MatrixChannel(BaseChannel):
                 await asyncio.sleep(backoff)
                 backoff = min(backoff * 2, 60.0)
 
-    async def _on_room_invite(self, room: MatrixRoom, event: InviteEvent) -> None:
+    async def _on_room_invite(self, room: nio.MatrixRoom, event: nio.InviteEvent) -> None:
         if self.is_allowed(event.sender):
             await self.client.join(room.room_id)
 
-    def _is_direct_room(self, room: MatrixRoom) -> bool:
+    def _is_direct_room(self, room: nio.MatrixRoom) -> bool:
         count = getattr(room, "member_count", None)
         return isinstance(count, int) and count <= 2
 
-    def _is_bot_mentioned(self, event: RoomMessage) -> bool:
+    def _is_bot_mentioned(self, event: nio.RoomMessage) -> bool:
         """Check m.mentions payload for bot mention."""
         source = getattr(event, "source", None)
         if not isinstance(source, dict):
@@ -756,7 +747,7 @@ class MatrixChannel(BaseChannel):
             return True
         return bool(self.config.allow_room_mentions and mentions.get("room") is True)
 
-    def _is_pre_startup_event(self, event: RoomMessage) -> bool:
+    def _is_pre_startup_event(self, event: nio.RoomMessage) -> bool:
         """Skip events that landed in the timeline before this process started.
 
         Matrix sync replays the room timeline on each startup/restart; without
@@ -766,7 +757,7 @@ class MatrixChannel(BaseChannel):
         ts = getattr(event, "server_timestamp", None)
         return isinstance(ts, int) and ts < self._started_at_ms
 
-    def _should_process_message(self, room: MatrixRoom, event: RoomMessage) -> bool:
+    def _should_process_message(self, room: nio.MatrixRoom, event: nio.RoomMessage) -> bool:
         """Apply sender and room policy checks."""
         if not self.is_allowed(event.sender):
             return False
@@ -785,21 +776,21 @@ class MatrixChannel(BaseChannel):
         return get_media_dir("matrix")
 
     @staticmethod
-    def _event_source_content(event: RoomMessage) -> dict[str, Any]:
+    def _event_source_content(event: nio.RoomMessage) -> dict[str, Any]:
         source = getattr(event, "source", None)
         if not isinstance(source, dict):
             return {}
         content = source.get("content")
         return content if isinstance(content, dict) else {}
 
-    def _event_thread_root_id(self, event: RoomMessage) -> str | None:
+    def _event_thread_root_id(self, event: nio.RoomMessage) -> str | None:
         relates_to = self._event_source_content(event).get("m.relates_to")
         if not isinstance(relates_to, dict) or relates_to.get("rel_type") != "m.thread":
             return None
         root_id = relates_to.get("event_id")
         return root_id if isinstance(root_id, str) and root_id else None
 
-    def _thread_metadata(self, event: RoomMessage) -> dict[str, str] | None:
+    def _thread_metadata(self, event: nio.RoomMessage) -> dict[str, str] | None:
         if not (root_id := self._event_thread_root_id(event)):
             return None
         meta: dict[str, str] = {"thread_root_event_id": root_id}
@@ -883,7 +874,7 @@ class MatrixChannel(BaseChannel):
             async with aiohttp.ClientSession(timeout=timeout, headers=headers) as session:
                 async with session.get(media_url, params={"allow_remote": "true"}) as response:
                     if response.status >= 400:
-                        self.logger.warning("download failed for {}: HTTP {}", mxc_url, response.status)
+                        self.logger.warning("download failed for %s: HTTP %s", mxc_url, response.status)
                         return None
                     content_length = response.headers.get("Content-Length")
                     if content_length is not None:
@@ -902,7 +893,7 @@ class MatrixChannel(BaseChannel):
         except _MediaTooLargeError:
             raise
         except (aiohttp.ClientError, asyncio.TimeoutError, OSError):
-            self.logger.warning("download failed for {}", mxc_url, exc_info=True)
+            self.logger.warning("download failed for %s", mxc_url, exc_info=True)
             return None
 
     def _decrypt_media_bytes(self, event: MatrixMediaEvent, ciphertext: bytes) -> bytes | None:
@@ -911,14 +902,17 @@ class MatrixChannel(BaseChannel):
         sha256 = hashes.get("sha256") if isinstance(hashes, dict) else None
         if not all(isinstance(v, str) for v in (key, sha256, iv)):
             return None
+        from nio.crypto.attachments import decrypt_attachment
+        from nio.exceptions import EncryptionError
+
         try:
             return decrypt_attachment(ciphertext, key, sha256, iv)
         except (EncryptionError, ValueError, TypeError):
-            self.logger.warning("decrypt failed for event {}", getattr(event, "event_id", ""))
+            self.logger.warning("decrypt failed for event %s", getattr(event, "event_id", ""))
             return None
 
     async def _fetch_media_attachment(
-        self, room: MatrixRoom, event: MatrixMediaEvent,
+        self, room: nio.MatrixRoom, event: MatrixMediaEvent,
     ) -> tuple[dict[str, Any] | None, str]:
         """Download, decrypt if needed, and persist a Matrix attachment."""
         atype = self._event_attachment_type(event)
@@ -966,7 +960,7 @@ class MatrixChannel(BaseChannel):
         }
         return attachment, _ATTACH_MARKER.format(path)
 
-    def _base_metadata(self, room: MatrixRoom, event: RoomMessage) -> dict[str, Any]:
+    def _base_metadata(self, room: nio.MatrixRoom, event: nio.RoomMessage) -> dict[str, Any]:
         """Build common metadata for text and media handlers."""
         meta: dict[str, Any] = {"room": getattr(room, "display_name", room.room_id)}
         if isinstance(eid := getattr(event, "event_id", None), str) and eid:
@@ -975,7 +969,7 @@ class MatrixChannel(BaseChannel):
             meta.update(thread)
         return meta
 
-    async def _on_message(self, room: MatrixRoom, event: RoomMessageText) -> None:
+    async def _on_message(self, room: nio.MatrixRoom, event: nio.RoomMessageText) -> None:
         if (
             event.sender == self.config.user_id
             or self._is_pre_startup_event(event)
@@ -993,7 +987,7 @@ class MatrixChannel(BaseChannel):
             await self._stop_typing_keepalive(room.room_id, clear_typing=True)
             raise
 
-    async def _on_media_message(self, room: MatrixRoom, event: MatrixMediaEvent) -> None:
+    async def _on_media_message(self, room: nio.MatrixRoom, event: MatrixMediaEvent) -> None:
         if (
             event.sender == self.config.user_id
             or self._is_pre_startup_event(event)
@@ -1005,13 +999,7 @@ class MatrixChannel(BaseChannel):
         if isinstance(body := getattr(event, "body", None), str) and body.strip():
             parts.append(body.strip())
 
-        if attachment and attachment.get("type") == "audio":
-            transcription = await self.transcribe_audio(attachment["path"])
-            if transcription:
-                parts.append(f"[transcription: {transcription}]")
-            else:
-                parts.append(marker)
-        elif marker:
+        if marker:
             parts.append(marker)
 
         await self._start_typing_keepalive(room.room_id)

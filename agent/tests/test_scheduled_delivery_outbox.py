@@ -12,12 +12,10 @@ from __future__ import annotations
 import asyncio
 from pathlib import Path
 
-import pytest
 
 from src.scheduled_research.executor import ScheduledResearchExecutor
 from src.scheduled_research.models import (
     DeliveryStatus,
-    JobStatus,
     ScheduledResearchJob,
 )
 from src.scheduled_research.store import ScheduledResearchJobStore
@@ -71,6 +69,30 @@ def test_a_job_without_a_channel_never_arms_the_outbox(tmp_path: Path) -> None:
 
     assert store.get("j1").delivery.status is DeliveryStatus.NONE
     assert sender.sent == []
+
+
+def test_protected_pdf_flag_reaches_channel_sender_without_a_password(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    job = _job(
+        delivery_channel="email",
+        delivery_target="reader@example.test",
+        delivery_format="pdf",
+        protect_pdf=True,
+    )
+    store.upsert(job)
+    calls = []
+
+    async def sender(*args):
+        calls.append(args)
+
+    executor = _executor(
+        store,
+        reader=lambda _session: ("completed", "briefing"),
+        sender=sender,
+    )
+    asyncio.run(executor.tick(now_ms=1_000))
+
+    assert calls == [("email", "reader@example.test", "briefing", "pdf", True)]
 
 
 def test_a_firing_arms_the_outbox_and_the_sweep_delivers_it(tmp_path: Path) -> None:
@@ -206,8 +228,6 @@ def test_a_sweep_running_inside_another_sweep_cannot_double_send(tmp_path: Path)
     """
     store = _store(tmp_path)
     store.upsert(_job(delivery_channel="telegram"))
-    executor = _executor(store, reader=lambda _s: ("completed", "once"))
-
     reentered: list[int] = []
 
     async def _sender(channel: str, target: str | None, text: str) -> None:
@@ -216,7 +236,7 @@ def test_a_sweep_running_inside_another_sweep_cannot_double_send(tmp_path: Path)
         sender.sent.append((channel, target, text))
 
     sender = _Sender()
-    executor._channel_sender = _sender
+    executor = _executor(store, reader=lambda _s: ("completed", "once"), sender=_sender)
 
     asyncio.run(executor.tick(now_ms=1_000))
 

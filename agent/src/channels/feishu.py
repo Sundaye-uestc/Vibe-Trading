@@ -7,7 +7,6 @@ import importlib.util
 import json
 import os
 import re
-import tempfile
 import threading
 import time
 import uuid
@@ -23,13 +22,14 @@ from rich.markup import escape
 from rich.panel import Panel
 from rich.text import Text
 
+from src.utils.markdown_tables import split_pipe_row
 from src.channels.bus.events import DeliveryReceipt, OutboundMessage
 from src.channels.bus.queue import MessageBus
+from src.channels import feishu_probe
 from src.channels.base import BaseChannel
 from src.channels.utils import get_media_dir
 from pydantic import BaseModel
 from src.channels.utils import safe_filename
-# logging_bridge not needed (using stdlib logging)
 
 if TYPE_CHECKING:
     from lark_oapi.api.im.v1.model import MentionEvent, P2ImMessageReceiveV1
@@ -49,67 +49,27 @@ def _persist_login_credentials(
 
     The QR flow creates a bot application and returns its secret only once, so
     reporting a successful login without durably storing that secret leaves the
-    channel unusable after the CLI process exits.  Write through a private
-    same-directory temporary file and atomically replace the config so readers
-    never observe a partial credential record.
+    channel unusable after the CLI process exits.  Credential persistence is
+    delegated to :func:`src.config.writer.update_channel_section`, which merges
+    into the raw JSON dict and atomically replaces the config so readers never
+    observe a partial credential record.  The ``ValueError`` contract is kept
+    for callers that already handle a non-JSON config.
     """
-    from src.config.loader import _read_config_file
-    from src.config.paths import get_config_path
+    from src.config.writer import ConfigNotWritableError, update_channel_section
 
-    path = config_path or get_config_path()
-    if path.suffix.lower() != ".json":
-        raise ValueError(
-            "Feishu QR login requires a JSON agent config; use "
-            "~/.vibe-trading/agent.json"
+    try:
+        return update_channel_section(
+            "feishu",
+            {
+                "enabled": True,
+                "app_id": app_id,
+                "app_secret": app_secret,
+                "domain": domain,
+            },
+            config_path=config_path,
         )
-
-    payload: dict[str, Any] = {}
-    if path.exists():
-        payload = _read_config_file(path)
-    channels = payload.setdefault("channels", {})
-    if not isinstance(channels, dict):
-        raise ValueError("agent config 'channels' must be an object")
-    section = channels.setdefault("feishu", {})
-    if not isinstance(section, dict):
-        raise ValueError("agent config 'channels.feishu' must be an object")
-    section.update(
-        {
-            "enabled": True,
-            "app_id": app_id,
-            "app_secret": app_secret,
-            "domain": domain,
-        }
-    )
-
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    content = (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
-    fd, temporary = tempfile.mkstemp(
-        dir=path.parent,
-        prefix=f".{path.name}.",
-        suffix=".tmp",
-    )
-    try:
-        try:
-            with os.fdopen(fd, "wb") as handle:
-                fd = -1
-                handle.write(content)
-                handle.flush()
-                if hasattr(os, "fchmod"):
-                    os.fchmod(handle.fileno(), 0o600)
-                os.fsync(handle.fileno())
-        finally:
-            if fd >= 0:
-                os.close(fd)
-        os.replace(temporary, path)
-    except BaseException:
-        with suppress(OSError):
-            os.unlink(temporary)
-        raise
-    try:
-        os.chmod(path, 0o600)
-    except OSError:
-        pass
-    return path
+    except ConfigNotWritableError as exc:
+        raise ValueError(str(exc)) from exc
 
 
 def _load_lark_runtime() -> tuple[Any, str, str]:
@@ -405,15 +365,6 @@ def _extract_post_content(content_json: dict) -> tuple[str, list[str]]:
     return "", []
 
 
-def _extract_post_text(content_json: dict) -> str:
-    """Extract plain text from Feishu post (rich text) message content.
-
-    Legacy wrapper for _extract_post_content, returns only text.
-    """
-    text, _ = _extract_post_content(content_json)
-    return text
-
-
 class FeishuConfig(BaseModel):
     """Feishu/Lark channel configuration using WebSocket long connection."""
 
@@ -656,8 +607,11 @@ class FeishuChannel(BaseChannel):
 
     name = "feishu"
     display_name = "Feishu"
+    supports_connection_test = True
+    hot_reload_noop_keys = frozenset({"allow_from", "react_emoji", "done_emoji", "tool_hint_prefix"})
 
     _STREAM_EDIT_INTERVAL = 0.5  # throttle between CardKit streaming updates
+    _WS_CLOSE_TIMEOUT_S = 3.0  # bound for the best-effort socket close in stop()
 
     @classmethod
     def default_config(cls) -> dict[str, Any]:
@@ -671,6 +625,7 @@ class FeishuChannel(BaseChannel):
         self._client: Any = None
         self._ws_client: Any = None
         self._ws_thread: threading.Thread | None = None
+        self._ws_loop: asyncio.AbstractEventLoop | None = None
         self._processed_message_ids: OrderedDict[str, None] = OrderedDict()  # Ordered dedup cache
         self._loop: asyncio.AbstractEventLoop | None = None
         self._stream_bufs: dict[str, _FeishuStreamBuf] = {}
@@ -833,15 +788,17 @@ class FeishuChannel(BaseChannel):
             asyncio.set_event_loop(ws_loop)
             # Patch the module-level loop used by lark's ws Client.start()
             _lark_ws_client.loop = ws_loop
+            self._ws_loop = ws_loop
             try:
                 while self._running:
                     try:
                         self._ws_client.start()
                     except Exception as e:
-                        self.logger.warning("WebSocket error: {}", e)
+                        self.logger.warning("WebSocket error: %s", e)
                     if self._running:
                         time.sleep(5)
             finally:
+                self._ws_loop = None
                 if getattr(_lark_ws_client, "loop", None) is ws_loop:
                     _lark_ws_client.loop = previous_loop
                 with suppress(Exception):
@@ -856,7 +813,7 @@ class FeishuChannel(BaseChannel):
             None, self._fetch_bot_open_id
         )
         if self._bot_open_id:
-            self.logger.info("bot open_id: {}", self._bot_open_id)
+            self.logger.info("bot open_id: %s", self._bot_open_id)
         else:
             self.logger.warning("Could not fetch bot open_id; @mention matching may be inaccurate")
 
@@ -868,15 +825,46 @@ class FeishuChannel(BaseChannel):
             await asyncio.sleep(1)
 
     async def stop(self) -> None:
-        """
-        Stop the Feishu bot.
+        """Stop the Feishu bot and terminate the lark WebSocket thread.
 
-        Notice: lark.ws.Client does not expose stop method， simply exiting the program will close the client.
-
-        Reference: https://github.com/larksuite/oapi-sdk-python/blob/v2_main/lark_oapi/ws/client.py#L86
+        ``lark.ws.Client`` exposes no stop method (see
+        https://github.com/larksuite/oapi-sdk-python/blob/v2_main/lark_oapi/ws/client.py#L86),
+        and its ``start()`` blocks inside ``run_until_complete`` on the
+        dedicated loop created by ``run_ws`` while the SDK receive loop runs
+        with ``auto_reconnect=True``. Merely clearing ``_running`` therefore
+        left a zombie WebSocket after a hot swap, with the old and the
+        replacement adapter both answering events. Instead, best-effort close
+        the SDK connection so no socket lingers, then stop the dedicated loop:
+        that unwinds ``run_until_complete``, kills the receive/ping/reconnect
+        tasks so auto-reconnect cannot resurrect them, and the thread exits
+        because ``_running`` is already False. Idempotent, and safe when the
+        channel was never started.
         """
         self._running = False
+        ws_loop = self._ws_loop
+        if ws_loop is not None and ws_loop.is_running():
+            conn = getattr(self._ws_client, "_conn", None)
+            if conn is not None:
+                with suppress(Exception):
+                    await asyncio.wait_for(
+                        asyncio.wrap_future(
+                            asyncio.run_coroutine_threadsafe(conn.close(), ws_loop)
+                        ),
+                        timeout=self._WS_CLOSE_TIMEOUT_S,
+                    )
+            with suppress(Exception):
+                ws_loop.call_soon_threadsafe(ws_loop.stop)
         self.logger.info("bot stopped")
+
+    async def test_connection(self) -> dict[str, Any]:
+        """Validate the Feishu credentials with a standalone token request.
+
+        Delegates to :func:`src.channels.feishu_probe.test_connection`; see
+        that function for the full contract (codes, scrubbing, token discard).
+        """
+        return await feishu_probe.test_connection(
+            self.config, sdk_available=FEISHU_AVAILABLE
+        )
 
     def _fetch_bot_open_id(self) -> str | None:
         """Fetch the bot's own open_id via GET /open-apis/bot/v3/info."""
@@ -897,10 +885,10 @@ class FeishuChannel(BaseChannel):
                 data = json.loads(response.raw.content)
                 bot = (data.get("data") or data).get("bot") or data.get("bot") or {}
                 return bot.get("open_id")
-            self.logger.warning("Failed to get bot info: code={}, msg={}", response.code, response.msg)
+            self.logger.warning("Failed to get bot info: code=%s, msg=%s", response.code, response.msg)
             return None
         except Exception as e:
-            self.logger.warning("Error fetching bot info: {}", e)
+            self.logger.warning("Error fetching bot info: %s", e)
             return None
 
     @staticmethod
@@ -1021,14 +1009,14 @@ class FeishuChannel(BaseChannel):
 
             if not response.success():
                 self.logger.warning(
-                    "Failed to add reaction: code={}, msg={}", response.code, response.msg
+                    "Failed to add reaction: code=%s, msg=%s", response.code, response.msg
                 )
                 return None
             else:
-                self.logger.debug("Added {} reaction to message {}", emoji_type, message_id)
+                self.logger.debug("Added %s reaction to message %s", emoji_type, message_id)
                 return response.data.reaction_id if response.data else None
         except Exception as e:
-            self.logger.warning("Error adding reaction: {}", e)
+            self.logger.warning("Error adding reaction: %s", e)
             return None
 
     async def _add_reaction(self, message_id: str, emoji_type: str = "THUMBSUP") -> str | None:
@@ -1060,13 +1048,13 @@ class FeishuChannel(BaseChannel):
 
             response = self._client.im.v1.message_reaction.delete(request)
             if response.success():
-                self.logger.debug("Removed reaction {} from message {}", reaction_id, message_id)
+                self.logger.debug("Removed reaction %s from message %s", reaction_id, message_id)
             else:
                 self.logger.debug(
-                    "Failed to remove reaction: code={}, msg={}", response.code, response.msg
+                    "Failed to remove reaction: code=%s, msg=%s", response.code, response.msg
                 )
         except Exception as e:
-            self.logger.debug("Error removing reaction: {}", e)
+            self.logger.debug("Error removing reaction: %s", e)
 
     async def _remove_reaction(self, message_id: str, reaction_id: str) -> None:
         """
@@ -1088,7 +1076,7 @@ class FeishuChannel(BaseChannel):
         try:
             task.result()
         except Exception as exc:
-            self.logger.warning("Background task failed: {}", exc)
+            self.logger.warning("Background task failed: %s", exc)
 
     def _on_reaction_added(self, message_id: str, task: asyncio.Task) -> None:
         """Callback: store reaction_id after background add-reaction completes."""
@@ -1149,18 +1137,8 @@ class FeishuChannel(BaseChannel):
         if len(lines) < 3:
             return None
 
-        def split(_line: str) -> list[str]:
-            # Peel only the row's bounding pipes; str.strip("|") would also
-            # drop empty leading/trailing cells (||Name| → Name).
-            parts = _line.strip().split("|")
-            if parts and parts[0] == "":
-                parts = parts[1:]
-            if parts and parts[-1] == "":
-                parts = parts[:-1]
-            return [c.strip() for c in parts]
-
-        headers = [cls._strip_md_formatting(h) for h in split(lines[0])]
-        rows = [[cls._strip_md_formatting(c) for c in split(_line)] for _line in lines[2:]]
+        headers = [cls._strip_md_formatting(h) for h in split_pipe_row(lines[0])]
+        rows = [[cls._strip_md_formatting(c) for c in split_pipe_row(_line)] for _line in lines[2:]]
         columns = [
             {"tag": "column", "name": f"c{i}", "display_name": h, "width": "auto"}
             for i, h in enumerate(headers)
@@ -1405,15 +1383,15 @@ class FeishuChannel(BaseChannel):
                 response = self._client.im.v1.image.create(request)
                 if response.success():
                     image_key = response.data.image_key
-                    self.logger.debug("Uploaded image {}: {}", os.path.basename(file_path), image_key)
+                    self.logger.debug("Uploaded image %s: %s", os.path.basename(file_path), image_key)
                     return image_key
                 else:
                     self.logger.error(
-                        "Failed to upload image: code={}, msg={}", response.code, response.msg
+                        "Failed to upload image: code=%s, msg=%s", response.code, response.msg
                     )
                     return None
         except Exception:
-            self.logger.exception("Error uploading image {}", file_path)
+            self.logger.exception("Error uploading image %s", file_path)
             return None
 
     def _upload_file_sync(self, file_path: str) -> str | None:
@@ -1439,15 +1417,15 @@ class FeishuChannel(BaseChannel):
                 response = self._client.im.v1.file.create(request)
                 if response.success():
                     file_key = response.data.file_key
-                    self.logger.debug("Uploaded file {}: {}", file_name, file_key)
+                    self.logger.debug("Uploaded file %s: %s", file_name, file_key)
                     return file_key
                 else:
                     self.logger.error(
-                        "Failed to upload file: code={}, msg={}", response.code, response.msg
+                        "Failed to upload file: code=%s, msg=%s", response.code, response.msg
                     )
                     return None
         except Exception:
-            self.logger.exception("Error uploading file {}", file_path)
+            self.logger.exception("Error uploading file %s", file_path)
             return None
 
     def _download_image_sync(
@@ -1473,11 +1451,11 @@ class FeishuChannel(BaseChannel):
                 return file_data, response.file_name
             else:
                 self.logger.error(
-                    "Failed to download image: code={}, msg={}", response.code, response.msg
+                    "Failed to download image: code=%s, msg=%s", response.code, response.msg
                 )
                 return None, None
         except Exception:
-            self.logger.exception("Error downloading image {}", image_key)
+            self.logger.exception("Error downloading image %s", image_key)
             return None, None
 
     def _download_file_sync(
@@ -1507,14 +1485,14 @@ class FeishuChannel(BaseChannel):
                 return file_data, response.file_name
             else:
                 self.logger.error(
-                    "Failed to download {}: code={}, msg={}",
+                    "Failed to download %s: code=%s, msg=%s",
                     resource_type,
                     response.code,
                     response.msg,
                 )
                 return None, None
         except Exception:
-            self.logger.exception("Error downloading {} {}", resource_type, file_key)
+            self.logger.exception("Error downloading %s %s", resource_type, file_key)
             return None, None
 
     @staticmethod
@@ -1558,10 +1536,10 @@ class FeishuChannel(BaseChannel):
         elif msg_type in ("audio", "file", "media"):
             file_key = content_json.get("file_key")
             if not file_key:
-                self.logger.warning("{} message missing file_key: {}", msg_type, content_json)
+                self.logger.warning("%s message missing file_key: %s", msg_type, content_json)
                 return None, f"[{msg_type}: missing file_key]"
             if not message_id:
-                self.logger.warning("{} message missing message_id", msg_type)
+                self.logger.warning("%s message missing message_id", msg_type)
                 return None, f"[{msg_type}: missing message_id]"
 
             fallback_filename = file_key[:16]
@@ -1570,7 +1548,7 @@ class FeishuChannel(BaseChannel):
             )
 
             if not data:
-                self.logger.warning("{} download failed: file_key={}", msg_type, file_key)
+                self.logger.warning("%s download failed: file_key=%s", msg_type, file_key)
                 return None, f"[{msg_type}: download failed]"
 
             if not filename:
@@ -1587,7 +1565,7 @@ class FeishuChannel(BaseChannel):
             file_path = media_dir / filename
             file_path.write_bytes(data)
             path_str = str(file_path)
-            self.logger.debug("Downloaded {} to {}", msg_type, path_str)
+            self.logger.debug("Downloaded %s to %s", msg_type, path_str)
             return path_str, f"[{msg_type}: {path_str}]"
 
         return None, f"[{msg_type}: download failed]"
@@ -1606,7 +1584,7 @@ class FeishuChannel(BaseChannel):
             response = self._client.im.v1.message.get(request)
             if not response.success():
                 self.logger.debug(
-                    "could not fetch parent message {}: code={}, msg={}",
+                    "could not fetch parent message %s: code=%s, msg=%s",
                     message_id,
                     response.code,
                     response.msg,
@@ -1638,7 +1616,7 @@ class FeishuChannel(BaseChannel):
                 text = text[: self._REPLY_CONTEXT_MAX_LEN] + "..."
             return f"[Reply to: {text}]"
         except Exception as e:
-            self.logger.debug("error fetching parent message {}: {}", message_id, e)
+            self.logger.debug("error fetching parent message %s: %s", message_id, e)
             return None
 
     def _reply_message_sync(self, parent_message_id: str, msg_type: str, content: str, *, reply_in_thread: bool = False) -> bool:
@@ -1663,17 +1641,17 @@ class FeishuChannel(BaseChannel):
             response = self._client.im.v1.message.reply(request)
             if not response.success():
                 self.logger.error(
-                    "Failed to reply to message {}: code={}, msg={}, log_id={}",
+                    "Failed to reply to message %s: code=%s, msg=%s, log_id=%s",
                     parent_message_id,
                     response.code,
                     response.msg,
                     response.get_log_id(),
                 )
                 return False
-            self.logger.debug("reply sent to message {}", parent_message_id)
+            self.logger.debug("reply sent to message %s", parent_message_id)
             return True
         except Exception:
-            self.logger.exception("Error replying to message {}", parent_message_id)
+            self.logger.exception("Error replying to message %s", parent_message_id)
             return False
 
     def _should_use_reply_in_thread(self, metadata: dict[str, Any]) -> bool:
@@ -1713,7 +1691,7 @@ class FeishuChannel(BaseChannel):
             response = self._client.im.v1.message.create(request)
             if not response.success():
                 self.logger.error(
-                    "Failed to send {} message: code={}, msg={}, log_id={}",
+                    "Failed to send %s message: code=%s, msg=%s, log_id=%s",
                     msg_type,
                     response.code,
                     response.msg,
@@ -1721,10 +1699,10 @@ class FeishuChannel(BaseChannel):
                 )
                 return None
             msg_id = getattr(response.data, "message_id", None)
-            self.logger.debug("{} message sent to {}: {}", msg_type, receive_id, msg_id)
+            self.logger.debug("%s message sent to %s: %s", msg_type, receive_id, msg_id)
             return msg_id
         except Exception:
-            self.logger.exception("Error sending {} message", msg_type)
+            self.logger.exception("Error sending %s message", msg_type)
             return None
 
     def _create_streaming_card_sync(
@@ -1765,7 +1743,7 @@ class FeishuChannel(BaseChannel):
             response = self._client.cardkit.v1.card.create(request)
             if not response.success():
                 self.logger.warning(
-                    "Failed to create streaming card: code={}, msg={}", response.code, response.msg
+                    "Failed to create streaming card: code=%s, msg=%s", response.code, response.msg
                 )
                 return None
             card_id = getattr(response.data, "card_id", None)
@@ -1785,11 +1763,11 @@ class FeishuChannel(BaseChannel):
                 if sent:
                     return card_id
                 self.logger.warning(
-                    "Created streaming card {} but failed to send it to {}", card_id, chat_id
+                    "Created streaming card %s but failed to send it to %s", card_id, chat_id
                 )
             return None
         except Exception as e:
-            self.logger.warning("Error creating streaming card: {}", e)
+            self.logger.warning("Error creating streaming card: %s", e)
             return None
 
     def _stream_update_text_sync(self, card_id: str, content: str, sequence: int) -> bool:
@@ -1815,7 +1793,7 @@ class FeishuChannel(BaseChannel):
             response = self._client.cardkit.v1.card_element.content(request)
             if not response.success():
                 self.logger.warning(
-                    "Failed to stream-update card {}: code={}, msg={}",
+                    "Failed to stream-update card %s: code=%s, msg=%s",
                     card_id,
                     response.code,
                     response.msg,
@@ -1823,7 +1801,7 @@ class FeishuChannel(BaseChannel):
                 return False
             return True
         except Exception as e:
-            self.logger.warning("Error stream-updating card {}: {}", card_id, e)
+            self.logger.warning("Error stream-updating card %s: %s", card_id, e)
             return False
 
     def _set_streaming_mode_sync(self, card_id: str, enabled: bool, sequence: int) -> bool:
@@ -1847,7 +1825,7 @@ class FeishuChannel(BaseChannel):
             response = self._client.cardkit.v1.card.settings(request)
             if not response.success():
                 self.logger.warning(
-                    "Failed to set streaming={} on card {}: code={}, msg={}",
+                    "Failed to set streaming=%s on card %s: code=%s, msg=%s",
                     enabled,
                     card_id,
                     response.code,
@@ -1856,7 +1834,7 @@ class FeishuChannel(BaseChannel):
                 return False
             return True
         except Exception as e:
-            self.logger.warning("Error setting streaming={} on card {}: {}", enabled, card_id, e)
+            self.logger.warning("Error setting streaming=%s on card %s: %s", enabled, card_id, e)
             return False
 
     def _close_streaming_mode_sync(self, card_id: str, sequence: int) -> bool:
@@ -1956,7 +1934,7 @@ class FeishuChannel(BaseChannel):
                     buf.sequence,
                 )
                 self.logger.warning(
-                    "Streaming card {} final update failed, falling back to regular card",
+                    "Streaming card %s final update failed, falling back to regular card",
                     buf.card_id,
                 )
             for chunk in self._split_elements_by_table_limit(
@@ -2058,9 +2036,13 @@ class FeishuChannel(BaseChannel):
                 if buf and buf.card_id:
                     # Delegate to send_delta so tool hints get the same
                     # throttling (and card creation) as regular text deltas.
+                    # Metadata must be forwarded too, otherwise send_delta
+                    # resolves a different stream key than the one just
+                    # checked above and writes to an orphaned buffer/card.
                     await self.send_delta(
                         msg.chat_id,
                         "\n\n" + self._format_tool_hint_delta(hint) + "\n\n",
+                        msg.metadata,
                     )
                     return
                 # No active streaming card — send as a regular interactive card
@@ -2133,7 +2115,7 @@ class FeishuChannel(BaseChannel):
 
             for file_path in msg.media:
                 if not os.path.isfile(file_path):
-                    self.logger.warning("Media file not found: {}", file_path)
+                    self.logger.warning("Media file not found: %s", file_path)
                     continue
                 ext = os.path.splitext(file_path)[1].lower()
                 if ext in self._IMAGE_EXTS:
@@ -2230,20 +2212,31 @@ class FeishuChannel(BaseChannel):
                 )
 
         message_ids: list[str] = []
-        for message_type, payload in payloads:
-            message_id = await loop.run_in_executor(
-                None,
-                self._send_message_sync,
-                receive_id_type,
-                msg.chat_id,
-                message_type,
-                payload,
-            )
-            if not message_id:
-                raise RuntimeError(
-                    f"Feishu did not acknowledge {message_type} message delivery"
+        try:
+            for message_type, payload in payloads:
+                message_id = await loop.run_in_executor(
+                    None,
+                    self._send_message_sync,
+                    receive_id_type,
+                    msg.chat_id,
+                    message_type,
+                    payload,
                 )
-            message_ids.append(message_id)
+                if not message_id:
+                    raise RuntimeError(
+                        f"Feishu did not acknowledge {message_type} message delivery"
+                    )
+                message_ids.append(message_id)
+        except asyncio.CancelledError:
+            if message_ids:
+                msg.metadata["_confirmed_parts"] = len(message_ids)
+            raise
+        except Exception:
+            if message_ids:
+                from src.channels.delivery import DeliveryFailure
+
+                raise DeliveryFailure("partial", confirmed=len(message_ids)) from None
+            raise
         return DeliveryReceipt(
             status="sent",
             provider_message_id=message_ids[-1],
@@ -2265,8 +2258,8 @@ class FeishuChannel(BaseChannel):
             message = event.message
             sender = event.sender
 
-            self.logger.debug("raw message: {}", message.content)
-            self.logger.debug("mentions: {}", getattr(message, "mentions", None))
+            self.logger.debug("raw message: %s", message.content)
+            self.logger.debug("mentions: %s", getattr(message, "mentions", None))
 
             message_id = message.message_id
 
@@ -2350,12 +2343,6 @@ class FeishuChannel(BaseChannel):
                 )
                 if file_path:
                     media_paths.append(file_path)
-
-                if msg_type == "audio" and file_path:
-                    transcription = await self.transcribe_audio(file_path)
-                    if transcription:
-                        content_text = f"[transcription: {transcription}]"
-
                 content_parts.append(content_text)
 
             elif msg_type in (

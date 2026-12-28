@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import re
 import time
-import unicodedata
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -13,26 +12,35 @@ from typing import Any, Literal
 from urllib.parse import urlparse
 
 from pydantic import Field, field_validator, model_validator
-from telegram import (
-    BotCommand,
-    InlineKeyboardButton,
-    InlineKeyboardMarkup,
-    ReactionTypeEmoji,
-    ReplyParameters,
-    Update,
-)
-from telegram.error import BadRequest, NetworkError, TimedOut
-from telegram.ext import Application, CallbackQueryHandler, ContextTypes, MessageHandler, filters
-from telegram.request import HTTPXRequest
-
-from src.channels.bus.events import OutboundMessage
+from src.channels.bus.events import DeliveryReceipt, OutboundMessage
 from src.channels.bus.queue import MessageBus
+from src.utils.markdown_tables import render_plain_table
 from src.channels.base import BaseChannel
 
 from src.channels.utils import get_media_dir
 from pydantic import BaseModel
 from src.channels.utils import validate_url_target
 from src.channels.utils import split_message
+
+try:
+    from telegram import (
+        BotCommand,
+        InlineKeyboardButton,
+        InlineKeyboardMarkup,
+        ReactionTypeEmoji,
+        ReplyParameters,
+        Update,
+    )
+    from telegram.error import BadRequest, NetworkError, TimedOut
+    from telegram.ext import Application, CallbackQueryHandler, ContextTypes, MessageHandler, filters
+    from telegram.request import HTTPXRequest
+except ModuleNotFoundError as exc:
+    if exc.name != "telegram":
+        raise
+    # Keep configuration and destination metadata readable in a base install.
+    TELEGRAM_AVAILABLE = False
+else:
+    TELEGRAM_AVAILABLE = True
 
 TELEGRAM_MAX_MESSAGE_LEN = 4000  # Telegram message character limit
 # Telegram's actual API limit is 4096; we split raw markdown at 4000 as a
@@ -142,15 +150,6 @@ def _tool_hint_to_telegram_blockquote(text: str) -> str:
     return f"<blockquote expandable>{_escape_telegram_html(text)}</blockquote>" if text else ""
 
 
-def _strip_md(s: str) -> str:
-    """Strip markdown inline formatting from text."""
-    s = re.sub(r'\*\*(.+?)\*\*', r'\1', s)
-    s = re.sub(r'__(.+?)__', r'\1', s)
-    s = re.sub(r'~~(.+?)~~', r'\1', s)
-    s = re.sub(r'`([^`]+)`', r'\1', s)
-    return s.strip()
-
-
 def _strip_md_block(text: str) -> str:
     """Strip block-level and inline markdown for readable plain-text preview.
 
@@ -179,52 +178,6 @@ def _strip_md_block(text: str) -> str:
     return text
 
 
-def _split_md_row(line: str) -> list[str]:
-    """Split a markdown table row, keeping empty leading/trailing cells.
-
-    ``str.strip('|')`` would also drop empty edge cells (``||Name|`` → ``Name``,
-    ``|a|b||`` → ``a|b``), so only peel the row's bounding pipes.
-    """
-    parts = line.strip().split("|")
-    if parts and parts[0] == "":
-        parts = parts[1:]
-    if parts and parts[-1] == "":
-        parts = parts[:-1]
-    return [_strip_md(c) for c in parts]
-
-
-def _render_table_box(table_lines: list[str]) -> str:
-    """Convert markdown pipe-table to compact aligned text for <pre> display."""
-
-    def dw(s: str) -> int:
-        return sum(2 if unicodedata.east_asian_width(c) in ('W', 'F') else 1 for c in s)
-
-    rows: list[list[str]] = []
-    has_sep = False
-    for line in table_lines:
-        cells = _split_md_row(line)
-        if all(re.match(r'^:?-+:?$', c) for c in cells if c):
-            has_sep = True
-            continue
-        rows.append(cells)
-    if not rows or not has_sep:
-        return '\n'.join(table_lines)
-
-    ncols = max(len(r) for r in rows)
-    for r in rows:
-        r.extend([''] * (ncols - len(r)))
-    widths = [max(dw(r[c]) for r in rows) for c in range(ncols)]
-
-    def dr(cells: list[str]) -> str:
-        return '  '.join(f'{c}{" " * (w - dw(c))}' for c, w in zip(cells, widths))
-
-    out = [dr(rows[0])]
-    out.append('  '.join('─' * w for w in widths))
-    for row in rows[1:]:
-        out.append(dr(row))
-    return '\n'.join(out)
-
-
 def _markdown_to_telegram_html(text: str) -> str:
     """
     Convert markdown to Telegram-safe HTML.
@@ -250,7 +203,7 @@ def _markdown_to_telegram_html(text: str) -> str:
             while li < len(lines) and re.match(r'^\s*\|.+\|', lines[li]):
                 tbl.append(lines[li])
                 li += 1
-            box = _render_table_box(tbl)
+            box = render_plain_table(tbl)
             if box != '\n'.join(tbl):
                 code_blocks.append(box)
                 rebuilt.append(f"\x00CB{len(code_blocks) - 1}\x00")
@@ -430,6 +383,23 @@ class TelegramChannel(BaseChannel):
 
     name = "telegram"
     display_name = "Telegram"
+    delivery_target_label = "Telegram chat"
+    delivery_target_kind = "chat"
+    delivery_target_placeholder = "Chat, group, or user ID"
+    hot_reload_noop_keys = frozenset({"allow_from", "react_emoji"})
+
+    def delivery_target_suggestions(self) -> list[dict[str, str]]:
+        """Suggest numeric private chats already authorized in allow_from."""
+        suggestions: list[dict[str, str]] = []
+        seen: set[str] = set()
+        for item in self.config.allow_from:
+            value = str(item).strip()
+            candidate = value.split("|", 1)[0] if "|" in value else value
+            if re.fullmatch(r"[0-9]+", candidate) is None or candidate in seen:
+                continue
+            seen.add(candidate)
+            suggestions.append({"kind": "private_chat", "target": candidate})
+        return suggestions
 
     # Commands registered with Telegram's command menu
     BOT_COMMANDS = [
@@ -447,9 +417,9 @@ class TelegramChannel(BaseChannel):
         BotCommand("dream_log", "Show the latest Dream memory change"),
         BotCommand("dream_restore", "Restore Dream memory to an earlier version"),
         BotCommand("help", "Show available commands"),
-    ]
+    ] if TELEGRAM_AVAILABLE else []
 
-    # Regex for slash commands routed to AgentLoop via ``_forward_command``.
+    # Regex for slash commands routed to AgentRuntime via ``_forward_command``.
     # Hyphenated ``dream-*`` commands stay on a separate handler (below).
     TELEGRAM_BUS_SLASH_COMMAND_RE = re.compile(
         r"^/(?:new|stop|restart|status|dream|history|goal|pairing|model|skill)(?:@\w+)?(?:\s+.*)?$"
@@ -509,11 +479,11 @@ class TelegramChannel(BaseChannel):
 
     async def start(self) -> None:
         """Start the Telegram bot."""
+        if not TELEGRAM_AVAILABLE:
+            raise RuntimeError("Telegram dependencies not installed. Run: pip install 'vibe-trading-ai[telegram]'")
         if not self.config.token:
             self.logger.error("bot token not configured")
             return
-
-        self._running = True
 
         proxy = self.config.proxy or None
 
@@ -589,13 +559,13 @@ class TelegramChannel(BaseChannel):
         bot_info = await self._app.bot.get_me()
         self._bot_user_id = getattr(bot_info, "id", None)
         self._bot_username = getattr(bot_info, "username", None)
-        self.logger.info("bot @{} connected", bot_info.username)
+        self.logger.info("bot @%s connected", bot_info.username)
 
         try:
             await self._app.bot.set_my_commands(self.BOT_COMMANDS)
             self.logger.debug("bot commands registered")
         except Exception as e:
-            self.logger.warning("Failed to register bot commands: {}", e)
+            self.logger.warning("Failed to register bot commands: %s", e)
 
         if self.config.mode == "webhook":
             # ``url_path`` is the local HTTP route. ``webhook_url`` is the
@@ -618,7 +588,9 @@ class TelegramChannel(BaseChannel):
                 error_callback=self._on_polling_error,
             )
 
-        # Keep running until stopped
+        # The manager cancels connecting adapters before tearing them down.
+        # Advertise readiness only once the actual listener is up.
+        self._running = True
         while self._running:
             await asyncio.sleep(1)
 
@@ -642,9 +614,14 @@ class TelegramChannel(BaseChannel):
 
         if self._app:
             self.logger.info("Stopping bot...")
-            await self._app.updater.stop()
-            await self._app.stop()
+            if self._app.updater.running:
+                await self._app.updater.stop()
+            if self._app.running:
+                await self._app.stop()
             await self._app.shutdown()
+            # Application.shutdown() is a no-op if initialize() was cancelled
+            # during getMe, after the bot had already opened its HTTP clients.
+            await self._app.bot.shutdown()
             self._app = None
 
     @staticmethod
@@ -719,7 +696,7 @@ class TelegramChannel(BaseChannel):
                 self.logger.debug("sendRichMessage not available, disabling")
                 self._rich_send_disabled = True
             else:
-                self.logger.debug("sendRichMessage rejected: {}", exc)
+                self.logger.debug("sendRichMessage rejected: %s", exc)
             return False
         except Exception as exc:
             err_str = str(exc).lower()
@@ -727,8 +704,26 @@ class TelegramChannel(BaseChannel):
             if is_timeout:
                 self.logger.debug("sendRichMessage timeout, falling back to legacy path")
                 return False
-            self.logger.debug("sendRichMessage failed: {}", exc)
+            self.logger.debug("sendRichMessage failed: %s", exc)
             return False
+
+    async def send_with_receipt(self, msg: OutboundMessage) -> DeliveryReceipt:
+        """Send a proactive text message with explicit provider acknowledgement.
+
+        Args:
+            msg: Destination and final text, independent of chat streaming.
+
+        Returns:
+            Receipt after every part was acknowledged.
+
+        Raises:
+            DeliveryFailure: The client is unavailable or the send is unconfirmed.
+        """
+        from src.channels.delivery import DeliveryFailure, send_text
+
+        if self._app is None:
+            raise DeliveryFailure("not_ready")
+        return await send_text(msg, self.config, bot=self._app.bot)
 
     async def send(self, msg: OutboundMessage) -> None:
         """Send a message through Telegram."""
@@ -746,7 +741,7 @@ class TelegramChannel(BaseChannel):
         try:
             chat_id = int(msg.chat_id)
         except ValueError:
-            self.logger.exception("Invalid chat_id: {}", msg.chat_id)
+            self.logger.exception("Invalid chat_id: %s", msg.chat_id)
             return
         reply_to_message_id = msg.metadata.get("message_id")
         message_thread_id = msg.metadata.get("message_thread_id")
@@ -812,7 +807,7 @@ class TelegramChannel(BaseChannel):
                 )
             except Exception:
                 filename = media_path.rsplit("/", 1)[-1]
-                self.logger.exception("Failed to send media {}", media_path)
+                self.logger.exception("Failed to send media %s", media_path)
                 await self._app.bot.send_message(
                     chat_id=chat_id,
                     text=f"[Failed to send: {filename}]",
@@ -865,7 +860,7 @@ class TelegramChannel(BaseChannel):
                     raise
                 delay = _SEND_RETRY_BASE_DELAY * (2 ** (attempt - 1))
                 self.logger.warning(
-                    "timeout (attempt {}/{}), retrying in {:.1f}s",
+                    "timeout (attempt %s/%s), retrying in %.1fs",
                     attempt, _SEND_MAX_RETRIES, delay,
                 )
                 await asyncio.sleep(delay)
@@ -874,7 +869,7 @@ class TelegramChannel(BaseChannel):
                     raise
                 delay = float(e.retry_after)
                 self.logger.warning(
-                    "Flood Control (attempt {}/{}), retrying in {:.1f}s",
+                    "Flood Control (attempt %s/%s), retrying in %.1fs",
                     attempt, _SEND_MAX_RETRIES, delay,
                 )
                 await asyncio.sleep(delay)
@@ -899,7 +894,7 @@ class TelegramChannel(BaseChannel):
                 **(thread_kwargs or {}),
             )
         except BadRequest as e:
-            self.logger.warning("HTML parse failed, falling back to plain text: {}", e)
+            self.logger.warning("HTML parse failed, falling back to plain text: %s", e)
             try:
                 await self._call_with_retry(
                     self._app.bot.send_message,
@@ -927,7 +922,7 @@ class TelegramChannel(BaseChannel):
 
         if meta.get("_stream_end"):
             buf = self._stream_bufs.get(chat_id)
-            if not buf or not buf.message_id or not buf.text:
+            if not buf or not buf.text:
                 return
             if stream_id is not None and buf.stream_id is not None and buf.stream_id != stream_id:
                 return
@@ -952,16 +947,34 @@ class TelegramChannel(BaseChannel):
                     int_chat_id, raw_text, reply_params, thread_kwargs, None,
                 )
                 if rich_ok:
-                    # Delete the streaming preview message
-                    try:
-                        await self._call_with_retry(
-                            self._app.bot.delete_message,
-                            chat_id=int_chat_id, message_id=buf.message_id,
-                        )
-                    except Exception:
-                        pass  # Preview stays if delete fails
+                    # Delete the streaming preview message, if the earlier
+                    # attempt to create one ever actually succeeded.
+                    if buf.message_id:
+                        try:
+                            await self._call_with_retry(
+                                self._app.bot.delete_message,
+                                chat_id=int_chat_id, message_id=buf.message_id,
+                            )
+                        except Exception:
+                            pass  # Preview stays if delete fails
                     self._stream_bufs.pop(chat_id, None)
                     return
+
+            if not buf.message_id:
+                # No streaming preview was ever created (the initial send
+                # kept failing) and rich-message delivery above was either
+                # disabled or itself failed. Send the accumulated text as a
+                # fresh message instead of falling into the edit path below,
+                # which requires a message_id that was never obtained.
+                reply_params = None
+                if reply_to_message_id := meta.get("message_id"):
+                    with suppress(ValueError):
+                        reply_params = ReplyParameters(
+                            message_id=int(reply_to_message_id), allow_sending_without_reply=True
+                        )
+                await self._send_text(int_chat_id, raw_text, reply_params, thread_kwargs)
+                self._stream_bufs.pop(chat_id, None)
+                return
 
             # Legacy path: edit existing streaming message with HTML
             html_chunks = _split_telegram_markdown_html(raw_text, TELEGRAM_HTML_MAX_LEN)
@@ -978,10 +991,10 @@ class TelegramChannel(BaseChannel):
                 # Network errors (TimedOut, NetworkError) should propagate immediately
                 # to avoid doubling connection demand during pool exhaustion.
                 if self._is_not_modified_error(e):
-                    self.logger.debug("Final stream edit already applied for {}", chat_id)
+                    self.logger.debug("Final stream edit already applied for %s", chat_id)
                     self._stream_bufs.pop(chat_id, None)
                     return
-                self.logger.debug("Final stream edit failed (HTML), trying plain: {}", e)
+                self.logger.debug("Final stream edit failed (HTML), trying plain: %s", e)
                 # Fall back to raw markdown (not HTML) so users don't see raw tags.
                 primary_plain = split_message(raw_text, TELEGRAM_MAX_MESSAGE_LEN)[0] if len(raw_text) > TELEGRAM_MAX_MESSAGE_LEN else raw_text
                 try:
@@ -992,9 +1005,9 @@ class TelegramChannel(BaseChannel):
                     )
                 except Exception as e2:
                     if self._is_not_modified_error(e2):
-                        self.logger.debug("Final stream plain edit already applied for {}", chat_id)
+                        self.logger.debug("Final stream plain edit already applied for %s", chat_id)
                     else:
-                        self.logger.warning("Final stream edit failed: {}", e2)
+                        self.logger.warning("Final stream edit failed: %s", e2)
                         raise  # Let ChannelManager handle retry
             for extra_html_chunk in extra_html_chunks:
                 try:
@@ -1036,7 +1049,7 @@ class TelegramChannel(BaseChannel):
                 buf.message_id = sent.message_id
                 buf.last_edit = now
             except Exception as e:
-                self.logger.warning("Stream initial send failed: {}", e)
+                self.logger.warning("Stream initial send failed: %s", e)
                 raise  # Let ChannelManager handle retry
         elif (now - buf.last_edit) >= self.config.stream_edit_interval:
             if len(buf.text) > TELEGRAM_MAX_MESSAGE_LEN:
@@ -1055,7 +1068,7 @@ class TelegramChannel(BaseChannel):
                 if self._is_not_modified_error(e):
                     buf.last_edit = now
                     return
-                self.logger.warning("Stream edit failed: {}", e)
+                self.logger.warning("Stream edit failed: %s", e)
                 raise  # Let ChannelManager handle retry
 
     async def _flush_stream_overflow(
@@ -1081,7 +1094,7 @@ class TelegramChannel(BaseChannel):
             )
         except Exception as e:
             if not self._is_not_modified_error(e):
-                self.logger.warning("Stream overflow edit failed: {}", e)
+                self.logger.warning("Stream overflow edit failed: %s", e)
                 raise
         for chunk in chunks[1:-1]:
             await self._call_with_retry(
@@ -1228,15 +1241,11 @@ class TelegramChannel(BaseChannel):
             file_path = media_dir / f"{unique_id}{ext}"
             await file.download_to_drive(str(file_path))
             path_str = str(file_path)
-            if media_type in ("voice", "audio"):
-                transcription = await self.transcribe_audio(file_path)
-                if transcription:
-                    self.logger.info("Transcribed {}: {}...", media_type, transcription[:50])
-                    return [path_str], [f"[transcription: {transcription}]"]
-                return [path_str], [f"[{media_type}: {path_str}]"]
+            # No transcription backend is wired up, so voice/audio notes are
+            # forwarded as attachments like any other media.
             return [path_str], [f"[{media_type}: {path_str}]"]
         except Exception as e:
-            self.logger.warning("Failed to download message media: {}", e)
+            self.logger.warning("Failed to download message media: %s", e)
             if add_failure_content:
                 return [], [f"[{media_type}: download failed]"]
             return [], []
@@ -1369,7 +1378,7 @@ class TelegramChannel(BaseChannel):
                             await self._process_message_update(item.update, item.context)
                     except Exception as e:
                         self.logger.warning(
-                            "Telegram queued update handling failed for {}: {}",
+                            "Telegram queued update handling failed for %s: %s",
                             key,
                             e,
                         )
@@ -1378,13 +1387,13 @@ class TelegramChannel(BaseChannel):
         except asyncio.CancelledError:
             raise
         except Exception as e:
-            self.logger.warning("Telegram ordered update worker failed for {}: {}", key, e)
+            self.logger.warning("Telegram ordered update worker failed for %s: %s", key, e)
         finally:
             if not self._inbound_buffers.get(key):
                 self._inbound_workers.pop(key, None)
 
     async def _forward_command(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-        """Forward slash commands to the bus for unified handling in AgentLoop."""
+        """Forward slash commands to the bus for unified handling in AgentRuntime."""
         if not update.message or not update.effective_user:
             return
         if not self._running:
@@ -1469,7 +1478,7 @@ class TelegramChannel(BaseChannel):
         media_paths.extend(current_media_paths)
         content_parts.extend(current_media_parts)
         if current_media_paths:
-            self.logger.debug("Downloaded message media to {}", current_media_paths[0])
+            self.logger.debug("Downloaded message media to %s", current_media_paths[0])
 
         # Reply context: text and/or media from the replied-to message
         reply = getattr(message, "reply_to_message", None)
@@ -1478,13 +1487,13 @@ class TelegramChannel(BaseChannel):
             reply_media, reply_media_parts = await self._download_message_media(reply)
             if reply_media:
                 media_paths = reply_media + media_paths
-                self.logger.debug("Attached replied-to media: {}", reply_media[0])
+                self.logger.debug("Attached replied-to media: %s", reply_media[0])
             tag = reply_ctx or (f"[Reply to: {reply_media_parts[0]}]" if reply_media_parts else None)
             if tag:
                 content_parts.insert(0, tag)
         content = "\n".join(content_parts) if content_parts else "[empty message]"
 
-        self.logger.debug("message from {}: {}...", sender_id, content[:50])
+        self.logger.debug("message from %s: %s...", sender_id, content[:50])
 
         str_chat_id = str(chat_id)
         metadata = self._build_message_metadata(message, user)
@@ -1563,7 +1572,7 @@ class TelegramChannel(BaseChannel):
                 reaction=[ReactionTypeEmoji(emoji=emoji)],
             )
         except Exception as e:
-            self.logger.debug("reaction failed: {}", e)
+            self.logger.debug("reaction failed: %s", e)
 
     async def _remove_reaction(self, chat_id: str, message_id: int) -> None:
         """Remove emoji reaction from a message (best-effort, non-blocking)."""
@@ -1576,7 +1585,7 @@ class TelegramChannel(BaseChannel):
                 reaction=[],
             )
         except Exception as e:
-            self.logger.debug("reaction removal failed: {}", e)
+            self.logger.debug("reaction removal failed: %s", e)
 
     async def _typing_loop(self, chat_id: str) -> None:
         """Repeatedly send 'typing' action until cancelled."""
@@ -1586,7 +1595,7 @@ class TelegramChannel(BaseChannel):
                     await self._app.bot.send_chat_action(chat_id=int(chat_id), action="typing")
                     await asyncio.sleep(4)
         except Exception as e:
-            self.logger.debug("Typing indicator stopped for {}: {}", chat_id, e)
+            self.logger.debug("Typing indicator stopped for %s: %s", chat_id, e)
 
     @staticmethod
     def _format_telegram_error(exc: Exception) -> str:
@@ -1606,18 +1615,18 @@ class TelegramChannel(BaseChannel):
         """Keep long-polling network failures to a single readable line."""
         summary = self._format_telegram_error(exc)
         if isinstance(exc, (NetworkError, TimedOut)):
-            self.logger.warning("polling network issue: {}", summary)
+            self.logger.warning("polling network issue: %s", summary)
         else:
-            self.logger.error("polling error: {}", summary)
+            self.logger.error("polling error: %s", summary)
 
     async def _on_error(self, update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
         """Log polling / handler errors instead of silently swallowing them."""
         summary = self._format_telegram_error(context.error)
 
         if isinstance(context.error, (NetworkError, TimedOut)):
-            self.logger.warning("network issue: {}", summary)
+            self.logger.warning("network issue: %s", summary)
         else:
-            self.logger.error("error: {}", summary)
+            self.logger.error("error: %s", summary)
 
     def _get_extension(
         self,
@@ -1687,7 +1696,7 @@ class TelegramChannel(BaseChannel):
         if query.message:
             with suppress(Exception):
                 await query.message.edit_reply_markup(reply_markup=None)
-        self.logger.debug("Inline button tap from {}: {}", sender_id, button_label)
+        self.logger.debug("Inline button tap from %s: %s", sender_id, button_label)
         self._start_typing(str(chat_id))
         await self._handle_message(
             sender_id=sender_id,

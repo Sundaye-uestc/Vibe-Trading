@@ -20,7 +20,6 @@ from mistune import create_markdown
 
 logger = logging.getLogger(__name__)
 
-_WEASYPRINT_HTML = None
 _PDF_FONT_PATH = Path(__file__).with_name("fonts") / "VibeReportCJK-Regular.ttf"
 _PDF_FONT_NAME = "VibeReportCJK"
 _PDF_FONT_LOCK = Lock()
@@ -70,16 +69,10 @@ def render_email_html(text: str) -> str:
     )
 
 
-def _render_pdf_reportlab(text: str) -> bytes:
-    """Render a simple, paginated PDF without native rendering libraries."""
-    from io import BytesIO
-    from reportlab.lib import colors
-    from reportlab.lib.pagesizes import A4
-    from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
-    from reportlab.lib.units import mm
+def ensure_report_font() -> str:
+    """Register the local CJK font once for chat, reports and email."""
     from reportlab.pdfbase import pdfmetrics
     from reportlab.pdfbase.ttfonts import TTFont
-    from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer
 
     # Bundle a real font instead of relying on viewer-side CJK substitution.
     # Registration is process-wide; scheduled jobs may render concurrently.
@@ -90,6 +83,19 @@ def _render_pdf_reportlab(text: str) -> bytes:
                 _PDF_FONT_NAME, normal=_PDF_FONT_NAME, bold=_PDF_FONT_NAME,
                 italic=_PDF_FONT_NAME, boldItalic=_PDF_FONT_NAME,
             )
+    return _PDF_FONT_NAME
+
+
+def _render_pdf_reportlab(text: str) -> bytes:
+    """Render a simple, paginated PDF without native rendering libraries."""
+    from io import BytesIO
+    from reportlab.lib import colors
+    from reportlab.lib.pagesizes import A4
+    from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
+    from reportlab.lib.units import mm
+    from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer
+
+    ensure_report_font()
     styles = getSampleStyleSheet()
     body = ParagraphStyle("vibe-report-body", parent=styles["BodyText"], fontSize=10,
                           leading=14, spaceAfter=5, wordWrap="CJK", fontName=_PDF_FONT_NAME)
@@ -140,14 +146,10 @@ def _render_pdf_reportlab(text: str) -> bytes:
 
 def render_email_pdf(text: str) -> bytes:
     """Render a real PDF, preferring WeasyPrint and falling back to reportlab."""
-    global _WEASYPRINT_HTML
-    if _WEASYPRINT_HTML is None:
-        try:
-            from weasyprint import HTML
-            _WEASYPRINT_HTML = HTML
-        except (ImportError, OSError):
-            _WEASYPRINT_HTML = False
-    if _WEASYPRINT_HTML is not False:
+    from src.utils.pdf_backend import weasyprint_html
+
+    renderer = weasyprint_html()
+    if renderer:
         try:
             # PDF-only CSS: do not leak a local font URI into HTML emails.
             font_css = (
@@ -155,7 +157,7 @@ def render_email_pdf(text: str) -> bytes:
                 "body, pre, code { font-family: 'Vibe Report CJK', sans-serif; }"
             )
             html = render_email_html(text).replace("</style>", font_css + "</style>", 1)
-            return _WEASYPRINT_HTML(string=html).write_pdf()
+            return renderer(string=html).write_pdf()
         except Exception:
             logger.exception("WeasyPrint failed; falling back to reportlab")
     return _render_pdf_reportlab(text)

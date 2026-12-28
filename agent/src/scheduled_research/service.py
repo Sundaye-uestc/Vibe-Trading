@@ -9,28 +9,33 @@ from datetime import datetime
 from typing import Any, Mapping
 
 from src.channels.targets import resolve_delivery_target
-from src.scheduled_research.executor import next_due, scheduler_enabled_from_env
+from src.scheduled_research.executor import scheduler_enabled_from_env
 from src.scheduled_research.models import (
     JobStatus,
     ScheduledResearchJob,
-    is_interval_schedule,
-    validate_schedule,
-    validate_timezone,
-    validate_timezone_shape,
 )
 from src.scheduled_research.playbooks import get_playbook
-from src.scheduled_research.store import ScheduledResearchJobStore
+from src.scheduled_research.store import default_store as default_store
+from src.scheduling.system_jobs import JOB_ID_RULE_MESSAGE, is_safe_job_id, is_system_job_id
+from src.scheduling.triggers import first_run_at
 
 
 def public_job(job: ScheduledResearchJob) -> dict[str, Any]:
     """Return the user-facing job shape without raw channel destination ids."""
+    from src.notifications.briefings import projection
+
+    receipt = projection(job)
     state = job.status.value
     if job.status in {JobStatus.PENDING, JobStatus.COMPLETED}:
         state = "active"
     return {
         "id": job.id,
         "title": job.title or job.id,
-        "state": state,
+        "state": "paused" if job.paused else state,
+        "project_id": job.project_id,
+        "project_note_id": job.project_note_id,
+        "execution_result": job.execution_result,
+        "run_history": job.run_history[:5],
         "source": {
             "kind": job.source_type,
             "playbook_slug": job.playbook_slug,
@@ -39,17 +44,19 @@ def public_job(job: ScheduledResearchJob) -> dict[str, Any]:
         "schedule": {
             "expression": job.schedule,
             "timezone": job.timezone,
-            "next_run_at": None if job.status is JobStatus.EXPIRED else job.next_run_at,
+            "next_run_at": None if job.paused or job.status in (JobStatus.EXPIRED, JobStatus.FAILED, JobStatus.CANCELLED) else job.next_run_at,
             "end_at": job.end_at,
         },
         "delivery": {
             "channel": job.delivery_channel,
             "target_ref": job.delivery_target_ref,
             "target_label": job.delivery_target_label,
-            "status": job.delivery.status.value,
-            "attempts": job.delivery.attempts,
-            "provider_message_id": job.delivery.provider_message_id,
-            "error": job.delivery.error,
+            "format": job.delivery_format,
+            "protect_pdf": job.protect_pdf,
+            "status": receipt["status"],
+            "attempts": receipt["attempts"],
+            "provider_message_id": receipt["provider_message_id"],
+            "error": receipt["error"],
         },
         "last_run_at": job.last_run_at,
         "last_error": job.last_error,
@@ -72,6 +79,21 @@ def scheduler_status() -> dict[str, Any]:
     if executor is not None:
         running = bool(executor.is_running)
     return {"enabled": enabled, "running": running, "executable": enabled and running}
+
+
+def email_pdf_password_configured() -> bool:
+    """Return whether the active Email channel has a private PDF password.
+
+    Returns:
+        Password presence from the current SMTP settings used for delivery.
+    """
+    try:
+        from src.channels.config import load_channels_config
+
+        section = load_channels_config().get("email", {})
+        return bool(section.get("pdf_password")) if isinstance(section, dict) else False
+    except Exception:
+        return False
 
 
 def _parse_end_at(value: Any) -> int | None:
@@ -110,6 +132,42 @@ def _origin_target(session_id: str | None) -> tuple[str, str, str | None, str]:
     return channel, target, None, "当前会话"
 
 
+def check_review_project(project_id: str | None) -> None:
+    """Validate the explicit project before preview and again at confirmation.
+
+    Args:
+        project_id: Optional project chosen for a recurring briefing.
+
+    Raises:
+        ValueError: Invalid, missing or incompatible with the session pin.
+    """
+    if project_id is None:
+        return
+    from src.projects.session import current
+    from src.projects.shared import get_store
+    from src.scheduled_research.models import validate_project_target
+
+    validate_project_target(project_id)
+    session = current()
+    if session:
+        session.check_target(project_id)
+    project = get_store().get_project(project_id)
+    if project is None or project.project_id != project_id:
+        raise ValueError("Review project unavailable. Select an existing project and request a new proposal.")
+
+
+def _validate_job_id(job_id: str | None) -> None:
+    """Reject reserved or unaddressable user-supplied job IDs."""
+    if job_id is not None:
+        if is_system_job_id(job_id):
+            raise ValueError(
+                f"job id {job_id!r} is reserved for protected system jobs; "
+                "the 'system:' prefix cannot be authored"
+            )
+        if not is_safe_job_id(job_id):
+            raise ValueError(JOB_ID_RULE_MESSAGE)
+
+
 def build_job_from_draft(
     draft: Mapping[str, Any],
     *,
@@ -118,6 +176,8 @@ def build_job_from_draft(
 ) -> ScheduledResearchJob:
     """Validate the public draft and build a persisted-model job."""
     now = int(time.time() * 1000) if now_ms is None else now_ms
+    draft_id = str(draft.get("id") or "") or None
+    _validate_job_id(draft_id)
     title = str(draft.get("title") or "").strip()
     if not title:
         raise ValueError("title is required")
@@ -130,12 +190,13 @@ def build_job_from_draft(
         raise ValueError("delivery must be an object")
 
     source_type = str(source.get("kind") or "prompt")
-    playbook_slug = None
-    config: dict[str, Any] = {}
+    job_id = draft_id or f"sr-{uuid.uuid4().hex[:12]}"
+    expression = str(schedule_spec.get("expression") or "").strip()
     if source_type == "prompt":
         prompt = str(source.get("prompt") or "").strip()
         if not prompt:
             raise ValueError("source.prompt is required")
+        job = _prompt_job(job_id, title, prompt, expression, schedule_spec.get("timezone"), now)
     elif source_type == "playbook":
         playbook_slug = str(source.get("playbook_slug") or "").strip()
         if not playbook_slug:
@@ -144,31 +205,48 @@ def build_job_from_draft(
         variables = source.get("variables") or {}
         if not isinstance(variables, Mapping):
             raise ValueError("source.variables must be an object")
-        prompt = playbook.render(variables)
-        config["playbook"] = playbook_slug
+        # Missing timezone inherits the template. An explicit null requests UTC.
+        overrides = {"timezone": schedule_spec["timezone"]} if "timezone" in schedule_spec else {}
+        job = playbook.to_job(
+            job_id=job_id, schedule=expression, variables=variables, now_ms=now, **overrides,
+        )
+        job.title = title
     else:
         raise ValueError("source.kind must be 'prompt' or 'playbook'")
 
-    expression = str(schedule_spec.get("expression") or "").strip()
-    timezone = schedule_spec.get("timezone")
-    validate_schedule(expression)
-    if is_interval_schedule(expression):
-        validate_timezone_shape(timezone)
-    else:
-        validate_timezone(timezone)
-    next_run_at = now
-    if timezone is not None and not is_interval_schedule(expression):
-        next_run_at = next_due(expression, now, timezone)
+    job.project_id = draft.get("project_id")
+    check_review_project(job.project_id)
+    return _configure_job(job, _parse_end_at(draft.get("end_at")), delivery_spec, session_id=session_id)
 
-    end_at = _parse_end_at(draft.get("end_at"))
+
+def _prompt_job(job_id, title, prompt, expression, timezone, now, *, next_run_at=None, config=None):
+    """Validate cadence and choose the first trigger for both authoring surfaces."""
+    next_run_at = first_run_at(expression, now, timezone, next_run_at=next_run_at)
+    return ScheduledResearchJob(
+        id=job_id, title=title, prompt=prompt, schedule=expression, timezone=timezone,
+        next_run_at=next_run_at, created_at=now, status=JobStatus.PENDING, config=config or {},
+    )
+
+
+def _configure_job(job, end_at, delivery_spec, *, session_id=None, direct=None, password_check=None):
+    """Apply expiry and delivery rules. Only HTTP callers may supply a direct address."""
+    now = job.created_at
     if end_at is not None and end_at <= now:
         raise ValueError("end_at must be in the future")
-    if end_at is not None and next_run_at > end_at:
+    if end_at is not None and job.next_run_at > end_at:
         raise ValueError("the first scheduled run occurs after end_at")
 
     mode = str(delivery_spec.get("mode") or "in_app")
     delivery_channel = delivery_target = target_ref = target_label = None
-    if mode == "configured":
+    if direct is not None:
+        delivery_channel, delivery_target = direct
+        delivery_channel = (delivery_channel or "").strip() or None
+        delivery_target = (delivery_target or "").strip() or None
+        if not delivery_channel:
+            delivery_target = None
+        elif not delivery_target:
+            raise ValueError("delivery_target is required when delivery_channel is set")
+    elif mode == "configured":
         target_ref = str(delivery_spec.get("target_ref") or "").strip()
         if not target_ref:
             raise ValueError("delivery.target_ref is required for configured delivery")
@@ -184,42 +262,22 @@ def build_job_from_draft(
 
     delivery_format = delivery_spec.get("format")
     protect_pdf = delivery_spec.get("protect_pdf", False)
+    if not isinstance(protect_pdf, bool):
+        raise ValueError("delivery.protect_pdf must be a boolean")
     if delivery_format not in (None, "html", "pdf"):
         raise ValueError("delivery.format must be 'html', 'pdf', or null")
     if delivery_format is not None and delivery_channel != "email":
         raise ValueError("delivery.format is supported only for email delivery")
-    if not isinstance(protect_pdf, bool):
-        raise ValueError("delivery.protect_pdf must be a boolean")
     if protect_pdf and delivery_format != "pdf":
         raise ValueError("delivery.protect_pdf requires PDF email delivery")
+    if protect_pdf and not (password_check or email_pdf_password_configured)():
+        raise ValueError("PDF protection requested but no PDF password is configured")
 
-    return ScheduledResearchJob(
-        id=str(draft.get("id") or f"sr-{uuid.uuid4().hex[:12]}"),
-        title=title,
-        prompt=prompt,
-        source_type=source_type,
-        playbook_slug=playbook_slug,
-        schedule=expression,
-        timezone=timezone,
-        next_run_at=next_run_at,
-        end_at=end_at,
-        status=JobStatus.PENDING,
-        created_at=now,
-        config=config,
-        delivery_channel=delivery_channel,
-        delivery_target=delivery_target,
-        delivery_target_ref=target_ref,
-        delivery_target_label=target_label,
-        delivery_format=delivery_format,
-        protect_pdf=protect_pdf,
-    )
-
-
-def default_store() -> ScheduledResearchJobStore:
-    """Return the API singleton when available so every surface shares state."""
-    try:
-        from src.api.scheduled_routes import _get_scheduled_research_store
-
-        return _get_scheduled_research_store()
-    except Exception:
-        return ScheduledResearchJobStore()
+    job.end_at = end_at
+    job.delivery_channel = delivery_channel
+    job.delivery_target = delivery_target
+    job.delivery_target_ref = target_ref
+    job.delivery_target_label = target_label
+    job.delivery_format = delivery_format
+    job.protect_pdf = protect_pdf
+    return job

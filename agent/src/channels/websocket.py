@@ -8,7 +8,6 @@ import json
 import re
 import ssl
 import uuid
-from collections.abc import Callable
 from contextlib import suppress
 from pathlib import Path
 from typing import Any, Self
@@ -18,6 +17,7 @@ from websockets.asyncio.server import ServerConnection, serve, unix_serve
 from websockets.exceptions import ConnectionClosed
 from websockets.http11 import Request as WsRequest
 
+from src.channels import websocket_probe
 from src.channels.bus.events import OUTBOUND_META_AGENT_UI, OutboundMessage
 from src.channels.bus.queue import MessageBus
 from src.channels.base import BaseChannel
@@ -27,14 +27,12 @@ from src.security.workspace_access import (
     WORKSPACE_SCOPE_METADATA_KEY,
     WorkspaceScopeError,
 )
-from src.session.goal_state import goal_state_ws_blob
-from src.session.webui_turns import websocket_turn_wall_started_at
+from src.product.goals import goal_state_ws_blob
 from src.utils.media_decode import (
     FileSizeExceeded,
     save_base64_data_url,
 )
-from src.channelsui.cli_apps_api import normalize_cli_app_mentions
-from src.channelsui.forking import handle_webui_fork_chat
+from src.channelsui.mentions import normalize_mentions
 from src.channelsui.gateway_services import GatewayServices
 from src.channelsui.http_utils import (
     normalize_config_path as _normalize_config_path,
@@ -45,8 +43,6 @@ from src.channelsui.http_utils import (
 from src.channelsui.http_utils import (
     query_first as _query_first,
 )
-from src.channelsui.mcp_presets_api import normalize_mcp_preset_mentions
-from src.channelsui.transcription_ws import webui_transcription_event
 from src.channelsui.websocket_logging import websockets_server_logger
 
 
@@ -140,24 +136,6 @@ class WebSocketConfig(BaseModel):
             "host is 0.0.0.0 (all interfaces) but neither token nor "
             "token_issue_secret is set — set one to prevent unauthenticated access"
         )
-
-
-def publish_runtime_model_update(
-    bus: MessageBus,
-    model: str,
-    model_preset: str | None,
-) -> None:
-    """Enqueue a runtime model snapshot for websocket subscribers (fan-out in-channel)."""
-    bus.outbound.put_nowait(OutboundMessage(
-        channel="websocket",
-        chat_id="*",
-        content="",
-        metadata={
-            "_runtime_model_updated": True,
-            "model": model,
-            "model_preset": model_preset,
-        },
-    ))
 
 
 def _parse_inbound_payload(raw: str) -> str | None:
@@ -266,6 +244,8 @@ class WebSocketChannel(BaseChannel):
 
     name = "websocket"
     display_name = "WebSocket"
+    supports_connection_test = True
+    hot_reload_noop_keys = frozenset({"allow_from"})
 
     def __init__(
         self,
@@ -291,15 +271,11 @@ class WebSocketChannel(BaseChannel):
         self._http_router = gateway.http
         self._tokens = gateway.tokens
         self._media = gateway.media
-        self._transcripts = gateway.transcripts
         self._workspaces = gateway.workspaces
 
         self._stream_text_buffers: dict[tuple[str, str], list[str]] = {}
 
     # -- Subscription bookkeeping -------------------------------------------
-
-    def _workspace_controls_available(self, connection: Any) -> bool:
-        return self._http_router.workspace_controls_available(connection)
 
     def _attach(self, connection: Any, chat_id: str) -> None:
         """Idempotently subscribe *connection* to *chat_id*."""
@@ -316,6 +292,7 @@ class WebSocketChannel(BaseChannel):
             subs.discard(connection)
             if not subs:
                 self._subs.pop(cid, None)
+                self._discard_streams(cid)
         self._conn_default.pop(connection, None)
 
     async def _maybe_push_active_goal_state(self, chat_id: str) -> None:
@@ -336,17 +313,9 @@ class WebSocketChannel(BaseChannel):
             return
         await self.send_goal_state(chat_id, blob)
 
-    async def _maybe_push_turn_run_wall_clock(self, chat_id: str) -> None:
-        """Replay ``goal_status: running`` when a turn is still active (same-process refresh)."""
-        t0 = websocket_turn_wall_started_at(chat_id)
-        if t0 is None:
-            return
-        await self.send_goal_status(chat_id, "running", started_at=t0)
-
     async def _hydrate_after_subscribe(self, chat_id: str) -> None:
         """Replay goal/run strip state after subscribe (same-process refresh)."""
         await self._maybe_push_active_goal_state(chat_id)
-        await self._maybe_push_turn_run_wall_clock(chat_id)
 
     async def _send_event(self, connection: Any, event: str, **fields: Any) -> None:
         """Send a control event (attached, error, ...) to a single connection."""
@@ -358,11 +327,19 @@ class WebSocketChannel(BaseChannel):
         except ConnectionClosed:
             self._cleanup_connection(connection)
         except Exception as e:
-            self.logger.warning("failed to send {} event: {}", event, e)
+            self.logger.warning("failed to send %s event: %s", event, e)
 
     @classmethod
     def default_config(cls) -> dict[str, Any]:
         return WebSocketConfig().model_dump(by_alias=True)
+
+    async def test_connection(self) -> dict[str, Any]:
+        """Validate the WebSocket local configuration with a standalone probe.
+
+        Delegates to :func:`src.channels.websocket_probe.test_connection`; see
+        that function for the full contract (SSL material, TCP bind, codes).
+        """
+        return await websocket_probe.test_connection(self.config)
 
     def _expected_path(self) -> str:
         return _normalize_config_path(self.config.path)
@@ -446,7 +423,7 @@ class WebSocketChannel(BaseChannel):
 
     async def start(self) -> None:
         # (stdlib logging handles websockets SDK output via propagation)
-        ws_logger = websockets_server_logger()
+        ws_logger = websockets_server_logger
 
         self._running = True
         self._stop_event = asyncio.Event()
@@ -464,7 +441,7 @@ class WebSocketChannel(BaseChannel):
             await self._connection_loop(connection)
 
         self.logger.info(
-            "WebSocket server listening on {}",
+            "WebSocket server listening on %s",
             (
                 f"unix:{self.config.unix_socket_path}{self.config.path}"
                 if self.config.unix_socket_path
@@ -473,7 +450,7 @@ class WebSocketChannel(BaseChannel):
         )
         if self.config.token_issue_path:
             self.logger.info(
-                "WebSocket token issue route: {}",
+                "WebSocket token issue route: %s",
                 (
                     f"unix:{self.config.unix_socket_path}{_normalize_config_path(self.config.token_issue_path)}"
                     if self.config.unix_socket_path
@@ -536,7 +513,7 @@ class WebSocketChannel(BaseChannel):
         if not client_id:
             client_id = f"anon-{uuid.uuid4().hex[:12]}"
         elif len(client_id) > 128:
-            self.logger.warning("client_id too long ({} chars), truncating", len(client_id))
+            self.logger.warning("client_id too long (%s chars), truncating", len(client_id))
             client_id = client_id[:128]
 
         default_chat_id = str(uuid.uuid4())
@@ -584,7 +561,7 @@ class WebSocketChannel(BaseChannel):
                     is_dm=False,
                 )
         except Exception as e:
-            self.logger.debug("connection ended: {}", e)
+            self.logger.debug("connection ended: %s", e)
         finally:
             self._cleanup_connection(connection)
 
@@ -627,7 +604,7 @@ class WebSocketChannel(BaseChannel):
                     Path(p).unlink(missing_ok=True)
                 except OSError as exc:
                     self.logger.warning(
-                        "failed to unlink partial media {}: {}", p, exc
+                        "failed to unlink partial media %s: %s", p, exc
                     )
             return [], reason
 
@@ -651,7 +628,7 @@ class WebSocketChannel(BaseChannel):
             except FileSizeExceeded:
                 return _abort("size")
             except Exception as exc:
-                self.logger.warning("media decode failed: {}", exc)
+                self.logger.warning("media decode failed: %s", exc)
                 return _abort("decode")
             if saved is None:
                 return _abort("decode")
@@ -668,13 +645,7 @@ class WebSocketChannel(BaseChannel):
         t = envelope.get("type")
         if t == "new_chat":
             new_id = str(uuid.uuid4())
-            scope = await self._workspace_scope_or_error(
-                connection,
-                lambda: self._workspaces.scope_for_new_chat(
-                    envelope,
-                    controls_available=self._workspace_controls_available(connection),
-                ),
-            )
+            scope = await self._workspace_scope_or_error(connection, envelope)
             if scope is None:
                 return
             self._workspaces.persist_scope(new_id, scope)
@@ -690,7 +661,7 @@ class WebSocketChannel(BaseChannel):
             await self._hydrate_after_subscribe(new_id)
             return
         if t == "fork_chat":
-            await handle_webui_fork_chat(self, connection, envelope)
+            await self._send_event(connection, "error", detail="fork_chat is not available in this runtime")
             return
         if t == "attach":
             cid = envelope.get("chat_id")
@@ -706,16 +677,7 @@ class WebSocketChannel(BaseChannel):
             if not _is_valid_chat_id(cid):
                 await self._send_event(connection, "error", detail="invalid chat_id")
                 return
-            scope = await self._workspace_scope_or_error(
-                connection,
-                lambda: self._workspaces.scope_for_set_request(
-                    envelope,
-                    chat_id=cid,
-                    chat_running=websocket_turn_wall_started_at(cid) is not None,
-                    controls_available=self._workspace_controls_available(connection),
-                ),
-                chat_id=cid,
-            )
+            scope = await self._workspace_scope_or_error(connection, envelope, chat_id=cid)
             if scope is None:
                 return
             self._workspaces.persist_scope(cid, scope)
@@ -728,8 +690,7 @@ class WebSocketChannel(BaseChannel):
             )
             return
         if t == "transcribe_audio":
-            event, payload = await webui_transcription_event(envelope)
-            await self._send_event(connection, event, **payload)
+            await self._send_event(connection, "error", detail="audio transcription is not configured")
             return
         if t == "message":
             cid = envelope.get("chat_id")
@@ -762,16 +723,7 @@ class WebSocketChannel(BaseChannel):
             if not content.strip() and not media_paths:
                 await self._send_event(connection, "error", detail="missing content")
                 return
-            scope = await self._workspace_scope_or_error(
-                connection,
-                lambda: self._workspaces.scope_for_message(
-                    envelope,
-                    chat_id=cid,
-                    chat_running=websocket_turn_wall_started_at(cid) is not None,
-                    controls_available=self._workspace_controls_available(connection),
-                ),
-                chat_id=cid,
-            )
+            scope = await self._workspace_scope_or_error(connection, envelope, chat_id=cid)
             if scope is None:
                 return
 
@@ -781,31 +733,17 @@ class WebSocketChannel(BaseChannel):
             metadata: dict[str, Any] = {"remote": getattr(connection, "remote_address", None)}
             if envelope.get("webui") is True:
                 metadata["webui"] = True
-                metadata.update(self._transcripts.client_turn_metadata(envelope.get("turn_id")))
-            cli_apps = normalize_cli_app_mentions(envelope.get("cli_apps"))
+                turn_id = envelope.get("turn_id")
+                if isinstance(turn_id, str) and turn_id:
+                    metadata["turn_id"] = turn_id
+            cli_apps = normalize_mentions(envelope.get("cli_apps"))
             if cli_apps:
                 metadata["cli_apps"] = cli_apps
-            mcp_presets = normalize_mcp_preset_mentions(envelope.get("mcp_presets"))
+            mcp_presets = normalize_mentions(envelope.get("mcp_presets"))
             if mcp_presets:
                 metadata["mcp_presets"] = mcp_presets
             metadata[WORKSPACE_SCOPE_METADATA_KEY] = scope.metadata()
             self._workspaces.persist_scope(cid, scope)
-            image_generation = envelope.get("image_generation")
-            if isinstance(image_generation, dict) and image_generation.get("enabled") is True:
-                aspect_ratio = image_generation.get("aspect_ratio")
-                metadata["image_generation"] = {
-                    "enabled": True,
-                    "aspect_ratio": aspect_ratio if isinstance(aspect_ratio, str) else None,
-                }
-            if metadata.get("webui") is True and self.is_allowed(client_id):
-                self._transcripts.append_user_message(
-                    cid,
-                    content,
-                    metadata=metadata,
-                    media_paths=media_paths or None,
-                    cli_apps=cli_apps or None,
-                    mcp_presets=mcp_presets or None,
-                )
             await self._handle_message(
                 sender_id=client_id,
                 chat_id=cid,
@@ -820,12 +758,12 @@ class WebSocketChannel(BaseChannel):
     async def _workspace_scope_or_error(
         self,
         connection: Any,
-        resolver: Callable[[], Any],
+        envelope: dict[str, Any],
         *,
         chat_id: str | None = None,
     ) -> Any | None:
         try:
-            return resolver()
+            return self._workspaces.resolve(envelope, chat_id)
         except WorkspaceScopeError as exc:
             await self._send_event(
                 connection,
@@ -852,8 +790,9 @@ class WebSocketChannel(BaseChannel):
                     raise
                 self.logger.debug("server task was already cancelled during shutdown")
             except Exception as e:
-                self.logger.warning("server task error during shutdown: {}", e)
+                self.logger.warning("server task error during shutdown: %s", e)
             self._server_task = None
+        self._stream_text_buffers.clear()
         self._subs.clear()
         self._conn_chats.clear()
         self._conn_default.clear()
@@ -865,19 +804,12 @@ class WebSocketChannel(BaseChannel):
             await connection.send(raw)
         except ConnectionClosed:
             self._cleanup_connection(connection)
-            self.logger.warning("connection gone{}", label)
+            self.logger.warning("connection gone%s", label)
         except Exception:
-            self.logger.exception("send failed{}", label)
+            self.logger.exception("send failed%s", label)
             raise
 
     async def send(self, msg: OutboundMessage) -> None:
-        if msg.metadata.get("_runtime_model_updated"):
-            await self.send_runtime_model_updated(
-                model_name=msg.metadata.get("model"),
-                model_preset=msg.metadata.get("model_preset"),
-            )
-            return
-
         # Snapshot the subscriber set so ConnectionClosed cleanups mid-iteration are safe.
         conns = list(self._subs.get(msg.chat_id, ()))
         if not conns:
@@ -889,9 +821,9 @@ class WebSocketChannel(BaseChannel):
                 or msg.metadata.get("_goal_status")
                 or msg.metadata.get("_goal_state_sync")
             ):
-                self.logger.debug("no active subscribers for chat_id={}", msg.chat_id)
+                self.logger.debug("no active subscribers for chat_id=%s", msg.chat_id)
             else:
-                self.logger.warning("no active subscribers for chat_id={}", msg.chat_id)
+                self.logger.warning("no active subscribers for chat_id=%s", msg.chat_id)
         if msg.metadata.get("_goal_state_sync"):
             if conns:
                 blob = msg.metadata.get("goal_state")
@@ -918,7 +850,6 @@ class WebSocketChannel(BaseChannel):
                 msg.chat_id,
                 latency_ms=lat_i,
                 goal_state=gs_blob,
-                metadata=msg.metadata,
             )
             await self.send_session_updated(msg.chat_id, scope="thread")
             return
@@ -935,15 +866,13 @@ class WebSocketChannel(BaseChannel):
             await self.send_file_edit_events(
                 msg.chat_id,
                 edits if isinstance(edits, list) else [],
-                msg.metadata,
             )
             return
         text = msg.content
-        wire_text = self._media.rewrite_local_markdown_images(text)
         payload: dict[str, Any] = {
             "event": "message",
             "chat_id": msg.chat_id,
-            "text": wire_text,
+            "text": text,
         }
         if msg.media:
             payload["media"] = msg.media
@@ -971,15 +900,6 @@ class WebSocketChannel(BaseChannel):
             payload["kind"] = "tool_hint"
         elif msg.metadata.get("_progress"):
             payload["kind"] = "progress"
-        phase = "activity" if payload.get("kind") in ("tool_hint", "progress") else "answer"
-        self._transcripts.prepare_and_append(
-            msg.chat_id,
-            payload,
-            metadata=msg.metadata,
-            phase=phase,
-            include_source=True,
-            transcript_overrides={"text": text},
-        )
         raw = json.dumps(payload, ensure_ascii=False)
         if not conns:
             return
@@ -1009,12 +929,6 @@ class WebSocketChannel(BaseChannel):
         stream_id = meta.get("_stream_id")
         if stream_id is not None:
             body["stream_id"] = stream_id
-        self._transcripts.prepare_and_append(
-            chat_id,
-            body,
-            metadata=meta,
-            phase="reasoning",
-        )
         raw = json.dumps(body, ensure_ascii=False)
         if not conns:
             return
@@ -1036,12 +950,6 @@ class WebSocketChannel(BaseChannel):
         stream_id = meta.get("_stream_id")
         if stream_id is not None:
             body["stream_id"] = stream_id
-        self._transcripts.prepare_and_append(
-            chat_id,
-            body,
-            metadata=meta,
-            phase="reasoning",
-        )
         raw = json.dumps(body, ensure_ascii=False)
         if not conns:
             return
@@ -1052,7 +960,6 @@ class WebSocketChannel(BaseChannel):
         self,
         chat_id: str,
         edits: list[dict[str, Any]],
-        metadata: dict[str, Any] | None = None,
     ) -> None:
         conns = list(self._subs.get(chat_id, ()))
         payload: dict[str, Any] = {
@@ -1060,17 +967,16 @@ class WebSocketChannel(BaseChannel):
             "chat_id": chat_id,
             "edits": edits,
         }
-        self._transcripts.prepare_and_append(
-            chat_id,
-            payload,
-            metadata=metadata,
-            phase="activity",
-        )
         raw = json.dumps(payload, ensure_ascii=False)
         if not conns:
             return
         for connection in conns:
             await self._safe_send_to(connection, raw, label=" file_edit ")
+
+    def _discard_streams(self, chat_id: str) -> None:
+        for key in tuple(self._stream_text_buffers):
+            if key[0] == chat_id:
+                del self._stream_text_buffers[key]
 
     async def send_delta(
         self,
@@ -1080,16 +986,15 @@ class WebSocketChannel(BaseChannel):
     ) -> None:
         conns = list(self._subs.get(chat_id, ()))
         meta = metadata or {}
+        if not conns:
+            return
         stream_key = (chat_id, str(meta.get("_stream_id") or ""))
         if meta.get("_stream_end"):
             body: dict[str, Any] = {"event": "stream_end", "chat_id": chat_id}
             buffered = self._stream_text_buffers.pop(stream_key, [])
             if delta:
                 buffered.append(delta)
-            full_text = "".join(buffered)
-            rewritten = self._media.rewrite_local_markdown_images(full_text)
-            if delta or rewritten != full_text:
-                body["text"] = rewritten
+                body["text"] = "".join(buffered)
         else:
             body = {
                 "event": "delta",
@@ -1099,15 +1004,7 @@ class WebSocketChannel(BaseChannel):
             self._stream_text_buffers.setdefault(stream_key, []).append(delta)
         if meta.get("_stream_id") is not None:
             body["stream_id"] = meta["_stream_id"]
-        self._transcripts.prepare_and_append(
-            chat_id,
-            body,
-            metadata=meta,
-            phase="answer",
-        )
         raw = json.dumps(body, ensure_ascii=False)
-        if not conns:
-            return
         for connection in conns:
             await self._safe_send_to(connection, raw, label=" stream ")
 
@@ -1117,21 +1014,15 @@ class WebSocketChannel(BaseChannel):
         latency_ms: int | None = None,
         *,
         goal_state: dict[str, Any] | None = None,
-        metadata: dict[str, Any] | None = None,
     ) -> None:
         """Signal that the agent has fully finished processing the current turn."""
         conns = list(self._subs.get(chat_id, ()))
+        self._discard_streams(chat_id)
         body: dict[str, Any] = {"event": "turn_end", "chat_id": chat_id}
         if latency_ms is not None:
             body["latency_ms"] = int(latency_ms)
         if goal_state is not None:
             body["goal_state"] = goal_state
-        self._transcripts.prepare_and_append(
-            chat_id,
-            body,
-            metadata=metadata,
-            phase="complete",
-        )
         raw = json.dumps(body, ensure_ascii=False)
         if not conns:
             return
@@ -1181,23 +1072,3 @@ class WebSocketChannel(BaseChannel):
         raw = json.dumps(body, ensure_ascii=False)
         for connection in conns:
             await self._safe_send_to(connection, raw, label=" session_updated ")
-
-    async def send_runtime_model_updated(
-        self,
-        *,
-        model_name: Any,
-        model_preset: Any = None,
-    ) -> None:
-        """Broadcast runtime model changes to every open websocket connection."""
-        conns = list(self._conn_chats)
-        if not conns or not isinstance(model_name, str) or not model_name.strip():
-            return
-        body: dict[str, Any] = {
-            "event": "runtime_model_updated",
-            "model_name": model_name.strip(),
-        }
-        if isinstance(model_preset, str) and model_preset.strip():
-            body["model_preset"] = model_preset.strip()
-        raw = json.dumps(body, ensure_ascii=False)
-        for connection in conns:
-            await self._safe_send_to(connection, raw, label=" runtime_model_updated ")

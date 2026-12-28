@@ -108,7 +108,7 @@ def test_pdf_fallback_embeds_readable_chinese_in_all_text_styles(monkeypatch, en
         def write_pdf(self):
             raise OSError("native rendering library unavailable")
 
-    monkeypatch.setattr(rich_text, "_WEASYPRINT_HTML", False if engine_unavailable else BrokenEngine)
+    monkeypatch.setattr("src.utils.pdf_backend._WEASYPRINT_HTML", False if engine_unavailable else BrokenEngine)
     text = "# 中文研究报告\n\n**南向资金**与繁體數據摘要。\n\n`证券代码000001`\n\n```\n回测收益率=12.5%\n```"
     pdf = render_email_pdf(text)
     reader = PdfReader(BytesIO(pdf))

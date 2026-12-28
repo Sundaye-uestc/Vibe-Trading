@@ -261,6 +261,7 @@ class MochatChannel(BaseChannel):
 
     name = "mochat"
     display_name = "Mochat"
+    hot_reload_noop_keys = frozenset({"allow_from"})
 
     @classmethod
     def default_config(cls) -> dict[str, Any]:
@@ -430,7 +431,7 @@ class MochatChannel(BaseChannel):
 
         @client.event
         async def connect_error(data: Any) -> None:
-            self.logger.error("websocket connect error: {}", data)
+            self.logger.error("websocket connect error: %s", data)
 
         @client.on("claw.session.events")
         async def on_session_events(payload: dict[str, Any]) -> None:
@@ -492,7 +493,7 @@ class MochatChannel(BaseChannel):
             "limit": self.config.watch_limit,
         })
         if not ack.get("result"):
-            self.logger.error("subscribeSessions failed: {}", ack.get('message', 'unknown error'))
+            self.logger.error("subscribeSessions failed: %s", ack.get('message', 'unknown error'))
             return False
 
         data = ack.get("data")
@@ -514,7 +515,7 @@ class MochatChannel(BaseChannel):
             return True
         ack = await self._socket_call("com.claw.im.subscribePanels", {"panelIds": panel_ids})
         if not ack.get("result"):
-            self.logger.error("subscribePanels failed: {}", ack.get('message', 'unknown error'))
+            self.logger.error("subscribePanels failed: %s", ack.get('message', 'unknown error'))
             return False
         return True
 
@@ -536,7 +537,7 @@ class MochatChannel(BaseChannel):
             try:
                 await self._refresh_targets(subscribe_new=self._ws_ready)
             except Exception as e:
-                self.logger.warning("refresh failed: {}", e)
+                self.logger.warning("refresh failed: %s", e)
             if self._fallback_mode:
                 await self._ensure_fallback_workers()
 
@@ -550,7 +551,7 @@ class MochatChannel(BaseChannel):
         try:
             response = await self._post_json("/api/claw/sessions/list", {})
         except Exception as e:
-            self.logger.warning("listSessions failed: {}", e)
+            self.logger.warning("listSessions failed: %s", e)
             return
 
         sessions = response.get("sessions")
@@ -584,7 +585,7 @@ class MochatChannel(BaseChannel):
         try:
             response = await self._post_json("/api/claw/groups/get", {})
         except Exception as e:
-            self.logger.warning("getWorkspaceGroup failed: {}", e)
+            self.logger.warning("getWorkspaceGroup failed: %s", e)
             return
 
         raw_panels = response.get("panels")
@@ -646,7 +647,7 @@ class MochatChannel(BaseChannel):
             except asyncio.CancelledError:
                 break
             except Exception as e:
-                self.logger.warning("watch fallback error ({}): {}", session_id, e)
+                self.logger.warning("watch fallback error (%s): %s", session_id, e)
                 await asyncio.sleep(max(0.1, self.config.retry_delay_ms / 1000.0))
 
     async def _panel_poll_worker(self, panel_id: str) -> None:
@@ -673,7 +674,7 @@ class MochatChannel(BaseChannel):
             except asyncio.CancelledError:
                 break
             except Exception as e:
-                self.logger.warning("panel polling error ({}): {}", panel_id, e)
+                self.logger.warning("panel polling error (%s): %s", panel_id, e)
             await asyncio.sleep(sleep_s)
 
     # ---- inbound event processing ------------------------------------------
@@ -692,11 +693,18 @@ class MochatChannel(BaseChannel):
             if target_kind == "session" and isinstance(pc, int) and pc >= 0:
                 self._mark_session_cursor(target_id, pc)
 
-            raw_events = payload.get("events")
-            if not isinstance(raw_events, list):
-                return
+            # A newly-subscribed session's first watch response is a catch-up
+            # backlog to discard, whatever shape it has -- including a bare
+            # timeout response with no "events" key at all. Clearing the cold
+            # flag only when events happens to already be a list left a
+            # session stuck "cold" across an eventless poll, so the NEXT
+            # response (carrying a real message) was wrongly discarded too.
             if target_kind == "session" and target_id in self._cold_sessions:
                 self._cold_sessions.discard(target_id)
+                return
+
+            raw_events = payload.get("events")
+            if not isinstance(raw_events, list):
                 return
 
             for event in raw_events:
@@ -884,7 +892,7 @@ class MochatChannel(BaseChannel):
         try:
             data = json.loads(self._cursor_path.read_text("utf-8"))
         except Exception as e:
-            self.logger.warning("Failed to read cursor file: {}", e)
+            self.logger.warning("Failed to read cursor file: %s", e)
             return
         cursors = data.get("cursors") if isinstance(data, dict) else None
         if isinstance(cursors, dict):
@@ -900,7 +908,7 @@ class MochatChannel(BaseChannel):
                 "cursors": self._session_cursor,
             }, ensure_ascii=False, indent=2) + "\n", "utf-8")
         except Exception as e:
-            self.logger.warning("Failed to save cursor file: {}", e)
+            self.logger.warning("Failed to save cursor file: %s", e)
 
     # ---- HTTP helpers ------------------------------------------------------
 

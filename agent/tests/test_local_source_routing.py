@@ -16,6 +16,8 @@ import pytest
 
 from backtest.benchmark import resolve_benchmark
 from backtest.engines.crypto import CryptoEngine
+from backtest.engines.china_a import ChinaAEngine
+from backtest.loaders.registry import _NO_NETWORK_FALLBACK_SOURCES
 from backtest.engines.global_equity import GlobalEquityEngine
 from backtest.runner import _create_market_engine
 
@@ -37,6 +39,17 @@ class TestLocalSourceEngineRouting:
     def test_local_crypto_still_routes_to_crypto_engine(self) -> None:
         engine = _create_market_engine("local", {"initial_cash": 100_000}, ["BTC-USDT"])
         assert isinstance(engine, CryptoEngine)
+
+    def test_local_a_share_routes_to_china_a_engine(self) -> None:
+        engine = _create_market_engine("local", {"initial_cash": 100_000}, ["000001.SZ"])
+        assert isinstance(engine, ChinaAEngine)
+
+    @pytest.mark.parametrize(
+        "source", ["local", "hithink", "yfinance", "tencent", "eastmoney", "baostock", "sina", "yahoo", "auto", "tushare", "akshare"],
+    )
+    def test_a_share_rules_are_independent_of_loader(self, source: str) -> None:
+        engine = _create_market_engine(source, {"initial_cash": 100_000}, ["600519.SH"])
+        assert isinstance(engine, ChinaAEngine)
 
 
 class _FakeLoader:
@@ -182,3 +195,133 @@ class TestBenchmarkLoaderForwarding:
 
         assert result is not None
         assert fallback.fetched == ["SPY"]
+
+
+class TestNoNetworkFallbackIsPerSymbolToo:
+    """``_NO_NETWORK_FALLBACK_SOURCES`` 的文档说显式点名的源不可用时是用户必须
+    看到的配置问题，不该用 Yahoo/Tencent 的取数糊过去。但那个集合此前只在
+    loader *整体* 不可用时被查；按标的的回落循环对所有源一视同仁。"""
+
+    @staticmethod
+    def _config(**over):
+        cfg = {"codes": ["AAPL.US", "MSFT.US"], "start_date": "2023-01-03",
+               "end_date": "2023-01-04", "source": "local"}
+        cfg.update(over)
+        return cfg
+
+    # Every member of the set is pinned, not only ``local``: with the guard
+    # narrowed to ``primary_source != "local"`` the suite stayed green while
+    # fmp / nobitex / wallex kept filling gaps from the
+    # network. A source added to the set later is covered the moment it lands.
+    @pytest.mark.parametrize("source", sorted(_NO_NETWORK_FALLBACK_SOURCES))
+    def test_missing_symbol_raises_instead_of_reaching_the_network(
+        self, monkeypatch: pytest.MonkeyPatch, source: str,
+    ) -> None:
+        from backtest.loaders.base import NoAvailableSourceError
+        from backtest.runner import fetch_data_map
+
+        served = _FakeLoader([100.0, 101.0])
+
+        def _only_first(codes, *a, **k):
+            return {"AAPL.US": served.fetch(["AAPL.US"], *a, **k)["AAPL.US"]}
+
+        monkeypatch.setattr(
+            "backtest.runner._get_loader",
+            lambda name: lambda: type("L", (), {"name": source, "fetch": staticmethod(_only_first)})(),
+        )
+        monkeypatch.setattr(
+            "backtest.runner.LOADER_REGISTRY",
+            {"yahoo": lambda: (_ for _ in ()).throw(AssertionError("must not fall back"))},
+        )
+
+        with pytest.raises(NoAvailableSourceError, match="MSFT.US"):
+            fetch_data_map(self._config(source=source))
+
+    def test_a_fallback_source_still_reaches_the_chain(
+        self, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """不在名单里的源行为不变：缺票仍走回落链。
+
+        用一个可控的假 loader 顶替链上的 yahoo，绝不触网——断言的是「回落被
+        尝试了」，不是「网络能通」。
+        """
+        from backtest.runner import fetch_data_map
+
+        index = pd.date_range("2023-01-03", periods=2, freq="D")
+        bars = pd.DataFrame({"open": [1.0, 1.0], "high": [1.0, 1.0],
+                             "low": [1.0, 1.0], "close": [1.0, 1.0],
+                             "volume": [1.0, 1.0]}, index=index)
+        bars.index.name = "trade_date"
+
+        class _Primary:
+            name = "tencent"
+
+            def fetch(self, codes, *a, **k):
+                return {"AAPL.US": bars.copy()}
+
+        reached: list[str] = []
+
+        class _Fallback:
+            name = "yahoo"
+
+            def is_available(self):
+                return True
+
+            def fetch(self, codes, *a, **k):
+                reached.extend(codes)
+                return {c: bars.copy() for c in codes}
+
+        monkeypatch.setattr("backtest.runner._get_loader", lambda source: _Primary)
+        monkeypatch.setattr("backtest.runner.LOADER_REGISTRY", {"yahoo": _Fallback})
+        monkeypatch.setattr("backtest.runner.FALLBACK_CHAINS", {"us_equity": ["yahoo"]})
+
+        result = fetch_data_map(self._config(source="tencent"))
+
+        assert reached == ["MSFT.US"]
+        assert sorted(result.data_map) == ["AAPL.US", "MSFT.US"]
+
+
+def test_explicit_local_cannot_fall_through_to_tushare(monkeypatch):
+    from backtest import runner
+    from backtest.loaders import registry
+
+    registry._ensure_registered()
+    monkeypatch.setattr(registry.LOADER_REGISTRY["local"], "is_available", lambda self: False)
+    monkeypatch.setitem(registry.LOADER_REGISTRY, "tushare", lambda: pytest.fail("unexpected network loader"))
+    with pytest.raises(runner.NoAvailableSourceError, match="local"):
+        runner._fetch_source_data_map({"source": "local", "codes": ["local:AAPL.US"]})
+
+
+def test_auto_cannot_reopen_a_failed_market_chain(monkeypatch):
+    from backtest import runner
+
+    def unavailable(market):
+        raise runner.NoAvailableSourceError("chain exhausted")
+
+    monkeypatch.setattr(runner, "resolve_loader", unavailable)
+    monkeypatch.setattr(runner, "_get_loader", lambda name: pytest.fail("unexpected fallback"))
+    with pytest.raises(runner.NoAvailableSourceError, match="chain exhausted"):
+        runner._fetch_source_data_map({"source": "auto", "codes": ["AAPL.US"]})
+
+
+@pytest.mark.parametrize("symbol", ["600000.SS", "600000", "local:000001.SZ", "830799.BJ"])
+def test_a_share_code_aliases_preserve_execution_rules(symbol):
+    assert isinstance(_create_market_engine("local", {}, [symbol]), ChinaAEngine)
+
+
+@pytest.mark.parametrize("source", ["local", "hithink", "yahoo", "tencent", "auto"])
+@pytest.mark.parametrize("interval,expected", [("1m", 252 * 240), ("1H", 252 * 4),
+                                              ("1D", 252), ("1W", 52), ("1M", 12)])
+def test_backtest_uses_exchange_session_for_known_instruments(source, interval, expected):
+    from backtest.runner import _annualisation_bars
+
+    assert _annualisation_bars(interval, ["600000.SH"], source) == expected
+
+
+def test_mixed_market_and_unclassified_annualisation():
+    from backtest.metrics import calc_bars_per_year
+    from backtest.runner import _annualisation_bars
+
+    assert _annualisation_bars("5m", ["600000.SH", "AAPL.US"], "yahoo") is None
+    assert _annualisation_bars("1H", ["POWER-DA-DELU"], "local") == calc_bars_per_year("1H", "local")
+    assert _annualisation_bars("1H", ["BTC-USDT"], "local") == 365 * 24

@@ -8,6 +8,8 @@ from typing import Dict, List, Optional
 import pandas as pd
 
 from backtest.loaders.base import (
+    acquisition_error_kind,
+    label_intraday_bars,
     NoAvailableSourceError,
     loader_cache_get,
     loader_cache_put,
@@ -161,6 +163,7 @@ class FutuLoader:
         Raises:
             NoAvailableSourceError: If FutuOpenD connection fails.
         """
+        self.fetch_errors: dict[str, str] = {}
         del fields
         if not codes:
             return {}
@@ -233,7 +236,16 @@ class FutuLoader:
 
                 if failed or not pages:
                     continue
-                normalized = _normalize_frame(pd.concat(pages, ignore_index=True))
+                try:
+                    normalized = label_intraday_bars(
+                        _normalize_frame(pd.concat(pages, ignore_index=True)),
+                        source=self.name, code=code, interval=interval,
+                        start_date=start_date, end_date=end_date,
+                    )
+                except Exception as exc:  # One bad timestamp must not discard other symbols.
+                    self.fetch_errors[code] = acquisition_error_kind(exc)
+                    logger.warning("Futu bar normalization failed for %s: %s", code, self.fetch_errors[code])
+                    continue
                 if normalized.empty:
                     continue
                 loader_cache_put(

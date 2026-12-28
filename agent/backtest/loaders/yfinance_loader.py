@@ -4,16 +4,20 @@ from __future__ import annotations
 
 import logging
 from collections import defaultdict
+from collections.abc import Mapping
 from typing import Dict, List, Optional, Union
 
 import pandas as pd
 import yfinance as yf
 
 from backtest.loaders.base import (
-    is_lse_symbol,
+    acquisition_error_kind,
+    declared_currency_required,
+    is_intraday_interval,
+    label_intraday_bars,
     loader_cache_get,
     loader_cache_put,
-    normalize_lse_quote_currency,
+    normalize_declared_quote_currency,
     resample_four_hour_bars,
     validate_date_range,
     validate_ohlc,
@@ -67,9 +71,9 @@ def _to_yfinance_symbol(code: str) -> str:
         # form returns empty data (live-verified), so map BRK.B.US -> BRK-B.
         return upper[:-3].replace(".", "-")
     if upper.endswith(".HK"):
-        digits = upper[:-3]
-        width = max(4, len(digits))
-        return f"{digits.zfill(width)}.HK"
+        from backtest.loaders.yahoo_client import map_symbol
+
+        return map_symbol(upper)
     # Crypto: BTC-USDT -> BTC-USD, ETH-USDT -> ETH-USD, etc.
     if upper.endswith("-USDT"):
         return upper[:-5] + "-USD"
@@ -111,7 +115,7 @@ def _declared_currency(symbol: str) -> Optional[str]:
         meta = yf.Ticker(symbol).history_metadata
     except Exception:  # noqa: BLE001 — a metadata probe failure is not data
         return None
-    currency = meta.get("currency") if isinstance(meta, dict) else None
+    currency = meta.get("currency") if isinstance(meta, Mapping) else None
     return currency if isinstance(currency, str) and currency else None
 
 
@@ -192,15 +196,31 @@ def _extract_symbol_frame(frame: pd.DataFrame, symbol: str, total_symbols: int) 
     return pd.DataFrame()
 
 
-def _normalize_frame(frame: pd.DataFrame, requested_interval: str) -> pd.DataFrame:
+def _normalize_frame(
+    frame: pd.DataFrame,
+    requested_interval: str,
+    *,
+    code: str | None = None,
+    start_date: str | None = None,
+    end_date: str | None = None,
+) -> pd.DataFrame:
     """Normalize raw yfinance data into the backtest OHLCV schema.
 
     Args:
         frame: Raw or symbol-scoped yfinance dataframe.
         requested_interval: Original backtest interval.
+        code: Project symbol; required for intraday bars, whose exchange
+            clock it decides.
+        start_date: Optional inclusive window start for intraday clipping.
+        end_date: Optional inclusive window end for intraday clipping.
 
     Returns:
-        Normalized OHLCV dataframe indexed by ``trade_date``.
+        Normalized OHLCV dataframe indexed by ``trade_date``: exchange-zone
+        bar opens (tz-aware) for intraday intervals, naive exchange session
+        dates otherwise. ``attrs["timezone"]`` names that clock.
+
+    Raises:
+        ValueError: Intraday bars without a ``code``.
     """
     if frame.empty:
         return pd.DataFrame(columns=_OHLCV_COLUMNS)
@@ -219,7 +239,12 @@ def _normalize_frame(frame: pd.DataFrame, requested_interval: str) -> pd.DataFra
     normalized = normalized.apply(pd.to_numeric, errors="coerce")
 
     index = pd.DatetimeIndex(pd.to_datetime(normalized.index))
-    if getattr(index, "tz", None) is not None:
+    intraday = is_intraday_interval(requested_interval)
+    source_timezone = str(index.tz) if index.tz is not None else None
+    if intraday and not code:
+        raise ValueError("intraday yfinance bars need the symbol whose exchange clock labels them")
+    if index.tz is not None and not intraday:
+        # A daily bar keeps its exchange session date.
         index = index.tz_localize(None)
     normalized.index = index
     normalized.index.name = "trade_date"
@@ -227,6 +252,18 @@ def _normalize_frame(frame: pd.DataFrame, requested_interval: str) -> pd.DataFra
     normalized["volume"] = normalized["volume"].fillna(0.0)
     normalized = normalized.dropna(subset=["open", "high", "low", "close"])
     normalized = validate_ohlc(normalized)
+    if intraday:
+        # Exchange-local bar opens, the clock every intraday loader shares, so
+        # 4H bins below start at local midnight like Yahoo's.
+        normalized = label_intraday_bars(
+            normalized,
+            source="yfinance",
+            code=code,
+            interval=requested_interval,
+            start_date=start_date,
+            end_date=end_date,
+            declared_timezone=source_timezone,
+        )
 
     # ``requested_interval`` reaches here with whatever case the caller used
     # (``_INTERVAL_MAP`` accepts both ``4H`` and ``4h``). A case-sensitive
@@ -236,6 +273,10 @@ def _normalize_frame(frame: pd.DataFrame, requested_interval: str) -> pd.DataFra
     if str(requested_interval).strip().upper() == "4H" and not normalized.empty:
         normalized = resample_four_hour_bars(normalized)
 
+    if not intraday:
+        if source_timezone:
+            normalized.attrs["timezone"] = source_timezone
+        normalized.attrs["timestamp_basis"] = "session_date"
     return normalized
 
 
@@ -287,6 +328,7 @@ class DataLoader:
         Returns:
             Mapping of input symbol to normalized OHLCV dataframe.
         """
+        self.fetch_errors: dict[str, str] = {}
         del fields
         if not codes:
             return {}
@@ -324,10 +366,12 @@ class DataLoader:
         if not pending:
             return results
 
+        bulk_error = None
         try:
             bulk_data = _download_history(pending, start_date, yf_end_date, yf_interval)
         except Exception as exc:
-            logger.warning("yfinance bulk download failed for %s: %s", pending, exc)
+            bulk_error = acquisition_error_kind(exc)
+            logger.warning("yfinance bulk download failed for %s: %s", pending, bulk_error)
             bulk_data = pd.DataFrame()
 
         for symbol in pending:
@@ -336,18 +380,26 @@ class DataLoader:
                 if symbol_frame.empty:
                     symbol_frame = _download_history(symbol, start_date, yf_end_date, yf_interval)
 
-                normalized = _normalize_frame(symbol_frame, requested_interval)
+                normalized = _normalize_frame(
+                    symbol_frame, requested_interval, code=symbol_groups[symbol][0],
+                    start_date=start_date, end_date=end_date,
+                )
                 if normalized.empty:
+                    reason = (bulk_error or "no_data") if symbol_frame.empty else "invalid_data"
+                    self.fetch_errors.update(dict.fromkeys(symbol_groups[symbol], reason))
                     logger.warning("yfinance returned no usable data for %s", symbol)
                     continue
 
-                # The engine currently has one static GBP pool for uk_equity.
-                # Normalize declared GBp/p to GBP, pass declared GBP unchanged,
-                # and reject USD/other/unknown .L lines before they can enter
-                # that pool. The suffix identifies LSE, never the currency.
-                if is_lse_symbol(symbol):
+                # uk_equity is one static GBP pool and ar_equity one ARS pool,
+                # while LSE and BYMA each list lines in other currencies. The
+                # suffix identifies the venue, never the currency, so read the
+                # declared one (a metadata request, made only for these venues)
+                # and reject a line outside the pool's unit.
+                if declared_currency_required(symbol):
                     declared = _declared_currency(symbol)
-                    normalized = normalize_lse_quote_currency(normalized, declared)
+                    normalized = normalize_declared_quote_currency(
+                        normalized, symbol, declared
+                    )
 
                 loader_cache_put(
                     source=self.name,
@@ -361,7 +413,9 @@ class DataLoader:
                 for original_code in symbol_groups[symbol]:
                     results[original_code] = normalized.copy()
             except Exception as exc:
-                logger.warning("Failed to fetch data for %s: %s", symbol, exc)
+                reason = acquisition_error_kind(exc)
+                self.fetch_errors.update(dict.fromkeys(symbol_groups[symbol], reason))
+                logger.warning("Failed to fetch data for %s: %s", symbol, reason)
                 continue
 
         return results

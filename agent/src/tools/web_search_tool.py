@@ -134,6 +134,7 @@ def _sogou_search(query: str, max_results: int = 5) -> list[dict]:
 class WebSearchTool(BaseTool):
     """Search the web via ddgs across several free engines and return top results."""
 
+    background_safe = True
     name = "web_search"
 
     @classmethod

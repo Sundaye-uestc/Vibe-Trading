@@ -20,7 +20,7 @@ def test_akshare_a_share_rejects_minute_interval() -> None:
 def test_akshare_a_share_keeps_supported_monthly(monkeypatch) -> None:
     import pandas as pd
 
-    ak = MagicMock()
+    ak = MagicMock(spec=["stock_zh_a_hist"])
     ak.stock_zh_a_hist.return_value = pd.DataFrame(
         {
             "日期": ["2026-01-31"],

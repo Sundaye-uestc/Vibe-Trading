@@ -100,6 +100,8 @@ def map_symbol(symbol: str) -> str:
     """
     cleaned = symbol.strip()
     upper = cleaned.upper()
+    if re.fullmatch(r"6[0-9]{5}\.SH", upper):
+        return upper[:6] + ".SS"
     if upper.endswith(".US"):
         # US class shares are hyphenated on Yahoo (BRK-B): the dot form
         # returns an empty chart (live-verified), so map BRK.B.US -> BRK-B.
@@ -179,7 +181,8 @@ def get_chart(
     period1: Optional[int] = None,
     period2: Optional[int] = None,
     range_: Optional[str] = None,
-) -> List[Dict[str, Any]]:
+    meta_out: Optional[dict] = None,
+) -> Tuple[List[Dict[str, Any]], str]:
     """Fetch OHLCV bars from the v8 chart endpoint as ascending rows.
 
     Either supply a ``range_`` (e.g. ``"1y"``, ``"max"``) or a
@@ -194,6 +197,7 @@ def get_chart(
         period1: Inclusive start as epoch seconds, or ``None``.
         period2: Exclusive end as epoch seconds, or ``None``.
         range_: Relative range string; takes precedence over period1/period2.
+        meta_out: Optional output mapping for the exchange's IANA timezone.
 
     Returns:
         ``(rows, currency)`` where ``rows`` is an ascending list of
@@ -226,13 +230,15 @@ def get_chart(
         min_interval=_min_interval(),
         params=params,
     )
-    return _parse_chart(payload, yahoo_symbol)
+    return _parse_chart(payload, yahoo_symbol, meta_out=meta_out)
 
 
 _GBP_PENCE_CURRENCY = "GBp"
 
 
-def _parse_chart(payload: Any, yahoo_symbol: str) -> Tuple[List[Dict[str, Any]], str]:
+def _parse_chart(
+    payload: Any, yahoo_symbol: str, *, meta_out: Optional[dict] = None
+) -> Tuple[List[Dict[str, Any]], str]:
     """Convert a v8 chart payload into ascending OHLCV row dicts.
 
     Returns:
@@ -254,6 +260,8 @@ def _parse_chart(payload: Any, yahoo_symbol: str) -> Tuple[List[Dict[str, Any]],
     returned_symbol = meta.get("symbol")
     if returned_symbol and str(returned_symbol).upper() != yahoo_symbol.upper():
         raise ValueError(f"Yahoo returned chart for {returned_symbol}, requested {yahoo_symbol}")
+    if meta_out is not None:
+        meta_out["exchange_timezone"] = meta.get("exchangeTimezoneName") or None
     currency = meta.get("currency") or ""
 
     timestamps = result.get("timestamp") or []

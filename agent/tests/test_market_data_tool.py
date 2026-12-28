@@ -88,6 +88,7 @@ def test_market_data_json_can_include_actual_source_provenance():
     )
 
     assert payload["_provenance"]["AAPL.US"] == {
+        "quote_currency": "USD", "quote_currency_basis": "instrument_market_contract",
         "source": "yfinance",
         "requested_source": "yahoo",
         "detected_source": "yahoo",

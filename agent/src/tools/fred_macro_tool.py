@@ -47,6 +47,7 @@ _MISSING_VALUE = "."
 class FredMacroTool(BaseTool):
     """Fetch a single FRED macroeconomic time series from the St. Louis Fed."""
 
+    background_safe = True
     name = "get_macro_series"
     description = (
         "Fetch a FRED macroeconomic time series from the St. Louis Fed: dated "

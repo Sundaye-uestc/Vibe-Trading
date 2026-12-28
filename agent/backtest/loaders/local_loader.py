@@ -2,7 +2,7 @@
 
 Configuration lives at ``~/.vibe-trading/data-bridge/config.yaml``.
 Each entry maps a symbol to a data file with optional column-name overrides,
-date format, and (for DuckDB) an SQL query.
+date format, timestamp basis, and (for DuckDB) an SQL query.
 
 Example config::
 
@@ -18,6 +18,8 @@ Example config::
           close: "Close"
           volume: "Volume"
         date_format: "%Y-%m-%d"
+        timestamp_basis: session_date  # optional, for daily exchange date labels
+        exchange_timezone: America/New_York  # optional; intraday zone of a symbol no market rule names
 
       - symbol: "BTC-USDT"
         type: parquet
@@ -31,6 +33,8 @@ Example config::
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -38,7 +42,13 @@ from typing import Any, Dict, List, Optional
 import pandas as pd
 import yaml
 
-from backtest.loaders.base import cached_loader_fetch, validate_date_range, validate_ohlc
+from backtest.loaders.base import (
+    cached_loader_fetch,
+    is_intraday_interval,
+    label_intraday_bars,
+    validate_date_range,
+    validate_ohlc,
+)
 from backtest.loaders.registry import register
 
 logger = logging.getLogger(__name__)
@@ -126,6 +136,55 @@ def _resample_to_interval(df: pd.DataFrame, interval: str, symbol: str) -> pd.Da
     return resampled
 
 
+def _source_cache_identity(entry: dict[str, Any]) -> str:
+    """Hash reader settings while excluding unrelated YAML annotations."""
+    identity = {
+        key: entry.get(key)
+        for key in ("type", "path", "db_path", "query", "date_format")
+    }
+    if entry.get("timestamp_basis", "utc") != "utc":
+        identity["timestamp_basis"] = entry["timestamp_basis"]
+    if entry.get("exchange_timezone"):
+        identity["exchange_timezone"] = entry["exchange_timezone"]
+    columns = entry.get("columns")
+    identity["columns"] = (
+        sorted(
+            (str(key), value)
+            for key, value in columns.items()
+            if isinstance(value, str)
+        )
+        if isinstance(columns, dict)
+        else None
+    )
+    payload = json.dumps(identity, sort_keys=True, default=str).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
+def _source_file_revision(entry: dict[str, Any]) -> str:
+    # A local source can be corrected or replaced without changing its YAML.
+    # Identify filesystem revisions as well as reader declarations so settled
+    # cached bars cannot hide the updated file. DuckDB writes may reside in WAL.
+    source_type = str(entry.get("type") or "csv").strip().lower()
+    source_path = (
+        entry.get("db_path") if source_type == "duckdb" else entry.get("path")
+    )
+    revisions = []
+    if isinstance(source_path, str) and source_path.strip():
+        reader_path = source_path if source_type == "duckdb" else source_path.strip()
+        path = Path(reader_path).expanduser()
+        paths = [path, Path(str(path) + ".wal")] if source_type == "duckdb" else [path]
+        for file in paths:
+            try:
+                stat = file.stat()
+                revisions.append(
+                    (str(file), stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns)
+                )
+            except OSError:
+                revisions.append((str(file), None))
+    payload = json.dumps(revisions).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
+
+
 def _load_config() -> dict[str, Any] | None:
     if not _CONFIG_PATH.exists():
         return None
@@ -137,7 +196,15 @@ def _normalize_columns(
     df: pd.DataFrame,
     col_map: dict[str, str],
     date_fmt: str | None,
+    timestamp_basis: str = "utc",
 ) -> pd.DataFrame | None:
+    date_col = col_map.get("date", "date")
+    # Use index dates directly so a same-named column cannot shadow them.
+    index_dates = (
+        df.index.to_series()
+        if isinstance(df.index, pd.DatetimeIndex) and date_col not in df.columns
+        else None
+    )
     rename: dict[str, str] = {}
     for std_name, src_name in col_map.items():
         if std_name == "date":
@@ -150,19 +217,29 @@ def _normalize_columns(
     if not required.issubset(df.columns):
         return None
 
-    date_col = col_map.get("date", "date")
-    if date_col not in df.columns:
+    if index_dates is None and date_col not in df.columns:
         return None
 
-    if date_fmt:
-        parsed_dates = pd.to_datetime(
-            df[date_col], format=date_fmt, errors="coerce", utc=True
+    dates = index_dates if index_dates is not None else df[date_col]
+    if timestamp_basis == "session_date":
+        # Parse each label before converting it to a date so mixed DST offsets
+        # and timezone-aware Parquet indexes keep their written calendar day.
+        date_labels = dates.map(
+            lambda value: pd.Timestamp(
+                pd.to_datetime(value, format=date_fmt, errors="coerce")
+            ).date()
         )
+        df["trade_date"] = pd.to_datetime(date_labels)
+        if df["trade_date"].dropna().duplicated().any():
+            raise ValueError("session_date sources require one bar per calendar date")
     else:
-        parsed_dates = pd.to_datetime(df[date_col], errors="coerce", utc=True)
-    # Normalize every input to the loader's UTC-naive index contract. Parsing
-    # as UTC first also handles files that span daylight-saving offset changes.
-    df["trade_date"] = parsed_dates.dt.tz_convert(None)
+        parsed_dates = pd.to_datetime(dates, format=date_fmt, errors="coerce", utc=True)
+        if date_fmt is None and parsed_dates.isna().any():
+            # Preserve column-wide date inference, recovering only ISO rows
+            # rejected because their timestamp precision differs.
+            iso_dates = pd.to_datetime(dates, format="ISO8601", errors="coerce", utc=True)
+            parsed_dates = parsed_dates.fillna(iso_dates)
+        df["trade_date"] = parsed_dates.dt.tz_convert(None)
     df = df.dropna(subset=["trade_date"])
     df = df.set_index("trade_date").sort_index()
 
@@ -184,29 +261,29 @@ def _normalize_columns(
     return df
 
 
-def _read_csv(path: str, col_map: dict[str, str], date_fmt: str | None) -> pd.DataFrame | None:
-    df = pd.read_csv(path)
-    return _normalize_columns(df, col_map, date_fmt)
+def _read_csv(
+    path: str, col_map: dict[str, str], date_fmt: str | None, timestamp_basis: str = "utc",
+) -> pd.DataFrame | None:
+    df = pd.read_csv(path, float_precision="round_trip")
+    return _normalize_columns(df, col_map, date_fmt, timestamp_basis)
 
 
-def _read_parquet(path: str, col_map: dict[str, str], date_fmt: str | None) -> pd.DataFrame | None:
+def _read_parquet(
+    path: str, col_map: dict[str, str], date_fmt: str | None, timestamp_basis: str = "utc",
+) -> pd.DataFrame | None:
     df = pd.read_parquet(path)
-    if isinstance(df.index, pd.DatetimeIndex):
-        df = df.reset_index()
-        if date_fmt is None and col_map.get("date", "date") not in df.columns:
-            col_map = dict(col_map)
-            col_map["date"] = df.columns[0]
-    return _normalize_columns(df, col_map, date_fmt)
+    return _normalize_columns(df, col_map, date_fmt, timestamp_basis)
 
 
 def _read_duckdb(
-    db_path: str, query: str, col_map: dict[str, str], date_fmt: str | None
+    db_path: str, query: str, col_map: dict[str, str], date_fmt: str | None,
+    timestamp_basis: str = "utc",
 ) -> pd.DataFrame | None:
     import duckdb
 
     with duckdb.connect(db_path, read_only=True) as conn:
         df = conn.execute(query).df()
-    return _normalize_columns(df, col_map, date_fmt)
+    return _normalize_columns(df, col_map, date_fmt, timestamp_basis)
 
 
 _READERS = {
@@ -267,12 +344,14 @@ class DataLoader:
         Returns:
             Mapping clean_symbol -> OHLCV DataFrame.
         """
+        from backtest.engines._market_hooks import strip_local_prefix
+
         validate_date_range(start_date, end_date)
         self._ensure_config()
 
         result: Dict[str, pd.DataFrame] = {}
         for code in codes:
-            clean = code.split(":", 1)[1] if code.startswith("local:") else code
+            clean = strip_local_prefix(code)
             entry = self._source_by_symbol.get(clean)
             if entry is None:
                 logger.warning("local loader: no config entry for symbol %s", clean)
@@ -284,8 +363,14 @@ class DataLoader:
                     timeframe=interval,
                     start_date=start_date,
                     end_date=end_date,
-                    fields=None,
-                    fetch=lambda c=clean: self._fetch_one(c, start_date, end_date, interval),
+                    # Local symbols are user-defined: the same name can point
+                    # to another file/query/schema. Keep settled-data caching,
+                    # but key it by reader settings as well as the range.
+                    fields=[_source_cache_identity(entry)],
+                    source_revision=_source_file_revision(entry),
+                    fetch=lambda c=clean: self._fetch_one(
+                        c, start_date, end_date, interval
+                    ),
                 )
                 if df is not None and not df.empty:
                     result[clean] = df
@@ -319,6 +404,12 @@ class DataLoader:
         if isinstance(user_fmt, str) and user_fmt.strip():
             date_fmt = user_fmt.strip()
 
+        timestamp_basis = entry.get("timestamp_basis", "utc")
+        if timestamp_basis not in ("utc", "session_date"):
+            raise ValueError(f"unknown timestamp_basis {timestamp_basis!r}; use utc or session_date")
+        if timestamp_basis == "session_date" and interval not in ("1D", "1d", "1W", "1M"):
+            raise ValueError("session_date sources require daily or coarser bars")
+
         if src_type == "duckdb":
             db_path = str(Path(entry.get("db_path", "")).expanduser())
             query = entry.get("query", "").strip()
@@ -327,24 +418,44 @@ class DataLoader:
                     "local loader: missing db_path or query for duckdb symbol %s", symbol
                 )
                 return None
-            df = _read_duckdb(db_path, query, col_map, date_fmt)
+            df = _read_duckdb(db_path, query, col_map, date_fmt, timestamp_basis)
         else:
             path = entry.get("path", "").strip()
             if not path:
                 logger.warning("local loader: missing path for symbol %s", symbol)
                 return None
             expanded = str(Path(path).expanduser())
-            df = reader(expanded, col_map, date_fmt)
+            df = reader(expanded, col_map, date_fmt, timestamp_basis)
 
         if df is None:
             return None
 
+        spacing = df.index.to_series().diff().dropna().median() if len(df) >= 2 else None
+        if is_intraday_interval(interval) and not (pd.notna(spacing) and spacing >= pd.Timedelta(days=1)):
+            # File timestamps are UTC instants; the window is the exchange's
+            # local days. Keep a day either side, put the bars on the
+            # exchange clock (which clips exactly), then resample there so
+            # 4H bins start at local midnight like every other source's.
+            lower = pd.Timestamp(pd.Timestamp(start_date).date()) - pd.Timedelta(days=1)
+            upper = pd.Timestamp(pd.Timestamp(end_date).date()) + pd.Timedelta(days=2)
+            df = label_intraday_bars(
+                df[(df.index >= lower) & (df.index < upper)],
+                source=self.name, code=symbol, interval=interval,
+                start_date=start_date, end_date=end_date,
+                declared_timezone=entry.get("exchange_timezone"),
+            )
+            attrs = dict(df.attrs)
+            df = _resample_to_interval(df, interval, symbol)
+            df.attrs = attrs
+            return df if not df.empty else None
+        # Daily files stay session dates even under an intraday request:
+        # ``_resample_to_interval`` warns that it cannot upsample them.
         start = pd.Timestamp(start_date)
-        # Treat ``end_date`` as inclusive of the whole day so intraday bars on
-        # the end day survive the filter (a bare midnight bound dropped them,
-        # which would defeat any sub-daily ``interval``).
-        end = pd.Timestamp(end_date) + pd.Timedelta(days=1) - pd.Timedelta(seconds=1)
-        df = df[(df.index >= start) & (df.index <= end)]
+        # Include the entire end day in the configured timestamp basis.
+        end = pd.Timestamp(end_date) + pd.Timedelta(days=1)
+        # A half-open boundary includes fractional seconds on the end day
+        # without admitting the following midnight.
+        df = df[(df.index >= start) & (df.index < end)]
         if df.empty:
             return None
         df = _resample_to_interval(df, interval, symbol)

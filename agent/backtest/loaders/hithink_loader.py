@@ -125,11 +125,17 @@ class DataLoader:
         self, codes: list[str], start_date: str, end_date: str,
         *, interval: str = "1D", fields: list[str] | None = None,
     ) -> dict[str, pd.DataFrame]:
+        self.fetch_errors: dict[str, str] = {}
         validate_date_range(start_date, end_date)
-        if source_interval(interval) != "1D" or not self.is_available():
+        if source_interval(interval) != "1D":
+            self.fetch_errors = dict.fromkeys(codes, "unsupported_interval")
+            return {}
+        if not self.is_available():
+            self.fetch_errors = dict.fromkeys(codes, "source_unavailable")
             return {}
         start, end = date.fromisoformat(start_date), date.fromisoformat(end_date)
         requested = stock_symbols(codes)
+        failures: dict[str, str] = {}
 
         cache = dict(source=self.name, timeframe="1D", start_date=start_date, end_date=end_date, fields=None)
         frames: dict[str, pd.DataFrame] = {}
@@ -147,7 +153,10 @@ class DataLoader:
             except hithink_client.HithinkError as exc:
                 logger.warning("HiThink history: %s", exc)
                 if exc.code in {"unknown_symbol", "no_data", "invalid_request"}:
+                    reason = "invalid_data" if exc.code == "invalid_request" else "no_data"
+                    failures.update(dict.fromkeys(missing[i:i + _BATCH_SIZE], reason))
                     continue
+                failures.update(dict.fromkeys(missing[i:], "source_unavailable"))
                 break
             for symbol, rows in batch.items():
                 if not rows:
@@ -155,11 +164,17 @@ class DataLoader:
                 try:
                     frame = _daily_frame(rows, start, end)
                 except (KeyError, ValueError, TypeError, OverflowError):
+                    failures[symbol] = "invalid_data"
                     logger.warning("HiThink: invalid historical bars for %s", symbol)
                     continue
                 if not frame.empty:
                     frames[symbol] = frame
                     loader_cache_put(symbol=symbol, frame=frame, **cache)
+        for code in codes:
+            if code not in requested:
+                self.fetch_errors[code] = "source_unavailable"
+            elif requested[code] not in frames:
+                self.fetch_errors[code] = failures.get(requested[code], "no_data")
         return {
             code: resample_bars(frames[symbol], interval)
             for code, symbol in requested.items() if symbol in frames

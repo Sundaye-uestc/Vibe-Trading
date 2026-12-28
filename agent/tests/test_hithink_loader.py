@@ -58,6 +58,7 @@ def test_agent_returns_local_dates_native_prices_lots_and_currency(monkeypatch, 
     }]
     provenance = result["_provenance"]["600519.SH"]
     assert provenance == {
+        "quote_currency_basis": "source_metadata",
         "source": "hithink", "requested_source": "hithink", "detected_source": "hithink",
         "fallback_used": False, "volume_unit": "lots", "adjustment": "split_dividend",
         "quote_currency": "CNY", "currency_conversion": "none",
@@ -148,7 +149,6 @@ def test_unavailable_key_does_not_use_a_fallback_slot(monkeypatch):
 
 
 class EquityFallback:
-    name = "tencent"
     volume_units = {"a_share": "lots"}
 
     def fetch(self, codes, *args, **kwargs):

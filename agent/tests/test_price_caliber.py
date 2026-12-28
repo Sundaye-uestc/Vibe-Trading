@@ -38,7 +38,7 @@ def _df() -> pd.DataFrame:
         ("yahoo", "split_dividend"),
         ("yfinance", "split_dividend"),
         ("eastmoney", "split_dividend"),
-        ("tencent", "split_dividend"),
+        ("tencent", "split_dividend_additive"),
         ("akshare", "split_dividend"),
         ("baostock", "split_dividend"),
         ("tushare", "split_dividend"),
@@ -77,6 +77,7 @@ def test_every_chain_source_resolves() -> None:
     for market, chain in FALLBACK_CHAINS.items():
         for source in chain:
             assert price_caliber(source, market) in {
+                "split_dividend_additive",
                 "raw",
                 "split",
                 "split_dividend",
@@ -146,7 +147,7 @@ def test_provenance_stamps_adjustment_for_adjusted_source() -> None:
         loader_resolver=lambda src: _StubLoader,
         include_provenance=True,
     )
-    assert out["_provenance"]["600519.SH"]["adjustment"] == "split_dividend"
+    assert out["_provenance"]["600519.SH"]["adjustment"] == "split_dividend_additive"
 
 
 def test_provenance_stamps_adjustment_for_raw_source() -> None:

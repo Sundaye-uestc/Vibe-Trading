@@ -44,9 +44,16 @@ _DEFAULT_LIMIT = 20
 _DOC_BASE = "https://www.sec.gov/Archives/edgar/data"
 
 
+SEC_RECENT_INDEX_LIMITATION = (
+    f"SEC acquisition reads at most {_MAX_LIMIT} recent submissions matching each form. "
+    "Pagination stays inside that window and cannot reach older SEC submissions index files."
+)
+
+
 class SecFilingsTool(BaseTool):
     """List filings, read one selected filing, or look up an XBRL metric series."""
 
+    background_safe = True
     name = "get_sec_filings"
     description = (
         "Fetch U.S. SEC EDGAR data for a public company: a list of recent "
@@ -392,7 +399,7 @@ def _parse_metric(facts: Any, metric_name: str, limit: int) -> Dict[str, Any]:
     if not isinstance(units, dict) or not units:
         return base
 
-    unit_key, rows = _pick_unit(units)
+    unit_key, rows = sec_frames.pick_unit(units)
     base["unit"] = unit_key
 
     points = [p for p in (_normalize_point(r) for r in rows) if p is not None]
@@ -412,23 +419,6 @@ def _parse_metric(facts: Any, metric_name: str, limit: int) -> Dict[str, Any]:
     )
     base["points"] = points[-limit:] if limit > 0 else points
     return base
-
-
-def _pick_unit(units: Dict[str, Any]) -> tuple[str, List[Any]]:
-    """Choose the unit bucket with the most reported rows.
-
-    Args:
-        units: The ``units`` mapping of a us-gaap concept.
-
-    Returns:
-        ``(unit_key, rows)`` for the richest unit; ``rows`` is ``[]`` when none.
-    """
-    best_key = ""
-    best_rows: List[Any] = []
-    for key, rows in units.items():
-        if isinstance(rows, list) and len(rows) >= len(best_rows):
-            best_key, best_rows = str(key), rows
-    return best_key, best_rows
 
 
 def _normalize_point(row: Any) -> Optional[Dict[str, Any]]:

@@ -11,7 +11,9 @@ from typing import Any, Callable, Dict, List, Optional
 import pandas as pd
 
 from backtest.loaders._symbol_utils import _is_etf_listed
-from backtest.loaders.base import cached_loader_fetch, validate_date_range
+from backtest.loaders.base import (
+    acquisition_error_kind, cached_loader_fetch, label_intraday_bars, validate_date_range,
+)
 from backtest.loaders.cn_adjust import apply_qfq
 from backtest.loaders.registry import register
 
@@ -66,6 +68,8 @@ def _call_with_backoff(fn: Callable[..., Any], /, **kwargs: Any) -> Any:
         Exception: The endpoint's own exception, either immediately (not a
             quota issue) or after the backoff schedule is exhausted.
     """
+    from src.data_gateway.reads import managed_reader
+    fn = managed_reader(fn)
     for delay in _RATE_LIMIT_BACKOFF_SECONDS:
         try:
             return fn(**kwargs)
@@ -142,8 +146,12 @@ class DataLoader:
 
         from src.config.accessor import get_env_config
 
-        token = get_env_config().data.tushare_token
-        self.api = ts.pro_api(token)
+        token = get_env_config().data.tushare_token.strip()
+        # The registry constructs a loader before checking availability.
+        # An empty token must not prompt through the SDK or use a global key.
+        self.api = None if token in TUSHARE_TOKEN_PLACEHOLDERS else ts.pro_api(token)
+
+    raw_markets = frozenset({"a_share"})
 
     def fetch(
         self,
@@ -153,6 +161,7 @@ class DataLoader:
         *,
         interval: str = "1D",
         fields: Optional[List[str]] = None,
+        adjustment: str | None = None,
     ) -> Dict[str, pd.DataFrame]:
         """Fetch A-share / HK equity bars via Tushare API.
 
@@ -166,11 +175,21 @@ class DataLoader:
         Returns:
             Mapping code -> OHLCV DataFrame.
         """
+        from backtest.loaders.base import RAW_CACHE_FIELDS, stamp_raw, wants_raw
+
+        raw = wants_raw(adjustment)
+        self.fetch_errors: dict[str, str] = {}
         validate_date_range(start_date, end_date)
+        if self.api is None:
+            self.fetch_errors = dict.fromkeys(codes, "source_unavailable")
+            return {}
 
         # Tencent/sina-style daily aliases; bare ``1d`` must not take the minute path.
         if str(interval).strip().lower() in {"1d", "d", "day", "daily"}:
             interval = "1D"
+        elif raw:
+            self.fetch_errors = dict.fromkeys(codes, "adjustment_unsupported")
+            return {}
         elif interval != "1D":
             return self._fetch_minutes(codes, start_date, end_date, interval)
 
@@ -185,7 +204,7 @@ class DataLoader:
         for code in codes:
             def _fetch_one(code: str = code) -> Optional[pd.DataFrame]:
                 try:
-                    df = self._fetch_daily_frame(code, sd, ed)
+                    df = self._fetch_daily_frame(code, sd, ed, raw=True) if raw else self._fetch_daily_frame(code, sd, ed)
                     if df is None:
                         return None
                     merged = self._merge_basic_fields(
@@ -193,7 +212,8 @@ class DataLoader:
                     )
                     return merged.get(code)
                 except Exception as exc:
-                    logger.warning("failed to fetch %s: %s", code, exc)
+                    self.fetch_errors[code] = acquisition_error_kind(exc)
+                    logger.warning("failed to fetch %s: %s", code, self.fetch_errors[code])
                     return None
 
             df = cached_loader_fetch(
@@ -202,11 +222,13 @@ class DataLoader:
                 timeframe="1D",
                 start_date=start_date,
                 end_date=end_date,
-                fields=cache_fields,
+                fields=[*RAW_CACHE_FIELDS, *cache_fields] if raw else cache_fields,
                 fetch=_fetch_one,
             )
             if df is not None and not df.empty:
-                result[code] = df
+                result[code] = stamp_raw(df) if raw else df
+            else:
+                self.fetch_errors.setdefault(code, "no_data")
 
         return result
 
@@ -215,6 +237,7 @@ class DataLoader:
         code: str,
         start_date: str,
         end_date: str,
+        *, raw: bool = False,
     ) -> Optional[pd.DataFrame]:
         """Fetch and normalize one daily OHLCV frame, routing by symbol type."""
         if _is_us_equity(code) or _is_crypto(code):
@@ -253,13 +276,16 @@ class DataLoader:
         ohlcv = df[["open", "high", "low", "close", "volume"]].dropna(
             subset=["open", "high", "low", "close"]
         )
-        if adjust is None:
+        if raw or adjust is None:
             return ohlcv
 
         try:
             factor = _call_with_backoff(adjust, ts_code=code, start_date=start_date, end_date=end_date)
         except Exception as exc:  # noqa: BLE001 - one bad fetch must not raise
-            logger.warning("tushare adjustment-factor fetch failed for %s: %s", code, exc)
+            reason = acquisition_error_kind(exc)
+            if hasattr(self, "fetch_errors"):
+                self.fetch_errors[code] = reason
+            logger.warning("tushare adjustment-factor fetch failed for %s: %s", code, reason)
             factor = None
         adjusted = apply_qfq(ohlcv, factor)
         if adjusted is None:
@@ -324,7 +350,7 @@ class DataLoader:
                         if f in basic.columns:
                             result[code][f] = basic[f]
             except Exception as exc:
-                logger.warning("daily_basic for %s failed: %s", code, exc)
+                logger.warning("daily_basic for %s failed: %s", code, acquisition_error_kind(exc))
 
         return result
 
@@ -346,9 +372,11 @@ class DataLoader:
         Returns:
             Mapping code -> DataFrame.
         """
-        freq_map = {"1m": "1min", "5m": "5min", "15m": "15min", "30m": "30min", "1H": "60min"}
+        self.fetch_errors = {}
+        freq_map = {"1m": "1min", "5m": "5min", "15m": "15min", "30m": "30min", "1H": "60min", "1h": "60min"}
         freq = freq_map.get(interval)
         if not freq:
+            self.fetch_errors = dict.fromkeys(codes, "unsupported_interval")
             logger.error("unsupported Tushare interval: %s", interval)
             return {}
 
@@ -382,10 +410,34 @@ class DataLoader:
                 for col in ["open", "high", "low", "close", "volume"]:
                     if col in df.columns:
                         df[col] = pd.to_numeric(df[col], errors="coerce")
+                # stk_mins documents vol in shares; ``volume_units`` declares
+                # A-share volume in board lots (100 shares), as daily() returns.
+                df["volume"] = df["volume"] / 100.0
                 ohlcv = df[["open", "high", "low", "close", "volume"]].dropna(
                     subset=["open", "high", "low", "close"]
                 )
-                result[code] = ohlcv
+                ohlcv = label_intraday_bars(
+                    ohlcv, source=self.name, code=code, interval=interval,
+                    start_date=start_date, end_date=end_date,
+                )
+                if not ohlcv.empty:
+                    result[code] = ohlcv
             except Exception as exc:
-                logger.warning("failed to fetch minute data %s: %s", code, exc)
+                self.fetch_errors[code] = acquisition_error_kind(exc)
+                logger.warning("failed to fetch minute data %s: %s", code, self.fetch_errors[code])
+        for code in codes:
+            if code not in result:
+                self.fetch_errors.setdefault(code, "no_data")
         return result
+
+
+def _build_api(purpose: str) -> Any:
+    """Build a client for a feature that requires a configured token."""
+    from src.config.accessor import get_env_config
+
+    token = get_env_config().data.tushare_token.strip()
+    if token in TUSHARE_TOKEN_PLACEHOLDERS:
+        raise RuntimeError(f"TUSHARE_TOKEN not configured; required for {purpose}")
+    import tushare as ts
+
+    return ts.pro_api(token)

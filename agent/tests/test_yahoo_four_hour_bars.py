@@ -52,8 +52,9 @@ def test_fetch_four_hour_bars_preserves_provider_contract(interval: str) -> None
     assert request.call_args.kwargs["params"] == {
         "interval": "1h",
         "events": "div,splits",
-        "period1": int(pd.Timestamp("2024-01-02", tz="UTC").timestamp()),
-        "period2": int(pd.Timestamp("2024-01-05", tz="UTC").timestamp()),
+        # A day of margin either side: the window is London's local days.
+        "period1": int(pd.Timestamp("2024-01-01", tz="UTC").timestamp()),
+        "period2": int(pd.Timestamp("2024-01-06", tz="UTC").timestamp()),
     }
     expected = pd.DataFrame(
         {
@@ -66,10 +67,12 @@ def test_fetch_four_hour_bars_preserves_provider_contract(interval: str) -> None
         index=pd.DatetimeIndex(
             ["2024-01-02 00:00", "2024-01-02 04:00", "2024-01-04 20:00"],
             name="trade_date",
-        ),
+        ).tz_localize("Europe/London"),
     )
     pd.testing.assert_frame_equal(result, expected, check_index_type=False)
     assert result.attrs == {
+        "timezone": "Europe/London",
+        "timestamp_basis": "bar_open",
         "quote_currency": "GBP",
         "currency_conversion": "GBp→GBP (÷100)",
     }
@@ -110,8 +113,10 @@ def test_fetch_four_hour_bars_resamples_existing_hourly_cache() -> None:
 
 @pytest.mark.parametrize("interval", ["1H", "1D"])
 def test_fetch_other_intervals_keep_source_bars(interval: str) -> None:
+    # Hourly bars at 10:00 and 11:00 New York; daily bars on two dates.
     times = pd.date_range(
-        "2024-01-02", periods=2, freq="h" if interval == "1H" else "D", tz="UTC"
+        "2024-01-02 15:00" if interval == "1H" else "2024-01-02",
+        periods=2, freq="h" if interval == "1H" else "D", tz="UTC",
     )
     rows = [
         dict(trade_date=int(stamp.timestamp()), open=value, high=value + 0.5,
@@ -130,11 +135,14 @@ def test_fetch_other_intervals_keep_source_bars(interval: str) -> None:
         )["AAPL.US"]
 
     assert chart.call_args.kwargs["interval"] == interval.lower()
-    assert list(result.index) == list(times.tz_localize(None))
+    expected = times.tz_convert("America/New_York") if interval == "1H" else times.tz_localize(None)
+    assert list(result.index) == list(expected)
     assert result["open"].tolist() == [1.0, 2.0]
     assert result["close"].tolist() == [1.25, 2.25]
     assert result["volume"].tolist() == [10.0, 20.0]
-    assert result.index.name == "trade_date"
+    assert result.attrs["timestamp_basis"] == (
+        "bar_open" if interval == "1H" else "session_date"
+    )
 
 
 def test_fetch_four_hour_bars_omits_empty_resampled_cache() -> None:
@@ -157,16 +165,20 @@ def test_fetch_four_hour_bars_omits_empty_resampled_cache() -> None:
 @pytest.mark.parametrize("interval", ["1H", "4H"])
 def test_infinite_source_price_removed_before_aggregation(interval: str) -> None:
     # Negative futures prices are finite and still valid for this source.
-    times = pd.date_range("2024-01-02", periods=2, freq="h", tz="UTC")
+    times = pd.date_range("2024-01-02 15:00", periods=2, freq="h", tz="UTC")
     rows = [
         dict(trade_date=int(times[0].timestamp()), open=-5.0, high=-2.0,
              low=-6.0, close=-3.0, volume=100),
         dict(trade_date=int(times[1].timestamp()), open=3.0, high=float("inf"),
              low=2.0, close=4.0, volume=200),
     ]
+    def chart(*args, meta_out, **kwargs):
+        meta_out["exchange_timezone"] = "America/New_York"
+        return rows, "USD"
+
     with (
         patch("backtest.loaders.base.loader_cache_enabled", return_value=False),
-        patch("backtest.loaders.yahoo_loader.yahoo_client.get_chart", return_value=(rows, "USD")),
+        patch("backtest.loaders.yahoo_loader.yahoo_client.get_chart", side_effect=chart),
     ):
         frame = DataLoader().fetch(["CL=F"], "2024-01-02", "2024-01-02", interval=interval)["CL=F"]
 

@@ -181,7 +181,7 @@ def test_perpetual_fetch_aligns_explicit_zero_funding_settlement(monkeypatch) ->
     )["BTC-USDT-PERP"]
 
     assert frame["funding_rate"].tolist() == [0.0, 0.0]
-    assert frame["funding_settlement_time"].iloc[0] == pd.Timestamp("2024-01-01")
+    assert frame["funding_settlement_time"].iloc[0] == frame.index[0] == pd.Timestamp("2024-01-01", tz="UTC")
     assert pd.isna(frame["funding_settlement_time"].iloc[1])
 
 
@@ -270,11 +270,13 @@ def test_strict_perpetual_fetch_without_artifact_fails_closed_before_any_call(mo
 
     from backtest.loaders.ccxt_loader import DataLoader
 
-    with pytest.raises(ValueError, match="requires a maintenance-bracket artifact"):
+    with pytest.raises(ValueError, match="requires a maintenance-bracket artifact") as exc_info:
         DataLoader().fetch(
             ["BTC-USDT-PERP"], "2024-01-01", "2024-01-01", interval="1H",
             require_brackets=True,
         )
+    assert "does not fetch authenticated brackets live" in str(exc_info.value)
+    assert "DataLoader.fetch(bracket_artifacts={code: artifact})" in str(exc_info.value)
     assert exchange.calls == []
 
 
@@ -376,4 +378,60 @@ def test_perpetual_fetch_rounds_funding_settlement_jitter(monkeypatch) -> None:
     )["BTC-USDT-PERP"]
 
     assert frame["funding_rate"].tolist() == [0.0003, 0.0]
-    assert frame["funding_settlement_time"].iloc[0] == pd.Timestamp("2024-01-01")
+    assert frame["funding_settlement_time"].iloc[0] == pd.Timestamp("2024-01-01", tz="UTC")
+    from backtest.perpetual_risk import MarketRiskFrame
+
+    # The strict engine rejects a funding time that differs from the bar's
+    # opening instant, including naive-vs-aware mismatches.
+    row = frame.iloc[0]
+    MarketRiskFrame(
+        timestamp=frame.index[0], mark_open=row["mark_open"],
+        mark_high=row["mark_high"], mark_low=row["mark_low"], mark_close=row["mark_close"],
+        funding_rate=row["funding_rate"], funding_settlement_time=row["funding_settlement_time"],
+        schedule=None, source="ccxt",
+    )
+
+
+def test_perpetual_cache_respects_current_bracket_request(monkeypatch, tmp_path) -> None:
+    from backtest.loaders import base
+    from backtest.loaders.ccxt_loader import DataLoader
+
+    monkeypatch.setattr(base, "loader_cache_enabled", lambda: True)
+    monkeypatch.setattr(base, "loader_cache_root", lambda: tmp_path)
+    exchange = _PerpetualExchange()
+    monkeypatch.setattr(
+        DataLoader, "_get_exchange", lambda self, instrument_type="spot": exchange
+    )
+    loader = DataLoader()
+    args = (["BTC-USDT-PERP"], "2024-01-01", "2024-01-01")
+    artifact = _make_bracket_artifact()
+    first = loader.fetch(
+        *args, interval="1H", bracket_artifacts={"BTC-USDT-PERP": artifact}
+    )
+    assert first["BTC-USDT-PERP"]["maintenance_bracket_version"].iloc[0] == artifact["content_hash"]
+    assert list(tmp_path.rglob("*.parquet")), "fixture must exercise an actual cache hit"
+    # Simulate an entry written by the old loader, with brackets in the cache.
+    base.loader_cache_put(
+        source="ccxt", symbol="BTC-USDT-PERP", timeframe="1H",
+        start_date="2024-01-01", end_date="2024-01-01", fields=None,
+        frame=first["BTC-USDT-PERP"],
+    )
+    calls = len(exchange.calls)
+
+    with pytest.raises(ValueError, match="requires a maintenance-bracket artifact"):
+        loader.fetch(*args, interval="1H", require_brackets=True)
+    with pytest.raises(ValueError, match="content_hash mismatch"):
+        loader.fetch(
+            *args, interval="1H",
+            bracket_artifacts={"BTC-USDT-PERP": {**artifact, "content_hash": "bad"}},
+        )
+    without = loader.fetch(*args, interval="1H")["BTC-USDT-PERP"]
+    assert "maintenance_brackets" not in without.columns
+    changed = _make_bracket_artifact(
+        brackets=[{**_DEFAULT_BRACKET_RECORDS[0], "maintenance_rate": 0.01}]
+    )
+    updated = loader.fetch(
+        *args, interval="1H", bracket_artifacts={"BTC-USDT-PERP": changed}
+    )
+    assert updated["BTC-USDT-PERP"]["maintenance_bracket_version"].iloc[0] == changed["content_hash"]
+    assert len(exchange.calls) == calls

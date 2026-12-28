@@ -109,53 +109,63 @@ def _aligned_series(frame: pd.DataFrame, date_column: str, field: str,
     return pd.Series(source.reindex(target).to_numpy(), index=index, dtype="float64")
 
 
+def _baostock_valuation_rows(code: str, columns: str, start: str, end: str) -> list:
+    """Materialize one serialized BaoStock session inside shared acquisition."""
+    import baostock as bs
+    from backtest.loaders.acquisition import remaining_timeout
+    from backtest.loaders.baostock_loader import _baostock_socket_guard, _read_timeout
+    from src.data_gateway.reads import managed_reader
+
+    @managed_reader
+    def acquire():
+        with _baostock_socket_guard(remaining_timeout(_read_timeout())) as acquired:
+            if not acquired:
+                return []
+            login = bs.login()
+            if login.error_code != "0":
+                logger.warning("baostock login failed: %s; valuation fallback stays NaN", login.error_msg)
+                return []
+            try:
+                result = bs.query_history_k_data_plus(
+                    code, columns, start_date=start, end_date=end, frequency="d",
+                )
+                if result.error_code != "0":
+                    logger.warning("baostock valuation query failed for %s: %s", code, result.error_msg)
+                    return []
+                rows = []
+                while result.next():
+                    remaining_timeout(_read_timeout())
+                    rows.append(result.get_row_data())
+                return rows
+            finally:
+                try:
+                    bs.logout()
+                except Exception as exc:
+                    logger.warning("BaoStock logout failed (%s)", type(exc).__name__)
+
+    return acquire()
+
+
 def _load_baostock_valuation(cn_symbols: Sequence[str], fields: Sequence[str],
                             start: str, end: str, index: pd.DatetimeIndex) -> dict[str, pd.DataFrame]:
-    from backtest.loaders.baostock_loader import _baostock_socket_guard, _read_timeout
-
     result = {field: pd.DataFrame(np.nan, index=index, columns=list(cn_symbols)) for field in fields}
     wanted = [field for field in fields if field in BAOSTOCK_VALUATION_FIELDS]
     if not wanted:
         return result
-    import baostock as bs
-
     columns = ["date", *(BAOSTOCK_VALUATION_FIELDS[field] for field in wanted)]
-    try:
-        with _baostock_socket_guard(_read_timeout()) as acquired:
-            if not acquired:
-                return result
-            login = bs.login()
-            if login.error_code != "0":
-                logger.warning("BaoStock valuation login failed (%s)", login.error_code)
-                return result
-            try:
-                for code in cn_symbols:
-                    symbol = _to_baostock_code(code)
-                    if symbol is None:
-                        continue
-                    try:
-                        response = bs.query_history_k_data_plus(
-                            symbol, ",".join(columns), start_date=start, end_date=end, frequency="d",
-                        )
-                        if response.error_code != "0":
-                            continue
-                        rows = []
-                        while response.next():
-                            rows.append(response.get_row_data())
-                        frame = pd.DataFrame(rows, columns=columns)
-                        for field in wanted:
-                            result[field][code] = _aligned_series(
-                                frame, "date", BAOSTOCK_VALUATION_FIELDS[field], index, start, end,
-                            )
-                    except Exception as exc:  # noqa: BLE001 - isolate symbol/iterator failures
-                        logger.warning("BaoStock valuation failed for %s (%s)", code, type(exc).__name__)
-            finally:
-                try:
-                    bs.logout()
-                except Exception as exc:  # noqa: BLE001 - guard still closes/restores the socket
-                    logger.warning("BaoStock valuation logout failed (%s)", type(exc).__name__)
-    except Exception as exc:  # noqa: BLE001 - optional source outages retain missing data
-        logger.warning("BaoStock valuation unavailable (%s)", type(exc).__name__)
+    for code in cn_symbols:
+        symbol = _to_baostock_code(code)
+        if symbol is None:
+            continue
+        try:
+            rows = _baostock_valuation_rows(symbol, ",".join(columns), start, end)
+            frame = pd.DataFrame(rows, columns=columns)
+            for field in wanted:
+                result[field][code] = _aligned_series(
+                    frame, "date", BAOSTOCK_VALUATION_FIELDS[field], index, start, end,
+                )
+        except Exception as exc:  # An iterator/provider failure must not discard other symbols.
+            logger.warning("BaoStock valuation failed for %s (%s)", code, type(exc).__name__)
     return result
 
 

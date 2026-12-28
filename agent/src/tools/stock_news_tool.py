@@ -335,6 +335,7 @@ def _hithink_news(code: str, limit: int, cursor: str) -> dict:
 class StockNewsTool(BaseTool):
     """Read-only per-stock and global financial news headlines."""
 
+    background_safe = True
     name = "get_stock_news"
     market_identity_argument = "code"
     cache_ttl = 300.0  # read-only fetch; identical args are stable within a run

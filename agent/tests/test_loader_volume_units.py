@@ -1,6 +1,7 @@
 """Pin the volume-unit declarations of equity loaders (HKUDS/Vibe-Trading#1062).
 
-Every A-share source declares board lots (1 lot = 100 shares) — baostock's
+Domestic A-share sources declare board lots (1 lot = 100 shares), while
+Yahoo reports shares directly. Baostock's
 native single-share volume is normalized at its loader boundary; the
 tencent/eastmoney loaders are market-dependent (A-share lots vs HK shares).
 These pins lock the audit matrix from issue #1062 so a declaration cannot
@@ -35,6 +36,7 @@ from backtest.loaders.yfinance_loader import DataLoader as YfinanceLoader
         (MootdxLoader, "a_share", "lots"),
         (AkshareLoader, "a_share", "lots"),
         (TushareLoader, "a_share", "lots"),
+        (YahooLoader, "a_share", "shares"),
         (YahooLoader, "us_equity", "shares"),
         (YahooLoader, "hk_equity", "shares"),
         (YfinanceLoader, "us_equity", "shares"),

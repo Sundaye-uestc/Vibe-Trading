@@ -9,15 +9,16 @@ import datetime as dt
 from unittest.mock import patch
 
 import pandas as pd
+import pytest
 
 from backtest.loaders.yahoo_loader import (
     DataLoader,
     _epoch_seconds,
-    _is_intraday_interval,
     _is_supported,
     _rows_to_frame,
     _to_yahoo_interval,
 )
+from backtest.loaders.base import is_intraday_interval
 
 
 def _epoch(date_str: str) -> int:
@@ -75,7 +76,7 @@ class TestSymbolGating:
         assert _is_supported("bbd-b.to") is True
 
     def test_rejects_others(self):
-        assert _is_supported("601398.SH") is False
+        assert _is_supported("900901.SH") is False
         assert _is_supported("BTC-USDT") is False
         assert _is_supported("") is False
 
@@ -107,24 +108,24 @@ class TestIntervalMap:
 
 
 class TestIsIntradayInterval:
-    """_is_intraday_interval splits minute/hour from day/week/month."""
+    """is_intraday_interval splits minute/hour from day/week/month."""
 
     def test_daily_is_not_intraday(self):
-        assert _is_intraday_interval("1D") is False
-        assert _is_intraday_interval("1d") is False
+        assert is_intraday_interval("1D") is False
+        assert is_intraday_interval("1d") is False
 
     def test_weekly_monthly_not_intraday(self):
-        assert _is_intraday_interval("1W") is False
-        assert _is_intraday_interval("1M") is False
-        assert _is_intraday_interval("1mo") is False
+        assert is_intraday_interval("1W") is False
+        assert is_intraday_interval("1M") is False
+        assert is_intraday_interval("1mo") is False
 
     def test_minute_and_hour_are_intraday(self):
-        assert _is_intraday_interval("1H") is True
-        assert _is_intraday_interval("5m") is True
-        assert _is_intraday_interval("15min") is True
+        assert is_intraday_interval("1H") is True
+        assert is_intraday_interval("5m") is True
+        assert is_intraday_interval("15min") is True
 
     def test_empty_defaults_daily(self):
-        assert _is_intraday_interval("") is False
+        assert is_intraday_interval("") is False
 
 
 class TestDailyIndexNormalization:
@@ -165,9 +166,10 @@ class TestDailyIndexNormalization:
         rows = [
             _intraday_stamped_row("2024-01-02", 10, 11, 9, 10.5, 1000),
         ]
-        df = _rows_to_frame(rows, "2024-01-01", "2024-01-31", "1H")
+        df = _rows_to_frame(rows, "2024-01-01", "2024-01-31", "1H", code="AAPL.US")
         ts = df.index[0]
-        assert ts.hour == 14 and ts.minute == 30
+        # 14:30 UTC is the 09:30 New York open, labelled on that clock.
+        assert ts == pd.Timestamp("2024-01-02 09:30", tz="America/New_York")
 
     def test_default_interval_normalizes_to_midnight(self):
         rows = [_intraday_stamped_row("2024-01-02", 10, 11, 9, 10.5, 1000)]
@@ -249,6 +251,24 @@ class TestFetch:
         assert kwargs["period2"] == _epoch("2024-01-31") + 86400
         assert kwargs["interval"] == "1d"
 
+    def test_fetch_preserves_provider_quote_currency(self):
+        rows = [_row("2024-01-02", 10, 11, 9, 10.5, 1000)]
+        with patch(
+            "backtest.loaders.yahoo_loader.yahoo_client.get_chart",
+            return_value=(rows, "ARS"),
+        ):
+            out = DataLoader().fetch(["GGAL.BA"], "2024-01-01", "2024-01-31")
+        assert out["GGAL.BA"].attrs["quote_currency"] == "ARS"
+
+    def test_fetch_leaves_missing_quote_currency_absent(self):
+        rows = [_row("2024-01-02", 10, 11, 9, 10.5, 1000)]
+        with patch(
+            "backtest.loaders.yahoo_loader.yahoo_client.get_chart",
+            return_value=(rows, ""),
+        ):
+            out = DataLoader().fetch(["AAPL.US"], "2024-01-01", "2024-01-31")
+        assert "quote_currency" not in out["AAPL.US"].attrs
+
     def test_fetch_india_symbol(self):
         rows = [
             _row("2024-01-02", 10, 11, 9, 10.5, 1000),
@@ -268,7 +288,7 @@ class TestFetch:
         with patch(
             "backtest.loaders.yahoo_loader.yahoo_client.get_chart"
         ) as mock_chart:
-            out = DataLoader().fetch(["601398.SH"], "2024-01-01", "2024-01-31")
+            out = DataLoader().fetch(["900901.SH"], "2024-01-01", "2024-01-31")
         assert out == {}
         mock_chart.assert_not_called()
 
@@ -294,6 +314,8 @@ class TestFetch:
         assert frame.attrs == {
             "quote_currency": "GBP",
             "currency_conversion": "GBp→GBP (÷100)",
+            "timestamp_basis": "session_date",
+            "timezone": "UTC",
         }
         assert mock_chart.call_args.args[0] == "VOD.L"
 
@@ -310,6 +332,8 @@ class TestFetch:
         assert frame.attrs == {
             "quote_currency": "GBP",
             "currency_conversion": "none",
+            "timestamp_basis": "session_date",
+            "timezone": "UTC",
         }
 
     def test_usd_quoted_lse_line_is_omitted(self):
@@ -346,10 +370,9 @@ class TestFetch:
     def test_uk_symbols_are_supported(self):
         assert _is_supported("VOD.L")
         assert _is_supported("BARC.L")
-        # Other exact foreign venue symbols can be quoted without assigning
-        # them the UK engine's GBP/GBp conversion.
+        # Retain exact lookup for foreign venues without a dedicated engine.
         assert _is_supported("DCC.IL")
-        assert not _is_supported("601398.SH")
+        assert not _is_supported("200002.SZ")
         good_rows = [_row("2024-01-02", 10, 11, 9, 10.5, 1000)]
 
         def fake_chart(symbol, **_kwargs):
@@ -391,7 +414,113 @@ class TestLoaderMetadata:
         assert loader.name == "yahoo"
         assert loader.markets == {
             "us_equity", "hk_equity", "india_equity", "kr_equity", "ca_equity",
-            "vietnam_equity", "uk_equity",
+            "vietnam_equity", "uk_equity", "a_share",
         }
         assert loader.requires_auth is False
         assert loader.is_available() is True
+
+
+@pytest.mark.parametrize(
+    ("symbol", "declared", "admitted"),
+    [
+        ("GGAL.BA", "ARS", True),
+        ("GGALD.BA", "USD", False),  # BYMA's dollar line for Galicia
+        ("GGALD.BA", "", False),
+        ("DLR.TO", "CAD", True),
+        ("DLR-U.TO", "USD", False),  # the TSX's US-dollar unit of the same fund
+    ],
+)
+def test_fetch_admits_a_line_only_in_its_markets_currency(
+    symbol: str, declared: str, admitted: bool
+) -> None:
+    """ar_equity is one ARS pool and ca_equity one CAD pool; both venues list USD lines."""
+    rows = [_row("2024-01-02", 4.1, 4.3, 4.0, 4.2, 1000)]
+    with patch(
+        "backtest.loaders.yahoo_loader.yahoo_client.get_chart",
+        return_value=(rows, declared),
+    ):
+        out = DataLoader().fetch([symbol], "2024-01-01", "2024-01-31")
+    assert (symbol in out) is admitted
+    if admitted:
+        assert out[symbol].attrs["quote_currency"] == declared
+
+
+@pytest.mark.parametrize("symbol", ["601398.SH", "601398.SS", "000001.SZ", "688001.SH", "300750.SZ"])
+@pytest.mark.parametrize("currency", ["CNY", "USD", ""])
+def test_mainland_currency_and_original_identity(symbol, currency):
+    rows = [_row("2024-01-02", 4.1, 4.3, 4.0, 4.2, 1000)]
+    with patch("backtest.loaders.yahoo_loader.yahoo_client.get_chart", return_value=(rows, currency)):
+        out = DataLoader().fetch([symbol], "2024-01-01", "2024-01-31")
+    assert (symbol in out) is (currency == "CNY")
+    if out:
+        assert out[symbol].attrs["quote_currency"] == "CNY"
+        assert DataLoader.volume_units["a_share"] == "shares"
+
+
+def test_intraday_normalization_declares_exchange_bar_open():
+    frame = _rows_to_frame(
+        [_intraday_stamped_row("2026-11-12", 10, 11, 9, 10, 100)],
+        "2026-11-12", "2026-11-12", interval="1m", code="AAPL.US",
+    )
+    assert frame.index[0] == pd.Timestamp("2026-11-12 09:30", tz="America/New_York")
+    assert frame.attrs == {"timezone": "America/New_York", "timestamp_basis": "bar_open"}
+
+
+def test_intraday_normalization_needs_the_symbol():
+    with pytest.raises(ValueError, match="symbol"):
+        _rows_to_frame(
+            [_intraday_stamped_row("2026-11-12", 10, 11, 9, 10, 100)],
+            "2026-11-12", "2026-11-12", interval="1m",
+        )
+
+
+@pytest.mark.parametrize("interval,expected", [
+    ("5m", 48), ("15m", 16), ("1H", 4), ("4H", 1),
+])
+def test_mainland_session_boundary_print_is_not_an_extra_open(monkeypatch, interval, expected):
+    from backtest.loaders import base
+
+    monkeypatch.setattr(base, "loader_cache_enabled", lambda: False)
+    symbol = "000001.SZ"
+    provider = interval if interval.endswith("m") else "15m"
+    width = int(provider[:-1])
+    times = [*range(570, 691, width), *range(780, 900, width)]
+    day = pd.Timestamp("2026-12-22", tz="Asia/Shanghai")
+    rows = [
+        dict(trade_date=int((day + pd.Timedelta(minutes=minute)).timestamp()),
+             open=10, high=15 if minute == 690 else 10, low=9, close=12 if minute == 690 else 10, volume=100)
+        for minute in times
+    ]
+    with patch("backtest.loaders.yahoo_loader.yahoo_client.get_chart", return_value=(rows, "CNY")) as chart:
+        frame = DataLoader().fetch([symbol], "2026-12-22", "2026-12-22", interval=interval)[symbol]
+    assert chart.call_args.kwargs["interval"] == provider
+    assert len(frame) == expected
+    assert not (set(frame.index.strftime("%H:%M")) & {"11:30", "12:30"})
+    assert frame.volume.sum() == 100 * len(rows)
+    assert frame.high.max() == 15
+    if interval == "1H":
+        assert frame.index.strftime("%H:%M").tolist() == ["09:30", "10:30", "13:00", "14:00"]
+        assert frame.iloc[1].close == 12
+
+
+def test_mainland_boundary_print_cannot_create_missing_bar():
+    from backtest.loaders.yahoo_loader import _mainland_session_bars
+
+    frame = pd.DataFrame(
+        {"open": [1], "high": [1], "low": [1], "close": [1], "volume": [100]},
+        index=pd.DatetimeIndex(["2026-12-01 11:30"], tz="Asia/Shanghai"),
+    )
+    assert _mainland_session_bars(frame, "5m").empty
+
+
+@pytest.mark.parametrize("code", ["000300.SS", "510300.SS"])
+def test_yahoo_native_shanghai_index_and_fund_are_not_rewritten(code, monkeypatch):
+    from backtest.loaders import base, yahoo_client
+
+    monkeypatch.setattr(base, "loader_cache_enabled", lambda: False)
+    rows = [_row("2024-01-02", 4.1, 4.3, 4.0, 4.2, 1000)]
+    with patch.object(yahoo_client, "get_chart", return_value=(rows, "CNY")) as chart:
+        frame = DataLoader().fetch([code], "2024-01-01", "2024-01-31")[code]
+    assert chart.call_args.args == (code,)
+    assert yahoo_client.map_symbol(code) == code
+    assert frame.attrs["quote_currency"] == "CNY"

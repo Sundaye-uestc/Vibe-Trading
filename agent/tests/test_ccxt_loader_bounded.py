@@ -80,7 +80,6 @@ def test_happy_path_single_call_unchanged():
     assert ex.calls == 1  # short page (< limit) -> exactly one call, as before
     assert list(df.columns) == ["open", "high", "low", "close", "volume"]
 
-
 def test_wallclock_budget_enforced(monkeypatch):
     seq = iter([1000.0, 1000.0, 1_000_000.0])  # deadline blown by the retry check
     monkeypatch.setattr(cl.time, "monotonic", lambda: next(seq, 1_000_000.0))
@@ -113,9 +112,20 @@ def test_get_exchange_sets_explicit_timeout():
     assert ex.timeout == cl._CCXT_TIMEOUT_MS
 
 
-def test_invalid_timeout_env_values_fall_back_on_reload(monkeypatch, caplog):
+@pytest.fixture(autouse=True)
+def _preserve_registered_loader_identity(monkeypatch):
+    """Restore classes after module reloads so inherited adapters stay coherent."""
+    from backtest.loaders import registry
+
+    monkeypatch.setattr(cl, "DataLoader", cl.DataLoader)
+    if "ccxt" in registry.LOADER_REGISTRY:
+        monkeypatch.setitem(registry.LOADER_REGISTRY, "ccxt", registry.LOADER_REGISTRY["ccxt"])
+
+
+@pytest.mark.parametrize("raw_budget", ["nope", "nan", "inf", "-inf", "1e400", "0", "-1"])
+def test_invalid_timeout_env_values_fall_back_on_reload(monkeypatch, caplog, raw_budget):
     monkeypatch.setenv("CCXT_TIMEOUT_MS", "abc")
-    monkeypatch.setenv("CCXT_FETCH_BUDGET_S", "nope")
+    monkeypatch.setenv("CCXT_FETCH_BUDGET_S", raw_budget)
     try:
         with caplog.at_level("WARNING", logger="backtest.loaders.base"):
             module = importlib.reload(cl)
@@ -142,3 +152,33 @@ def test_valid_timeout_env_values_are_honored_on_reload(monkeypatch):
         monkeypatch.delenv("CCXT_TIMEOUT_MS", raising=False)
         monkeypatch.delenv("CCXT_FETCH_BUDGET_S", raising=False)
         importlib.reload(cl)
+
+
+
+def test_exchange_page_cap_below_1000_keeps_paginating():
+    hour_ms = 3_600_000
+    since = int(pd.Timestamp("2024-01-01").timestamp() * 1000)
+    end = int(pd.Timestamp("2024-03-01").timestamp() * 1000)
+
+    class ThreeHundredPerPage:
+        """OKX-style exchange: at most 300 candles per call, as ccxt declares."""
+
+        features = {"spot": {"fetchOHLCV": {"limit": 300}}}
+        calls = 0
+
+        def fetch_ohlcv(self, symbol, timeframe, since=None, limit=None):
+            del symbol, timeframe
+            self.calls += 1
+            first = -(-since // hour_ms) * hour_ms
+            stop = min(first + min(limit, 300) * hour_ms, end)
+            return [
+                [ts, 100.0, 101.0, 99.0, 100.0, 10.0]
+                for ts in range(first, stop, hour_ms)
+            ]
+
+    ex = ThreeHundredPerPage()
+    df = DataLoader._fetch_one(ex, "BTC/USDT", "1h", since, end)
+    assert len(df) == 60 * 24
+    assert df.index[0] == pd.Timestamp("2024-01-01 00:00")
+    assert df.index[-1] == pd.Timestamp("2024-02-29 23:00")
+    assert ex.calls == 5

@@ -131,6 +131,7 @@ def _value(soup: BeautifulSoup, series: MonthlyRelease, period: date) -> float:
 
 
 class PublicSeriesTool(BaseTool):
+    background_safe = True
     name = "get_public_series"
     description = (
         "Read the latest dated observation from a public statistical release. "

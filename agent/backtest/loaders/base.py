@@ -13,14 +13,18 @@ import datetime as dt
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import time
 import uuid
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
-from typing import Any, Callable, Protocol, TypeVar, runtime_checkable
+from typing import Any, Callable, Iterator, Protocol, TypeVar, runtime_checkable
 
 import pandas as pd
+from .acquisition import source_deadline as source_deadline, source_background as source_background
 
 logger = logging.getLogger(__name__)
 
@@ -32,6 +36,35 @@ logger = logging.getLogger(__name__)
 _GBP_PENCE_CURRENCY = "GBp"
 _PRICE_COLUMNS = ("open", "high", "low", "close")
 _UK_EQUITY_PATTERN = re.compile(r"^[A-Z0-9&.\-]+\.L$", re.I)
+
+
+# Venues that list lines in a second currency, whose market is one static
+# pool in the first. BYMA quotes GGAL.BA in ARS and GGALD.BA in USD (the
+# trailing D is not a rule: YPFD.BA is a peso line); the TSX quotes DLR.TO in
+# CAD and DLR-U.TO in USD. Yahoo declares each, and every priced source in
+# these markets' chains is Yahoo or yfinance, so the declared currency decides.
+_SINGLE_CURRENCY_VENUES: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"^[A-Z0-9]{4}\.T$", re.I), "JPY"),
+    (re.compile(r"^[A-Z0-9&.\-]+\.BA$", re.I), "ARS"),
+    (re.compile(r"^[A-Z0-9]+\.SA$", re.I), "BRL"),
+    (re.compile(r"^[A-Z0-9&.\-]+\.(?:TO|V)$", re.I), "CAD"),
+    # Euronext, Xetra, SIX and Borsa Italiana also list ETF lines in USD/GBP
+    # beside the home-currency line; only the home line enters the pool.
+    (re.compile(r"^[A-Z0-9&.\-]+\.(?:DE|PA|AS|MI)$", re.I), "EUR"),
+    (re.compile(r"^[A-Z0-9&.\-]+\.SW$", re.I), "CHF"),
+    (re.compile(r"^[A-Z0-9&.\-]+\.WA$", re.I), "PLN"),
+    # TWSE also lists foreign-currency ETF lines (Yahoo: 00625K.TW CNY,
+    # 00636K.TW USD); the Taiwan engine prices in TWD only.
+    (re.compile(r"^[A-Z0-9]+\.TWO?$", re.I), "TWD"),
+)
+
+
+def _venue_currency(code: str) -> str | None:
+    """Return the one currency a symbol's venue pool accepts, or None if unconstrained."""
+    code = str(code).strip()
+    return next(
+        (cur for pattern, cur in _SINGLE_CURRENCY_VENUES if pattern.match(code)), None
+    )
 
 
 def is_lse_symbol(code: str) -> bool:
@@ -65,6 +98,48 @@ def scale_pence_to_currency(
     for column in _PRICE_COLUMNS:
         scaled[column] = scaled[column] / 100.0
     return scaled, "GBp→GBP (÷100)"
+
+
+def declared_currency_required(code: str) -> bool:
+    """Return whether ``code``'s suffix names a venue that quotes in several currencies.
+
+    A loader must read the source's declared currency for such a symbol and
+    pass it to :func:`normalize_declared_quote_currency` before emitting bars.
+    """
+    return is_lse_symbol(code) or _venue_currency(code) is not None
+
+
+def normalize_declared_quote_currency(
+    frame: pd.DataFrame, code: str, currency: str | None
+) -> pd.DataFrame:
+    """Hold a frame to its market's currency contract and record the declared quote.
+
+    Args:
+        frame: Normalized OHLCV frame.
+        code: The project symbol the frame belongs to.
+        currency: Quote currency declared by the source, if any.
+
+    Returns:
+        The frame with ``attrs["quote_currency"]`` set whenever a currency was
+        declared (GBP for an LSE line after pence scaling).
+
+    Raises:
+        ValueError: If an LSE line is not declared GBP/GBp, or a BYMA / TSX
+            line is not declared in its market's currency -- each would enter a
+            single-currency pool in the wrong unit.
+    """
+    if is_lse_symbol(code):
+        return normalize_lse_quote_currency(frame, currency)
+    declared = currency.strip() if isinstance(currency, str) else ""
+    required = _venue_currency(code)
+    if required is not None and declared != required:
+        raise ValueError(
+            f"{code} must be quoted in {required} to enter that market's pool; "
+            f"the source declared {declared or 'no currency'!r}"
+        )
+    if declared:
+        frame.attrs["quote_currency"] = declared
+    return frame
 
 
 def normalize_lse_quote_currency(
@@ -108,6 +183,25 @@ class NoAvailableSourceError(Exception):
     """Raised when no data source is available for a given market."""
 
 
+def acquisition_error_kind(exc: Exception) -> str:
+    """Classify a provider failure without exposing URLs, tokens or response bodies."""
+    # A paged loader can wrap a transport failure in a data-integrity error.
+    # Follow the chain so the caller can still distinguish a timeout from
+    # an empty but successful request. Exception messages are never parsed.
+    kind = "fetch_failed"
+    seen = set()
+    while exc is not None and id(exc) not in seen:
+        seen.add(id(exc))
+        if isinstance(exc, (NoAvailableSourceError, ImportError, PermissionError)):
+            return "source_unavailable"
+        if isinstance(exc, (ValueError, KeyError, TypeError, OverflowError)):
+            kind = "invalid_data"
+        elif isinstance(exc, OSError):
+            return "network_failure"
+        exc = exc.__cause__ or exc.__context__
+    return kind
+
+
 def validate_date_range(start_date: str, end_date: str) -> None:
     """Validate that start_date <= end_date.
 
@@ -123,6 +217,13 @@ def validate_date_range(start_date: str, end_date: str) -> None:
         end = pd.Timestamp(end_date)
     except Exception as exc:
         raise ValueError(f"Invalid date format: start={start_date!r}, end={end_date!r}") from exc
+    if pd.isna(start) or pd.isna(end):
+        raise ValueError(f"Invalid date format: start={start_date!r}, end={end_date!r}")
+    if (start.tz is None) != (end.tz is None):
+        # The naive bound can only be ordered on an instrument's own clock.
+        return
+    if _is_date_only(str(end_date)) and start.date() == end.date():
+        return
     if start > end:
         raise ValueError(f"start_date ({start_date}) > end_date ({end_date})")
 
@@ -132,11 +233,31 @@ def infinite_price_mask(frame: pd.DataFrame) -> pd.Series:
     return frame.loc[:, list(_PRICE_COLUMNS)].isin([float("inf"), float("-inf")]).any(axis=1)
 
 
+_ALLOW_NEGATIVE_OHLC = ContextVar("allow_negative_ohlc", default=False)
+
+
+class _InheritOhlcPolicy:
+    """Marker for validation calls that omit the price policy."""
+
+
+_INHERIT_OHLC_POLICY = _InheritOhlcPolicy()
+
+
+@contextmanager
+def ohlc_price_policy(allow_nonpositive_prices: bool) -> Iterator[None]:
+    """Keep loader normalization and cache identity on the same price policy."""
+    token = _ALLOW_NEGATIVE_OHLC.set(allow_nonpositive_prices is True)
+    try:
+        yield
+    finally:
+        _ALLOW_NEGATIVE_OHLC.reset(token)
+
+
 def validate_ohlc(
     frame: pd.DataFrame,
     *,
     strategy: str = "drop",
-    allow_nonpositive_prices: bool = False,
+    allow_nonpositive_prices: bool | None | _InheritOhlcPolicy = _INHERIT_OHLC_POLICY,
 ) -> pd.DataFrame:
     """Drop, flag, or reject bars that violate OHLC invariants.
 
@@ -163,8 +284,8 @@ def validate_ohlc(
         strategy: ``"drop"`` (remove offending rows, default), ``"warn"``
             (log and keep), or ``"raise"`` (raise on any violation).
         allow_nonpositive_prices: when ``True``, keep bars with negative
-            prices and reject only exact zeros; when ``False`` (default,
-            unchanged behavior) reject any price ``<= 0``.
+            prices and reject exact zeros. False or None rejects any price
+            at or below zero. Omission inherits the current loader policy.
 
     Returns:
         The frame with invalid rows removed (``"drop"``) or unchanged
@@ -186,7 +307,12 @@ def validate_ohlc(
         | (low > open_)
         | (low > close)
     )
-    if allow_nonpositive_prices:
+    allow_negative = (
+        _ALLOW_NEGATIVE_OHLC.get()
+        if allow_nonpositive_prices is _INHERIT_OHLC_POLICY
+        else allow_nonpositive_prices is True
+    )
+    if allow_negative:
         nonpositive = (open_ == 0) | (high == 0) | (low == 0) | (close == 0)
     else:
         nonpositive = (open_ <= 0) | (high <= 0) | (low <= 0) | (close <= 0)
@@ -224,6 +350,187 @@ _SUMMED_COLUMNS = frozenset({"volume", "amount"})
 def source_interval(interval: str) -> str:
     """Return the interval requested from a loader for a caller interval."""
     return "1D" if interval in RESAMPLED_INTERVALS else interval
+
+
+def is_intraday_interval(interval: str) -> bool:
+    """Return whether *interval* is finer than one day (minute/hour bars).
+
+    Daily-and-coarser intervals (``1D``/``1W``/``1M``) carry no meaningful
+    intraday time and must be midnight-indexed to align with every other
+    loader's daily bars; minute/hour intervals keep their real timestamp.
+
+    Project convention follows the interval map: a bare trailing ``M`` is a
+    month (e.g. ``1M``) while a bare trailing lowercase ``m`` is a minute (e.g.
+    ``5m``), so case is significant for that one suffix and is NOT folded.
+
+    Args:
+        interval: Backtest interval such as ``1D``, ``1H``, ``5m`` or ``30min``.
+
+    Returns:
+        ``True`` for minute/hour granularities, ``False`` for day/week/month.
+    """
+    raw = str(interval or "1D").strip()
+    if not raw:
+        return False
+    lowered = raw.lower()
+    # Multi-letter month forms ('mo'/'mth'/'mon') are daily-coarser.
+    if lowered.endswith(("mo", "mth", "mon")):
+        return False
+    # Explicit minute spellings and hours are intraday.
+    if lowered.endswith(("min", "h")):
+        return True
+    # Bare trailing letter: lowercase 'm' = minute (intraday), uppercase
+    # 'M' = month (coarser), 'd'/'w' = day/week (coarser).
+    return raw.endswith("m")
+
+
+_INTERVAL_TOKEN = re.compile(r"^(\d+)\s*(min|m|h|H)$")
+
+
+def interval_timedelta(interval: str) -> pd.Timedelta:
+    """Return the length of one intraday bar.
+
+    Args:
+        interval: Minute or hour interval such as ``1m``, ``30min`` or ``1H``;
+            a bare lowercase ``m`` is a minute, never a month.
+
+    Returns:
+        The bar length.
+
+    Raises:
+        ValueError: ``interval`` is not a minute or hour interval.
+    """
+    match = _INTERVAL_TOKEN.match(str(interval).strip())
+    if match is None or int(match.group(1)) == 0:
+        raise ValueError(f"not an intraday interval: {interval!r}")
+    unit = "hours" if match.group(2) in ("h", "H") else "minutes"
+    return pd.Timedelta(**{unit: int(match.group(1))})
+
+
+def _is_date_only(text: str) -> bool:
+    """An upper date covers its full day, unlike an explicit midnight."""
+    return bool(re.fullmatch(r"\d{4}(?:[-/]?\d{1,2}){2}", text.strip()))
+
+
+def _window_bound(value: str | None, zone: str, *, upper: bool) -> pd.Timestamp | None:
+    """Turn a request bound into an instant on the exchange's clock.
+
+    A bound with an offset is that instant. A date is the exchange's local
+    midnight, and an upper date bound covers its whole local day; a naive
+    time of day is exchange wall time and inclusive.
+    """
+    if not value:
+        return None
+    text = str(value).strip()
+    stamp = pd.Timestamp(text)
+    if stamp.tzinfo is not None:
+        return stamp
+    date_only = _is_date_only(text)
+    stamp = stamp.tz_localize(zone)
+    if upper and date_only:
+        return (stamp.tz_localize(None) + pd.Timedelta(days=1)).tz_localize(zone) - pd.Timedelta(1, "ns")
+    return stamp
+
+
+def label_intraday_bars(
+    frame: pd.DataFrame | None,
+    *,
+    source: str,
+    code: str,
+    interval: str,
+    start_date: str | None = None,
+    end_date: str | None = None,
+    declared_timezone: str | None = None,
+) -> pd.DataFrame | None:
+    """Put a loader's intraday bars on the exchange's clock, stamped at bar open.
+
+    The one place a source's native labels become the project convention: a
+    tz-aware index in the exchange's IANA zone, each label the bar's open. The source's own clock
+    comes from ``_bar_clock``: naive labels are read in its declared
+    zone (``"exchange"`` means the instrument's own zone) and labels that
+    already carry an offset keep their instant. A source stamping bars at
+    their close is moved back to the open: one interval, or to the previous
+    bar's close on the same local day when that is later, so a session's
+    first bar after a break opens where it resumed.
+
+    Daily and coarser intervals are returned unchanged: they keep naive
+    session dates.
+
+    Args:
+        frame: Loader output for one symbol, indexed by bar label.
+        source: Registered loader name.
+        code: Project symbol the frame belongs to.
+        interval: Interval the bars were fetched at.
+        start_date: Optional inclusive window start; a date is the exchange's
+            local day.
+        end_date: Optional inclusive window end; a date covers its whole
+            local day.
+        declared_timezone: Exchange zone the source reported for the
+            instrument, used only when its market names none.
+
+    Returns:
+        The relabelled frame with ``attrs`` ``timezone`` (the exchange zone)
+        and ``timestamp_basis`` ``"bar_open"``; ``frame`` itself when it is
+        ``None`` or the interval is not intraday.
+
+    Raises:
+        ValueError: The source declares no intraday clock, or no zone is known
+            for the instrument.
+    """
+    if frame is None or not is_intraday_interval(interval):
+        return frame
+    from ._bar_clock import exchange_timezone, intraday_source_clock
+
+    clock = intraday_source_clock(source)
+    zone = exchange_timezone(code, declared_timezone)
+    out = frame.copy()
+    index = pd.DatetimeIndex(out.index)
+    if index.tz is None:
+        native = zone if clock["timezone"] == "exchange" else clock["timezone"]
+        index = index.tz_localize(native, ambiguous="raise", nonexistent="raise")
+    index = index.tz_convert(zone)
+    if clock["timestamp_basis"] == "bar_end":
+        ends = index
+        opens = ends - interval_timedelta(interval)
+        previous = ends[:-1]
+        same_day = previous.normalize() == ends[1:].normalize()
+        later = same_day & (previous > opens[1:])
+        # Preserve the input resolution (seconds, microseconds or nanoseconds).
+        values = opens.array.copy()
+        values[1:][later] = previous[later]
+        index = pd.DatetimeIndex(values)
+    elif clock["timestamp_basis"] != "bar_open":
+        raise ValueError(f"source {source!r} declares an unknown timestamp basis {clock['timestamp_basis']!r}")
+    index.name = frame.index.name or "trade_date"
+    out.index = index
+    lower = _window_bound(start_date, zone, upper=False)
+    upper = _window_bound(end_date, zone, upper=True)
+    if lower is not None and upper is not None and lower > upper:
+        raise ValueError(f"start_date ({start_date}) > end_date ({end_date})")
+    if lower is not None:
+        out = out[out.index >= lower]
+    if upper is not None:
+        out = out[out.index <= upper]
+    out.attrs = {**frame.attrs, "timezone": zone, "timestamp_basis": "bar_open"}
+    return out
+
+
+def bar_label(value: object) -> str:
+    """Serialize one bar label for JSON or text output.
+
+    A tz-aware label is written as ISO-8601 with its offset
+    (``2026-12-10T09:30:00+08:00``), so a reader can place the instant in any
+    zone; any other label keeps its ``str`` form (daily session dates).
+
+    Args:
+        value: Index label, usually a ``pd.Timestamp``.
+
+    Returns:
+        The label as text.
+    """
+    if isinstance(value, pd.Timestamp) and value.tzinfo is not None:
+        return value.isoformat()
+    return str(value)
 
 
 def resample_four_hour_bars(frame: pd.DataFrame) -> pd.DataFrame:
@@ -301,6 +608,8 @@ def positive_env_float(name: str, default: float) -> float:
         return default
     try:
         value = float(raw)
+        if not math.isfinite(value):
+            raise ValueError("not finite")
     except ValueError:
         logger.warning("invalid %s=%r, using default %s", name, raw, default)
         return default
@@ -400,8 +709,11 @@ _LOADER_CACHE_TRUE_VALUES = {"1", "true", "yes", "on"}
 # v5: UK (.L) prices normalized from GBp to GBP (÷100) (#1206).
 # v6: LSE quote currency is fail-closed and per-symbol conversion provenance is
 # persisted. v5 USD/unknown .L entries must never be served as static GBP.
-_LOADER_CACHE_VERSION = 6
-_LOADER_FRAME_METADATA_ATTRS = ("quote_currency", "currency_conversion")
+# v7: exchange-clock intraday bars, exact window boundaries and declared currencies.
+_LOADER_CACHE_VERSION = 7
+_LOADER_FRAME_METADATA_ATTRS = (
+    "quote_currency", "currency_conversion", "adjustment", "timezone", "timestamp_basis",
+)
 
 
 def loader_cache_enabled() -> bool:
@@ -504,6 +816,7 @@ def loader_cache_get(
     start_date: str,
     end_date: str,
     fields: list[str] | tuple[str, ...] | None = None,
+    source_revision: str | None = None,
 ) -> pd.DataFrame | None:
     """Return a cached DataFrame for one payload, or ``None`` on any miss.
 
@@ -521,7 +834,7 @@ def loader_cache_get(
         end_date=end_date,
         fields=fields,
     )
-    return _read_loader_cache_frame(cache_path)
+    return _read_loader_cache_frame(cache_path, source_revision)
 
 
 def loader_cache_put(
@@ -533,6 +846,7 @@ def loader_cache_put(
     end_date: str,
     fields: list[str] | tuple[str, ...] | None,
     frame: pd.DataFrame | None,
+    source_revision: str | None = None,
 ) -> None:
     """Write one non-empty DataFrame to the cache; a no-op when not cacheable.
 
@@ -551,7 +865,7 @@ def loader_cache_put(
         end_date=end_date,
         fields=fields,
     )
-    _write_loader_cache_frame(cache_path, frame)
+    _write_loader_cache_frame(cache_path, frame, source_revision)
 
 
 def cached_loader_fetch(
@@ -563,6 +877,7 @@ def cached_loader_fetch(
     end_date: str,
     fields: list[str] | tuple[str, ...] | None,
     fetch: Callable[[], pd.DataFrame | None],
+    source_revision: str | None = None,
 ) -> pd.DataFrame | None:
     """Fetch one DataFrame through the opt-in local cache.
 
@@ -578,6 +893,7 @@ def cached_loader_fetch(
         start_date=start_date,
         end_date=end_date,
         fields=fields,
+        source_revision=source_revision,
     )
     if cached is not None:
         return cached
@@ -590,6 +906,7 @@ def cached_loader_fetch(
         start_date=start_date,
         end_date=end_date,
         fields=fields,
+        source_revision=source_revision,
         frame=frame,
     )
     return frame
@@ -604,19 +921,24 @@ def _loader_cache_payload(
     end_date: str,
     fields: list[str] | tuple[str, ...] | None,
 ) -> dict[str, object]:
-    return {
+    payload: dict[str, object] = {
         "version": _LOADER_CACHE_VERSION,
         "source": str(source),
         "symbol": str(symbol),
         "timeframe": str(timeframe),
-        "start_date": _normalize_cache_date(start_date),
-        "end_date": _normalize_cache_date(end_date),
+        "start_date": _normalize_cache_boundary(start_date),
+        "end_date": _normalize_cache_boundary(end_date),
         "fields": [str(field) for field in (fields or ())],
     }
+    if _ALLOW_NEGATIVE_OHLC.get():
+        payload["allow_nonpositive_prices"] = True
+    return payload
 
 
-def _normalize_cache_date(value: str) -> str:
-    return pd.Timestamp(value).strftime("%Y-%m-%d")
+def _normalize_cache_boundary(value: str) -> str:
+    """Keep offsets and subsecond cutoffs distinct, including explicit midnight."""
+    stamp = pd.Timestamp(value)
+    return stamp.date().isoformat() if _is_date_only(str(value)) else stamp.isoformat()
 
 
 def _sanitize_cache_segment(value: str) -> str:
@@ -628,15 +950,48 @@ def _loader_cache_metadata_path(cache_path: Path) -> Path:
     return cache_path.with_suffix(cache_path.suffix + ".json")
 
 
-def _read_loader_cache_frame(cache_path: Path) -> pd.DataFrame | None:
+def _cache_file_identity(path: Path) -> list[int]:
+    stat = path.stat()
+    return [stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns]
+
+
+def _read_loader_cache_frame(
+    cache_path: Path, source_revision: str | None = None
+) -> pd.DataFrame | None:
     if not cache_path.is_file():
         return None
 
     metadata_path = _loader_cache_metadata_path(cache_path)
     try:
         metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+        # Every cache frame, including one with an unnamed RangeIndex, writes
+        # explicit index metadata. Accepting {} or [] here silently turns a
+        # dated series into row numbers and drops its adjustment/currency.
+        if not isinstance(metadata, dict) or metadata.get("version") != _LOADER_CACHE_VERSION:
+            raise ValueError("missing or incompatible cache metadata version")
+        if source_revision is not None and metadata.get("source_revision") != source_revision:
+            return None
+        if source_revision is not None and metadata.get("cache_file_identity") != _cache_file_identity(cache_path):
+            return None
+        index_columns = metadata.get("index_columns")
+        index_names = metadata.get("index_names")
+        frame_attrs = metadata.get("frame_attrs")
+        if (
+            not isinstance(index_columns, list) or not index_columns
+            or not all(isinstance(column, str) for column in index_columns)
+            or len(set(index_columns)) != len(index_columns)
+            or not isinstance(index_names, list) or len(index_names) != len(index_columns)
+            or not isinstance(frame_attrs, dict)
+            or any(
+                name in frame_attrs and not isinstance(frame_attrs[name], str)
+                for name in _LOADER_FRAME_METADATA_ATTRS
+            )
+        ):
+            raise ValueError("invalid cache index or frame metadata")
     except Exception as exc:  # noqa: BLE001 - local cache miss is non-fatal
-        logger.warning("loader cache metadata read failed for %s: %s", cache_path.name, exc)
+        logger.warning(
+            "loader cache metadata read failed for %s: %s", cache_path.name, exc
+        )
         return None
 
     con = None
@@ -654,22 +1009,41 @@ def _read_loader_cache_frame(cache_path: Path) -> pd.DataFrame | None:
         if con is not None:
             con.close()
 
-    index_columns = metadata.get("index_columns") or []
-    if index_columns:
-        missing = [column for column in index_columns if column not in frame.columns]
-        if missing:
-            logger.warning("loader cache %s missing index column(s): %s", cache_path.name, missing)
+    try:
+        if source_revision is not None and metadata.get("cache_file_identity") != _cache_file_identity(cache_path):
             return None
-        frame = frame.set_index(index_columns)
-        frame.index.names = metadata.get("index_names") or index_columns
-        frame = _restore_cache_index_dtypes(frame, metadata.get("index_dtypes"))
-    frame.columns.name = metadata.get("columns_name")
-    frame_attrs = metadata.get("frame_attrs")
-    if isinstance(frame_attrs, dict):
-        for name in _LOADER_FRAME_METADATA_ATTRS:
-            value = frame_attrs.get(name)
-            if isinstance(value, str):
-                frame.attrs[name] = value
+        index_columns = metadata.get("index_columns") or []
+        if index_columns:
+            missing = [
+                column for column in index_columns if column not in frame.columns
+            ]
+            if missing:
+                logger.warning(
+                    "loader cache %s missing index column(s): %s",
+                    cache_path.name,
+                    missing,
+                )
+                return None
+            frame = frame.set_index(index_columns)
+            frame.index.names = metadata.get("index_names") or index_columns
+            frame = _restore_cache_index_dtypes(frame, metadata.get("index_dtypes"))
+        frame.columns.name = metadata.get("columns_name")
+        frame_attrs = metadata.get("frame_attrs")
+        if isinstance(frame_attrs, dict):
+            for name in _LOADER_FRAME_METADATA_ATTRS:
+                value = frame_attrs.get(name)
+                if isinstance(value, str):
+                    frame.attrs[name] = value
+        if isinstance(frame.index, pd.DatetimeIndex) and frame.index.tz is not None:
+            # Parquet keeps the instant; the exchange zone the labels are read
+            # in is the frame's declared clock, not duckdb's session zone.
+            frame.index = frame.index.tz_convert(frame.attrs.get("timezone") or "UTC")
+    except Exception as exc:  # noqa: BLE001 - corrupt metadata is a cache miss
+        logger.warning(
+            "loader cache metadata restore failed for %s: %s", cache_path.name, exc
+        )
+        return None
+
     return frame
 
 
@@ -695,7 +1069,9 @@ def _restore_cache_index_dtypes(frame: pd.DataFrame, index_dtypes: object) -> pd
     return frame
 
 
-def _write_loader_cache_frame(cache_path: Path, frame: pd.DataFrame) -> None:
+def _write_loader_cache_frame(
+    cache_path: Path, frame: pd.DataFrame, source_revision: str | None = None
+) -> None:
     metadata_path = _loader_cache_metadata_path(cache_path)
     # pid + uuid so two concurrent writers of the same key never share a tmp
     # path; os.replace then swaps each file in atomically.
@@ -706,16 +1082,22 @@ def _write_loader_cache_frame(cache_path: Path, frame: pd.DataFrame) -> None:
     try:
         cache_path.parent.mkdir(parents=True, exist_ok=True)
         cache_frame, metadata = _frame_for_loader_cache(frame)
+        if source_revision is not None:
+            metadata["source_revision"] = source_revision
 
         import duckdb
 
         con = duckdb.connect(database=":memory:")
         try:
             con.register("cache_frame", cache_frame)
-            con.execute(f"COPY cache_frame TO {_duckdb_sql_string(tmp_path)} (FORMAT PARQUET)")
+            con.execute(
+                f"COPY cache_frame TO {_duckdb_sql_string(tmp_path)} (FORMAT PARQUET)"
+            )
         finally:
             con.close()
 
+        if source_revision is not None:
+            metadata["cache_file_identity"] = _cache_file_identity(tmp_path)
         tmp_metadata_path.write_text(
             json.dumps(metadata, sort_keys=True, separators=(",", ":")),
             encoding="utf-8",
@@ -819,3 +1201,45 @@ class DataLoaderProtocol(Protocol):
             Mapping ``{symbol: DataFrame(trade_date, open, high, low, close, volume)}``.
         """
         ...
+
+
+RAW_CACHE_FIELDS = ("raw",)
+
+
+def wants_raw(adjustment: str | None) -> bool:
+    """Read a loader's ``adjustment`` argument.
+
+    A loader that declares ``raw_markets`` accepts ``fetch(...,
+    adjustment="raw")``; ``None`` keeps its default caliber.
+
+    Args:
+        adjustment: ``None`` or ``"raw"``.
+
+    Returns:
+        True when unadjusted bars were requested.
+
+    Raises:
+        ValueError: Any other value, so an unimplemented caliber is never
+            silently served as the default one.
+    """
+    if adjustment is None:
+        return False
+    if adjustment == "raw":
+        return True
+    raise ValueError(f"unsupported adjustment request: {adjustment!r}")
+
+
+def stamp_raw(frame: pd.DataFrame | None) -> pd.DataFrame | None:
+    """Return a copy of an unadjusted frame that states its caliber.
+
+    Args:
+        frame: Bars the loader fetched with its unadjusted request parameter.
+
+    Returns:
+        A copy with ``attrs["adjustment"] = "raw"``, or ``None`` for no bars.
+    """
+    if frame is None or frame.empty:
+        return None
+    out = frame.copy()
+    out.attrs = {**frame.attrs, "adjustment": "raw"}
+    return out

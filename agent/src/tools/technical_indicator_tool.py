@@ -1,7 +1,7 @@
 """Read-only technical indicator tool.
 
-Computes RSI, MACD, Bollinger Bands, SMA, EMA, and volume statistics for a given symbol using the
-existing market-data pipeline. All computation is pure Python (numpy/pandas);
+Computes RSI, MACD, Bollinger Bands, SMA, EMA, and volume statistics for a given
+symbol using the existing market-data pipeline. All computation is pure Python (numpy/pandas);
 no new dependencies.
 """
 
@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 from datetime import date, datetime, timedelta
 from typing import Any
 
@@ -17,12 +18,12 @@ import pandas as pd
 
 from src.agent.tools import BaseTool
 from src.market_data import fetch_market_data
-from src.tools.market_data_tool import _canonicalize_interval
+from src.quantlib.indicators import RSI_PERIOD as _RSI_PERIOD, compute_bollinger, compute_rsi as _compute_wilder_rsi
+from src.tools.market_data_tool import _canonicalize_interval, _matches_daily_window, _WINDOW_ERROR
 
 logger = logging.getLogger(__name__)
 
 # ── Indicator defaults ────────────────────────────────────────────────────────
-_RSI_PERIOD = 14
 _MACD_FAST = 12
 _MACD_SLOW = 26
 _MACD_SIGNAL = 9
@@ -32,6 +33,9 @@ _SMA_PERIODS = (20, 50, 200)
 _EMA_PERIOD = 20
 _DEFAULT_LOOKBACK = 200
 _MAX_LOOKBACK = 500
+#: Calendar days fetched per requested bar. Two covers weekends and holidays
+#: for daily bars; a weekly or monthly bar needs its whole period, or 200
+#: weekly bars would be asked for over 400 days and come back as 57 (#1479).
 _CALENDAR_DAYS_PER_BAR = {"1W": 7, "1M": 31}
 
 
@@ -86,10 +90,12 @@ def _extract_series(
         dates = pd.to_datetime(frame[date_key], errors="coerce")
     elif isinstance(frame.index, pd.DatetimeIndex):
         dates = pd.Series(frame.index, index=frame.index)
-    elif not isinstance(frame.index, pd.RangeIndex) and not pd.api.types.is_integer_dtype(
-        frame.index.dtype
-    ):
-        dates = pd.Series(pd.to_datetime(frame.index, errors="coerce"), index=frame.index)
+    elif not isinstance(
+        frame.index, pd.RangeIndex
+    ) and not pd.api.types.is_integer_dtype(frame.index.dtype):
+        dates = pd.Series(
+            pd.to_datetime(frame.index, errors="coerce"), index=frame.index
+        )
     else:
         kept = values if keep_missing else values.dropna()
         return kept.reset_index(drop=True).astype(float)
@@ -103,22 +109,29 @@ def _extract_series(
     return normalized.sort_index(kind="stable")
 
 
-def _extract_close_series(payload: Any) -> pd.Series | None:
+def _extract_close_series(
+    payload: Any, *, keep_missing: bool = False
+) -> pd.Series | None:
     """Extract the close-price series from a loader payload."""
-    return _extract_series(payload, _CLOSE_KEYS)
+    return _extract_series(payload, _CLOSE_KEYS, keep_missing=keep_missing)
 
 
 def _extract_volume_series(payload: Any) -> pd.Series | None:
-    """Extract volume, preserving dated bars where volume is unavailable."""
+    """Extract the volume series, keeping a dated bar with no volume as NaN."""
     return _extract_series(payload, _VOLUME_KEYS, keep_missing=True)
 
 
 def _compute_volume_stats(
     volume: pd.Series, period: int = 20
 ) -> dict[str, float | None]:
-    """Return latest volume, trailing mean, and latest/mean ratio."""
+    """Return latest volume, its trailing mean, and latest/mean ratio.
+
+    The trailing mean is reported only when the latest period bars all carry
+    finite volume values, so a missing bar cannot silently change the window.
+    """
     if volume.empty:
         return {"latest": None, "sma_20": None, "ratio_20": None}
+
     latest_raw = volume.iloc[-1]
     latest = float(latest_raw) if pd.notna(latest_raw) else None
     window = volume.iloc[-period:]
@@ -128,15 +141,16 @@ def _compute_volume_stats(
         sma = float(window.mean())
         if latest is not None and sma != 0:
             ratio = float(latest / sma)
+
     return {"latest": latest, "sma_20": sma, "ratio_20": ratio}
 
 
 def _dataset_fingerprint(
     close: pd.Series, volume: pd.Series | None, interval: str
 ) -> str:
-    """SHA-256 of the exact date, close and volume bars used by indicators."""
+    """SHA-256 of the exact bars (date, close, volume) the indicators use."""
     volumes = volume.tolist() if volume is not None else []
-    volumes += [None] * max(0, len(close) - len(volumes))
+    volumes += [None] * (len(close) - len(volumes))
     bars = [
         [str(label), float(price), None if pd.isna(vol) else float(vol)]
         for label, price, vol in zip(close.index, close, volumes)
@@ -162,23 +176,54 @@ def _compute_ema(close: pd.Series, period: int) -> float | None:
 def _compute_rsi(close: pd.Series, period: int = _RSI_PERIOD) -> float | None:
     """Relative Strength Index (Wilder smoothing) over *period* bars.
 
-    Matches the Wilder-EWM convention already used for RSI elsewhere in this
-    codebase (``shadow_account/extractor.py``, ``shadow_account/scanner.py``,
-    ``skills/technical-basic/example_signal_engine.py``): a plain rolling mean
-    of gains/losses is a materially different, non-Wilder technique and used
-    to diverge from those siblings by several RSI points on ordinary data.
+    Delegates to :func:`src.quantlib.indicators.compute_rsi` so tool and
+    strategy callers share the exact SMA-seeded Wilder average and recursive
+    smoothing:
+
+    - **Insufficient warmup**: fewer than ``period + 1`` bars (or fewer than
+      ``period`` valid price deltas) returns ``None``.
+    - **Missing prices**: ``NaN`` prices yield ``NaN`` deltas and leave the
+      corresponding bar as ``None`` without corrupting recursive state; if the
+      latest delta is ``NaN`` (trailing or immediately prior missing bar),
+      returns ``None``.
+    - **Zero losses**: positive average gain with zero average loss evaluates
+      to ``100.0``.
+    - **Flat prices**: zero gain and zero loss after warmup returns ``100.0``
+      for tool output continuity (no downward pressure).
     """
-    if len(close) < period + 1:
+    if close.empty:
         return None
-    delta = close.diff()
-    gain = delta.clip(lower=0)
-    loss = (-delta).clip(lower=0)
-    avg_gain = gain.ewm(alpha=1 / period, min_periods=period).mean().iloc[-1]
-    avg_loss = loss.ewm(alpha=1 / period, min_periods=period).mean().iloc[-1]
-    if avg_loss == 0:
-        return 100.0
-    rs = avg_gain / avg_loss
-    return float(100.0 - (100.0 / (1.0 + rs)))
+    rsi = _compute_wilder_rsi(close, period=period, flat_value=100.0).iloc[-1]
+    if pd.isna(rsi):
+        return None
+    return float(rsi)
+
+
+def _round_keeping_precision(value: float, min_decimals: int, reference: float | None = None) -> float:
+    """Round to ``min_decimals`` places, widening for tiny magnitudes.
+
+    A fixed 2- or 4-decimal round collapses the output of a sub-penny asset
+    (e.g. a 1.2e-5 crypto price) to 0.0. Keep at least four significant digits
+    of each nonzero value, using ``reference`` only if it requires more
+    precision; ordinary prices keep ``min_decimals``. Python's decimal-place
+    count can exceed 15 for tiny floats without claiming more significant
+    digits than the input carries.
+
+    Args:
+        value: Indicator value to round.
+        min_decimals: Minimum number of decimal places.
+        reference: Optional scale of the related indicator.
+
+    Returns:
+        Rounded value with at least four significant digits when nonzero.
+    """
+    if not math.isfinite(value) or value == 0:
+        return round(value, min_decimals)
+    ref = abs(value)
+    if reference is not None and math.isfinite(reference) and reference != 0:
+        ref = min(ref, abs(reference))
+    decimals = max(min_decimals, 3 - math.floor(math.log10(ref)))
+    return round(value, decimals)
 
 
 def _compute_macd(
@@ -195,10 +240,12 @@ def _compute_macd(
     macd_line = ema_fast - ema_slow
     signal_line = macd_line.ewm(span=signal, adjust=False).mean()
     histogram = macd_line - signal_line
+    macd_last = float(macd_line.iloc[-1])
+    signal_last = float(signal_line.iloc[-1])
     return {
-        "macd_line": round(float(macd_line.iloc[-1]), 4),
-        "signal_line": round(float(signal_line.iloc[-1]), 4),
-        "histogram": round(float(histogram.iloc[-1]), 4),
+        "macd_line": _round_keeping_precision(macd_last, 4, reference=macd_last),
+        "signal_line": _round_keeping_precision(signal_last, 4, reference=macd_last),
+        "histogram": _round_keeping_precision(float(histogram.iloc[-1]), 4, reference=macd_last),
     }
 
 
@@ -207,15 +254,17 @@ def _compute_bollinger(
     period: int = _BB_PERIOD,
     num_std: float = _BB_STD,
 ) -> dict[str, float | None] | None:
-    """Bollinger Bands: upper, middle (SMA), lower."""
+    """Bollinger Bands: upper, middle (SMA), lower using population std (ddof=0)."""
     if len(close) < period:
         return None
-    sma = close.rolling(window=period).mean()
-    std = close.rolling(window=period).std()
+    bands = compute_bollinger(close, period, num_std).iloc[-1]
+    middle, upper, lower = (float(bands[key]) for key in ("bb_mid", "bb_upper", "bb_lower"))
+    if not all(map(math.isfinite, (middle, upper, lower))):
+        return None
     return {
-        "upper": round(float(sma.iloc[-1] + num_std * std.iloc[-1]), 2),
-        "middle": round(float(sma.iloc[-1]), 2),
-        "lower": round(float(sma.iloc[-1] - num_std * std.iloc[-1]), 2),
+        "upper": _round_keeping_precision(upper, 2, reference=middle),
+        "middle": _round_keeping_precision(middle, 2, reference=middle),
+        "lower": _round_keeping_precision(lower, 2, reference=middle),
     }
 
 
@@ -228,17 +277,23 @@ class TechnicalIndicatorTool(BaseTool):
     already do.
     """
 
-    name = "technical_indicators"
+    research_window = None
     market_identity_argument = "symbol"
-    cache_ttl = 300.0  # read-only fetch; identical args are stable within a run
+    cache_ttl = 300.0
+    save_research_inputs = None
+    name = "technical_indicators"
     description = (
         "Compute common technical indicators (RSI, MACD, Bollinger Bands, "
         "SMA, EMA) plus latest/20-bar volume statistics for a trading symbol "
-        "(volume.unit is the serving source's declared unit, or null when "
-        "undeclared). Returns read_identity with the acquisition boundary, "
-        "serving provenance, and a fingerprint of the exact bars used. Uses "
-        "the project's data loaders to fetch price history, then computes "
+        "(volume.unit is the serving source's declared unit -- lots or shares -- "
+        "or null when undeclared). Returns read_identity with the acquisition "
+        "boundary, serving provenance and a fingerprint of the exact bars used. "
+        "Uses the project's data loaders to fetch price history, then computes "
         "indicators locally."
+    )
+    catalog_summary = (
+        "Compute RSI, MACD, Bollinger Bands, SMA, EMA and volume statistics for a symbol from "
+        "loaded price history."
     )
     parameters = {
         "type": "object",
@@ -285,7 +340,8 @@ class TechnicalIndicatorTool(BaseTool):
 
         if not symbol:
             return json.dumps({"ok": False, "error": "symbol is required"})
-
+        # The documented 1d / 1wk / 1mo spellings used to reach the loaders
+        # verbatim, and most of them know neither weekly spelling.
         interval = _canonicalize_interval(requested_interval)
         if interval is None:
             return json.dumps(
@@ -309,15 +365,24 @@ class TechnicalIndicatorTool(BaseTool):
             except ValueError:
                 reference_date = None
             if reference_date is None or reference_date.isoformat() != end_date_raw:
-                return json.dumps({"ok": False, "error": "end_date must use YYYY-MM-DD"})
+                return json.dumps(
+                    {"ok": False, "error": "end_date must use YYYY-MM-DD"}
+                )
         else:
             reference_date = datetime.now().date()
         end_date = reference_date.isoformat()
         days = lookback * _CALENDAR_DAYS_PER_BAR.get(interval, 2)
         start_date = (reference_date - timedelta(days=days)).isoformat()
 
+        source = {}
+        if self.research_window:
+            symbol, start, end, price_source = self.research_window
+            start_date, end_date = start.isoformat(), end.isoformat()
+            source["source"] = price_source
+
         try:
             data = fetch_market_data(
+                **source,
                 codes=[symbol],
                 start_date=start_date,
                 end_date=end_date,
@@ -325,13 +390,21 @@ class TechnicalIndicatorTool(BaseTool):
                 # Indicators require consecutive bars. ``max_rows=lookback``
                 # would make the shared helper even-stride sample long windows.
                 max_rows=0,
+                # For volume_unit: lots on the A-share sources, shares on the
+                # Yahoo family (#1062) -- 100x apart, and nothing to infer from.
                 include_provenance=True,
             )
         except Exception as exc:
             logger.debug("fetch_market_data failed for %s: %s", symbol, exc)
             return json.dumps({"ok": False, "error": f"Failed to fetch data: {exc}"})
 
+        if self.research_window and not _matches_daily_window(data, self.research_window):
+            return json.dumps({"ok": False, "error": _WINDOW_ERROR})
         df = data.get(symbol)
+        if self.research_window:
+            # A mix of session dates and midnight ISO strings otherwise
+            # causes pandas to silently drop one of the two formats.
+            df = [dict(row, trade_date=row["trade_date"][:10]) for row in df]
         if df is None:
             return json.dumps({"ok": False, "error": f"No data returned for {symbol}"})
         if isinstance(df, pd.DataFrame) and df.empty:
@@ -352,27 +425,37 @@ class TechnicalIndicatorTool(BaseTool):
         if close is None or close.empty:
             return json.dumps({"ok": False, "error": "No close price column in data"})
         close = close.sort_index(kind="stable").tail(lookback)
+        close_with_gaps = _extract_close_series(df, keep_missing=True)
+        close_with_gaps = (
+            close_with_gaps.sort_index(kind="stable").tail(lookback)
+            if close_with_gaps is not None and not close_with_gaps.empty
+            else close
+        )
 
         volume = _extract_volume_series(df)
         if volume is not None:
             volume = volume.sort_index(kind="stable")
-            if isinstance(close.index, pd.DatetimeIndex) and isinstance(volume.index, pd.DatetimeIndex):
+            if isinstance(close.index, pd.DatetimeIndex) and isinstance(
+                volume.index, pd.DatetimeIndex
+            ):
                 volume = volume.reindex(close.index)
             else:
                 volume = volume.tail(len(close)).reset_index(drop=True)
-        provenance = (data.get("_provenance") or {}).get(symbol)
         volume_stats = (
             _compute_volume_stats(volume)
             if volume is not None
             else {"latest": None, "sma_20": None, "ratio_20": None}
         )
-        volume_stats["unit"] = provenance.get("volume_unit") if isinstance(provenance, dict) else None
+        provenance = (data.get("_provenance") or {}).get(symbol)
+        volume_stats["unit"] = (
+            provenance.get("volume_unit") if isinstance(provenance, dict) else None
+        )
 
         # ── Compute indicators ────────────────────────────────────────────
         indicators: dict[str, Any] = {
-            "rsi_14": _compute_rsi(close),
+            "rsi_14": _compute_rsi(close_with_gaps),
             "macd": _compute_macd(close),
-            "bollinger": _compute_bollinger(close),
+            "bollinger": _compute_bollinger(close_with_gaps),
             "volume": volume_stats,
         }
         for period in _SMA_PERIODS:
@@ -386,8 +469,12 @@ class TechnicalIndicatorTool(BaseTool):
             else None
         )
 
+        inputs = {}
+        if self.save_research_inputs:
+            inputs = self.save_research_inputs(data)
         return json.dumps(
             {
+                **inputs,
                 "ok": True,
                 "symbol": symbol,
                 "interval": interval,
@@ -397,7 +484,9 @@ class TechnicalIndicatorTool(BaseTool):
                     "mode": "pinned_boundary" if end_date_raw else "latest_boundary",
                     "requested_end_date": end_date,
                     "bar_count": len(close),
-                    "dataset_fingerprint": _dataset_fingerprint(close, volume, interval),
+                    "dataset_fingerprint": _dataset_fingerprint(
+                        close, volume, interval
+                    ),
                     "provenance": provenance if isinstance(provenance, dict) else None,
                 },
                 "indicators": indicators,

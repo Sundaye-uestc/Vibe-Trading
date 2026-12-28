@@ -529,3 +529,88 @@ def test_yfinance_loader_serves_second_fetch_from_cache(tmp_path, monkeypatch, f
     assert calls["n"] == 1  # second fetch is served from cache, no re-download
     assert "AAPL.US" in first and "AAPL.US" in second
     pd.testing.assert_frame_equal(first["AAPL.US"], second["AAPL.US"])
+
+
+def test_loader_cache_round_trip_keeps_adjustment_override(tmp_path, monkeypatch, loader_cache_root):
+    """A frame-level ``adjustment`` override must survive the cache.
+
+    FMP/Tiingo stamp ``adjustment="raw"`` when a response carries no usable
+    adjusted column; if the cache dropped that attr, a warm hit would come
+    back unmarked and the provenance table would stamp the static
+    ``split_dividend`` caliber onto prices that are actually raw.
+    """
+    pytest.importorskip("duckdb")
+    monkeypatch.setenv(LOADER_CACHE_ENV, "1")
+    frame = _cache_frame()
+    frame.attrs.update(adjustment="raw")
+    kwargs = {
+        "source": "fmp",
+        "symbol": "AAPL.US",
+        "timeframe": "1D",
+        "start_date": "2025-01-01",
+        "end_date": "2025-01-03",
+        "fields": None,
+    }
+
+    loader_cache_put(**kwargs, frame=frame)
+    restored = loader_cache_get(**kwargs)
+
+    assert restored is not None
+    assert restored.attrs == frame.attrs
+    assert restored.attrs["adjustment"] == "raw"
+
+
+def test_yfinance_loader_caches_each_price_policy(monkeypatch, fake_duckdb, loader_cache_root):
+    monkeypatch.setenv(LOADER_CACHE_ENV, "1")
+    import backtest.loaders.yfinance_loader as yfl
+    from backtest.loaders.base import ohlc_price_policy
+
+    downloads = []
+
+    def fake_download(tickers, start_date, end_date, interval):
+        downloads.append(tickers)
+        return pd.DataFrame(
+            {
+                "Open": [1.0, -2.0],
+                "High": [1.5, -1.5],
+                "Low": [0.5, -2.5],
+                "Close": [1.2, -2.2],
+                "Volume": [100, 200],
+            },
+            index=pd.DatetimeIndex(["2025-01-02", "2025-01-03"], name="Date"),
+        )
+
+    monkeypatch.setattr(yfl, "_download_history", fake_download)
+    loader = yfl.DataLoader()
+
+    def fetch():
+        return loader.fetch(["AAPL.US"], "2025-01-01", "2025-01-03")["AAPL.US"]
+
+    strict = fetch()
+    with ohlc_price_policy(True):
+        signed = fetch()
+        pd.testing.assert_frame_equal(fetch(), signed)
+    pd.testing.assert_frame_equal(fetch(), strict)
+
+    assert strict["close"].tolist() == [1.2]
+    assert signed["close"].tolist() == [1.2, -2.2]
+    assert len(downloads) == 2
+
+
+@pytest.mark.parametrize("raw", [None, "", "   "])
+def test_positive_env_numbers_preserve_defaults_for_unset_values(monkeypatch, raw):
+    if raw is None:
+        monkeypatch.delenv("VT_TEST_NUMBER", raising=False)
+    else:
+        monkeypatch.setenv("VT_TEST_NUMBER", raw)
+    assert base.positive_env_int("VT_TEST_NUMBER", 8) == 8
+    assert base.positive_env_float("VT_TEST_NUMBER", 0.0) == 0.0
+
+
+def test_positive_env_numbers_preserve_exact_integers_and_fractional_budgets(monkeypatch):
+    count = 10 ** 400
+    monkeypatch.setenv("VT_TEST_NUMBER", str(count))
+    assert base.positive_env_int("VT_TEST_NUMBER", 8) == count
+    monkeypatch.setenv("VT_TEST_NUMBER", " 0.25 ")
+    assert base.positive_env_float("VT_TEST_NUMBER", 90.0) == 0.25
+    assert base.positive_env_int("VT_TEST_NUMBER", 8) == 8

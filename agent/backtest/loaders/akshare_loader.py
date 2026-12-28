@@ -12,9 +12,12 @@ from typing import Dict, List, Optional
 
 import pandas as pd
 
+from backtest.loaders.akshare_compat import history_endpoint
+from backtest.loaders.additive_conversion import _fetch_equity_bars
+from backtest.loaders.base import wants_raw
 from backtest.engines._market_hooks import _detect_market, _is_china_futures
 from backtest.loaders._symbol_utils import _is_etf_listed
-from backtest.loaders.base import cached_loader_fetch, validate_date_range
+from backtest.loaders.base import acquisition_error_kind, cached_loader_fetch, validate_date_range
 from backtest.loaders.registry import register
 
 logger = logging.getLogger(__name__)
@@ -109,6 +112,8 @@ class DataLoader:
     def __init__(self) -> None:
         pass
 
+    raw_markets = frozenset({"a_share"})
+
     def fetch(
         self,
         codes: List[str],
@@ -117,6 +122,7 @@ class DataLoader:
         *,
         interval: str = "1D",
         fields: Optional[List[str]] = None,
+        adjustment: Optional[str] = None,
     ) -> Dict[str, pd.DataFrame]:
         """Fetch OHLCV data via AKShare.
 
@@ -126,29 +132,31 @@ class DataLoader:
             end_date: YYYY-MM-DD.
             interval: Bar size (only 1D supported currently).
             fields: Ignored.
+            adjustment: ``"raw"`` requests adjust="" for A-share stocks
+                (stamped ``raw``) and refuses every other symbol, ETFs
+                included, whose Sina caliber is unmeasured; ``None`` keeps
+                the default series and its #1541 conversion.
 
         Returns:
             Mapping symbol -> OHLCV DataFrame.
+
+        Raises:
+            ValueError: Malformed dates or an unsupported ``adjustment``.
         """
         validate_date_range(start_date, end_date)
+        raw = wants_raw(adjustment)
 
-        result: Dict[str, pd.DataFrame] = {}
-        for code in codes:
-            try:
-                df = cached_loader_fetch(
-                    source=self.name,
-                    symbol=code,
-                    timeframe=interval,
-                    start_date=start_date,
-                    end_date=end_date,
-                    fields=None,
-                    fetch=lambda code=code: self._fetch_one(code, start_date, end_date, interval),
-                )
-                if df is not None and not df.empty:
-                    result[code] = df
-            except Exception as exc:
-                logger.warning("akshare failed for %s: %s", code, exc)
-        return result
+        self.fetch_errors = {}
+        if interval not in _INTERVAL_MAP_DAILY and str(interval).strip().lower() not in _DAILY_ONLY_ALIASES:
+            self.fetch_errors = dict.fromkeys(codes, "unsupported_interval")
+            return {}
+        return _fetch_equity_bars(
+            codes, start_date, end_date, interval, source=self.name, errors=self.fetch_errors,
+            raw=raw, is_a_share=_is_a_share, cache=cached_loader_fetch,
+            adjusted_fetch=lambda code: self._fetch_one(code, start_date, end_date, interval),
+            raw_fetch=lambda code: self._fetch_a_share_raw(code, start_date, end_date, interval),
+            raw_etfs=False,
+        )
 
     def _fetch_one(
         self, code: str, start_date: str, end_date: str, interval: str,
@@ -186,10 +194,39 @@ class DataLoader:
         # Default: try A-share
         return self._fetch_a_share(ak, code, start_date, end_date, interval)
 
+    def _fetch_a_share_raw(
+        self,
+        code: str,
+        start_date: str,
+        end_date: str,
+        interval: str,
+    ) -> Optional[pd.DataFrame]:
+        """Fetch the raw (unadjusted) companion of ``_fetch_a_share`` (#1541)."""
+        import akshare as ak
+
+        symbol = code.split(".")[0]
+        period = _INTERVAL_MAP_DAILY.get(interval)
+        if period is None:
+            raise ValueError(
+                f"Unsupported interval {interval!r}; akshare a-share supports "
+                f"{sorted(_INTERVAL_MAP_DAILY)}"
+            )
+        history = history_endpoint(ak, "stock_zh_a_hist_em")
+        df = history(
+            symbol=symbol,
+            period=period,
+            start_date=start_date.replace("-", ""),
+            end_date=end_date.replace("-", ""),
+            adjust="",
+        )
+        if df is None or df.empty:
+            return None
+        return self._normalize(df, date_col="日期")
+
     def _fetch_a_share(
         self, ak, code: str, start_date: str, end_date: str, interval: str,
     ) -> Optional[pd.DataFrame]:
-        """Fetch A-share via stock_zh_a_hist."""
+        """Fetch A-share history across the AKShare 1.20.46 endpoint rename."""
         symbol = code.split(".")[0]
         period = _INTERVAL_MAP_DAILY.get(interval)
         if period is None:
@@ -199,7 +236,8 @@ class DataLoader:
             )
         sd = start_date.replace("-", "")
         ed = end_date.replace("-", "")
-        df = ak.stock_zh_a_hist(
+        history = history_endpoint(ak, "stock_zh_a_hist_em")
+        df = history(
             symbol=symbol,
             period=period,
             start_date=sd,
@@ -215,6 +253,7 @@ class DataLoader:
         symbol = code.replace(".US", "")
         # akshare uses the format like "105.AAPL" for NASDAQ
         # Try common prefixes
+        last_error = None
         for prefix in ["105.", "106.", ""]:
             try:
                 df = ak.stock_us_hist(
@@ -226,8 +265,11 @@ class DataLoader:
                 )
                 if df is not None and not df.empty:
                     return self._normalize(df, date_col="日期")
-            except Exception:
+            except Exception as exc:
+                last_error = exc
                 continue
+        if last_error is not None:
+            raise last_error
         return None
 
     def _fetch_etf(self, ak, code: str, start_date: str, end_date: str) -> Optional[pd.DataFrame]:
@@ -334,7 +376,9 @@ class DataLoader:
             # akshare raises rather than returning empty for a code Sina does
             # not list (a ZCE three-digit delivery month such as ``MA605``, or
             # a stray exchange suffix), so this is the not-found path too.
-            logger.warning("akshare futures fetch failed for %s: %s", code, exc)
+            if acquisition_error_kind(exc) == "network_failure":
+                raise
+            logger.warning("akshare futures fetch failed for %s: %s", code, acquisition_error_kind(exc))
             return None
 
         if raw is None or raw.empty:

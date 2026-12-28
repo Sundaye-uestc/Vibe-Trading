@@ -30,6 +30,8 @@ from typing import Any, List, Optional
 import pandas as pd
 
 from backtest.loaders.base import (
+    acquisition_error_kind,
+    label_intraday_bars,
     NoAvailableSourceError,
     loader_cache_get,
     loader_cache_put,
@@ -278,6 +280,7 @@ class LongbridgeLoader:
             NoAvailableSourceError: If the SDK connection fails or
                 credentials are missing.
         """
+        self.fetch_errors: dict[str, str] = {}
         del fields
         if not codes:
             return {}
@@ -392,7 +395,18 @@ class LongbridgeLoader:
                     )
                     continue
 
-                normalized = _normalize_frame(all_bars)
+                try:
+                    normalized = label_intraday_bars(
+                        _normalize_frame(all_bars),
+                        source=self.name, code=code, interval=interval,
+                        start_date=start_date, end_date=end_date,
+                    )
+                except Exception as exc:  # One bad timestamp must not discard other symbols.
+                    self.fetch_errors[code] = acquisition_error_kind(exc)
+                    logger.warning("Longbridge bar normalization failed for %s: %s", code, self.fetch_errors[code])
+                    continue
+                if normalized.empty:
+                    continue
                 loader_cache_put(
                     source=self.name,
                     symbol=code,

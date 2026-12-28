@@ -29,6 +29,17 @@ from typing import Dict, List, Optional
 import pandas as pd
 import requests
 
+from backtest.loaders.base import (
+    cached_loader_fetch,
+    label_intraday_bars,
+    check_budget,
+    positive_env_float,
+    positive_env_int,
+    retry_with_budget,
+    validate_date_range,
+)
+from backtest.loaders.registry import register
+
 logger = logging.getLogger(__name__)
 
 # Project / connector period tokens -> OKX candle ``bar`` strings.
@@ -45,16 +56,6 @@ _INTERVAL_MAP = {
     "1d": "1D",
     "1D": "1D",
 }
-
-from backtest.loaders.base import (
-    cached_loader_fetch,
-    check_budget,
-    positive_env_float,
-    positive_env_int,
-    retry_with_budget,
-    validate_date_range,
-)
-from backtest.loaders.registry import register
 
 BASE_URL = "https://www.okx.com/api/v5"
 CANDLES_PATH = f"{BASE_URL}/market/candles"
@@ -200,6 +201,11 @@ class DataLoader:
                         max_pages,
                         prefer_history=use_history,
                     ),
+                )
+                df = label_intraday_bars(
+                    df, source=self.name, code=symbol, interval=interval,
+                    start_date=start_date, end_date=end_date,
+                    declared_timezone="UTC",
                 )
                 if df is not None and not df.empty:
                     result[symbol] = df

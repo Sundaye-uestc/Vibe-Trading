@@ -10,6 +10,7 @@ of import order.
 from __future__ import annotations
 
 import logging
+import re
 import threading
 from typing import Any, Type
 
@@ -49,6 +50,7 @@ VALID_SOURCES: set[str] = {
     "baostock",
     "tencent",
     "hithink",
+    "gildata",
     "mootdx",
     "ccxt",
     "futu",
@@ -91,6 +93,7 @@ _LOADER_MODULES = [
     "backtest.loaders.baostock_loader",
     "backtest.loaders.tencent_loader",
     "backtest.loaders.hithink_loader",
+    "backtest.loaders.gildata_loader",
     "backtest.loaders.mootdx_loader",
     "backtest.loaders.ccxt_loader",
     "backtest.loaders.futu",
@@ -165,8 +168,17 @@ def _ensure_registered() -> None:
 # as if it were Toman — a caliber error of about six orders of magnitude, not a
 # missing-data error. An unreachable Iranian endpoint must be visible.
 _NO_NETWORK_FALLBACK_SOURCES: frozenset[str] = frozenset(
-    {"local", "qveris", "tickerall", "fmp", "nobitex", "wallex", "hithink"}
+    {"local", "qveris", "tickerall", "fmp", "nobitex", "wallex", "hithink", "gildata"}
 )  # QVERIS-INTEGRATION
+
+
+def is_no_network_fallback_source(source: str) -> bool:
+    """Whether an explicit request for *source* must never silently degrade.
+
+    The set itself stays module-private; callers outside the registry ask
+    through this predicate instead of importing the underscore name.
+    """
+    return source in _NO_NETWORK_FALLBACK_SOURCES
 
 
 # ---------------------------------------------------------------------------
@@ -241,7 +253,8 @@ PRICE_CALIBER_BY_SOURCE: dict[str, str] = {
     "yahoo": "split_dividend",  # quote series split-adjusted at origin, scaled to adjclose
     "yfinance": "split_dividend",  # auto_adjust=True
     "eastmoney": "split_dividend",  # fqt=1 (forward-adjusted) on every kline call
-    "tencent": "split_dividend",  # fqkline qfq
+    "tencent": "split_dividend_additive",  # fqkline qfq, until a raw companion confirms a conversion
+    "gildata": "split_dividend",
     "hithink": "split_dividend",  # historical-batch adjust=forward
     "akshare": "split_dividend",  # adjust="qfq", including the stock_us_hist path
     "baostock": "split_dividend",  # adjustflag="2"
@@ -260,6 +273,10 @@ PRICE_CALIBER_BY_SOURCE: dict[str, str] = {
 PRICE_CALIBER_BY_SOURCE_MARKET: dict[tuple[str, str], str] = {
     # Tushare publishes no HK adjustment-factor series, so its HK path is raw.
     ("tushare", "hk_equity"): "raw",
+    ("gildata", "hk_equity"): "raw",
+    ("tencent", "hk_equity"): "raw",
+    ("eastmoney", "a_share"): "split_dividend_additive",
+    ("akshare", "a_share"): "split_dividend_additive",
 }
 
 #: Markets with no corporate-action adjustment concept. Their sources stamp
@@ -268,35 +285,51 @@ _NA_CALIBER_MARKETS = frozenset({"crypto", "forex", "futures", "macro"})
 
 #: Calibers that participate in mixed-caliber comparison. "unknown" and "na"
 #: never do: the first is unmeasured, the second has nothing to adjust for.
-_COMPARABLE_CALIBERS = frozenset({"raw", "split", "split_dividend"})
+_COMPARABLE_CALIBERS = frozenset({"raw", "split", "split_dividend", "split_dividend_additive"})
 
 
-def price_caliber(source: str, market: str | None = None) -> str:
+_INDEX_CALIBER_MARKETS = frozenset({"index"})
+
+
+_A_SHARE_INDEX_CODE = re.compile(r"^(?:000\d{3}\.SH|399\d{3}\.SZ|899\d{3}\.BJ)$", re.I)
+
+
+def price_caliber(source: str, market: str | None = None, symbol: str | None = None) -> str:
     """Return the adjustment caliber of ``source``'s served prices.
 
-    One of "raw", "split", "split_dividend", "na" (a market without
-    corporate actions), or "unknown" (an unmeasured source).
+    Args:
+        source: Loader that served the prices.
+        market: Market the symbol belongs to.
+        symbol: The served symbol, needed to tell an A-share index from a stock.
+
+    Returns:
+        One of "raw", "split", "split_dividend", "split_dividend_additive"
+        (dividend adjustment applied to the level rather than by a ratio),
+        "na" (a market without corporate actions), or "unknown" (an
+        unmeasured source).
     """
     if market in _NA_CALIBER_MARKETS:
         return "na"
+    if market in _INDEX_CALIBER_MARKETS or (
+        market == "a_share" and symbol is not None and _A_SHARE_INDEX_CODE.match(symbol)
+    ):
+        return "raw"
     return PRICE_CALIBER_BY_SOURCE_MARKET.get(
         (source, market), PRICE_CALIBER_BY_SOURCE.get(source, "unknown")
     )
 
 
 def frame_caliber(frame: object, source: str, market: str | None = None, symbol: str | None = None) -> str:
-    """Prefer a loader's explicit frame caliber, otherwise use its source.
-
-    ``symbol`` is accepted for callers that carry instrument identity. This
-    fork keeps the existing source/market table as its fallback; an unknown
-    source is never inferred to serve raw execution prices.
+    """Caliber of one served frame, honoring what the loader actually served.
+    A loader that converted its series (e.g. the additive-to-multiplicative
+    path from #1541) reports the caliber on the frame itself; the static
+    (source, market) table is the fallback for unconverted data.
     """
-    del symbol
     attrs = getattr(frame, "attrs", None)
     adjustment = attrs.get("adjustment") if isinstance(attrs, dict) else None
     if isinstance(adjustment, str) and adjustment:
         return adjustment
-    return price_caliber(source, market)
+    return price_caliber(source, market, symbol)
 
 
 def mixed_caliber_warning(stamps: dict[str, tuple[str, str]]) -> str | None:
@@ -533,6 +566,7 @@ def get_loader_cls_with_fallback(source: str, *, exact_only: bool = False) -> Ty
                      "list at least one source.",
             "tickerall": "Set TICKERALL_API_KEY and TICKERALL_ACCOUNT_ID.",
             "fmp": "Set FMP_API_KEY.",
+            "gildata": "Enable Gildata market quotes in Settings and configure GILDATA_TOKEN.",
             "hithink": "Set HITHINK_FINANCE_API_KEY in Market data settings.",
             "nobitex": "Nobitex's public endpoint was unreachable. It quotes in "
                        "Toman (IRT) and has no substitute — check network access "
@@ -562,4 +596,38 @@ def get_loader_cls_with_fallback(source: str, *, exact_only: bool = False) -> Ty
 
     raise NoAvailableSourceError(
         f"Data source '{source}' is unavailable and no fallback found."
+    )
+
+
+_ADDITIVE_CALIBERS = frozenset({"split_dividend_additive"})
+
+
+def additive_caliber_warning(stamps: dict[str, tuple[str, str]]) -> str | None:
+    """Build the served-additive-caliber warning for a run, or None.
+
+    ``stamps`` maps each served symbol to the (source, caliber) pair that
+    served it. Unlike :func:`mixed_caliber_warning` this fires on a *single*
+    additive source, because the problem is the series rather than the basket:
+    a run that mixes nothing is still computing returns off levels that have
+    dividends added back as a flat offset. That is the common A-share case,
+    since ``tencent`` heads the chain (#1493).
+    """
+    additive = {
+        symbol: source
+        for symbol, (source, caliber) in stamps.items()
+        if caliber in _ADDITIVE_CALIBERS
+    }
+    if not additive:
+        return None
+    shown = ", ".join(
+        f"{symbol} ({source})" for symbol, source in sorted(additive.items())[:4]
+    )
+    if len(additive) > 4:
+        shown += f", +{len(additive) - 4} more"
+    return (
+        "additive price adjustment in this run: " + shown + ". "
+        "Cash dividends are added back as a flat offset rather than "
+        "reinvested, so period returns and volatilities are not total "
+        "returns and long-horizon backtests are distorted (old prices can "
+        "go negative). Prefer a multiplicative source for return math."
     )

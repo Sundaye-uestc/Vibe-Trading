@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import json
 import logging
+from datetime import date, timedelta
 from typing import Any
 
 from backtest.loaders import hithink_client, sec_frames
@@ -389,16 +390,6 @@ def _to_number(value: Any) -> float | None:
         return None
 
 
-def _pick_sec_unit(units: dict[str, Any]) -> tuple[str, list[Any]]:
-    """Pick the SEC XBRL unit bucket with the most reported rows."""
-    best_key = ""
-    best_rows: list[Any] = []
-    for key, rows in units.items():
-        if isinstance(rows, list) and len(rows) >= len(best_rows):
-            best_key, best_rows = str(key), rows
-    return best_key, best_rows
-
-
 def _sec_instant_matches(row: dict[str, Any], period: str) -> bool:
     """Return whether an instant (balance-sheet) fact belongs in the cadence.
 
@@ -485,7 +476,8 @@ def _synthesize_fiscal_q4(
     derived as ``FY - (Q1 + Q2 + Q3)``, the same way
     :mod:`backtest.loaders.fundamentals_loader` derives it for the PIT panel,
     and marked ``DERIVED`` so a computed figure is never mistaken for a filed
-    one.
+    one. The quarter starts the day after Q3 ends, and ``LAST_FILED`` is the
+    newest filing among the operand values actually used.
 
     Args:
         frames: True-quarter period records; synthesized rows are added here.
@@ -511,14 +503,28 @@ def _synthesize_fiscal_q4(
             continue
         values = {
             concept: annual[concept] - sum(quarter[concept] for quarter in inside)
-            for concept in annual["_units"]
-            if all(concept in quarter for quarter in inside)
+            for concept, unit in annual["_units"].items()
+            if sec_frames.is_currency_unit(unit) and all(
+                concept in quarter and quarter["_units"].get(concept) == unit
+                for quarter in inside
+            )
         }
         if not values:
             continue
-        q4_start = max(quarter["REPORT_DATE"] for quarter in inside)
+        # Q4 starts the day after Q3 ends; starting on Q3's last day would
+        # count that day in both quarters.
+        q3_end = max(quarter["REPORT_DATE"] for quarter in inside)
+        q4_start = (date.fromisoformat(str(q3_end)[:10]) + timedelta(days=1)).isoformat()
         filed = max(
             [annual["FILED"] or ""] + [quarter["FILED"] or "" for quarter in inside]
+        )
+        # The value is computed from each operand's selected (latest) vintage,
+        # so the row is dated by the newest of those, not by their originating
+        # filings.
+        last_filed = max(
+            record["_filed"].get(concept, "")
+            for concept in values
+            for record in [annual, *inside]
         )
         record = {
             "REPORT_DATE": end,
@@ -530,7 +536,7 @@ def _synthesize_fiscal_q4(
             "FORM": annual["FORM"],
             "ACCESSION": annual["ACCESSION"],
             "FILED": filed or None,
-            "LAST_FILED": filed or None,
+            "LAST_FILED": max(filed, last_filed) or None,
             "DERIVED": "FY - (Q1 + Q2 + Q3)",
             "_units": {concept: annual["_units"][concept] for concept in values},
             "_filed": {},
@@ -546,7 +552,9 @@ def _merge_sec_instants(
 
     ``indicators`` mixes balance-sheet concepts (instant) with income-statement
     concepts (duration); without merging, one reporting period would come back
-    as two half-populated rows.
+    as two half-populated rows. A concept that is copied in brings its own
+    filing date into the row's ``LAST_FILED``, so the row never shows a
+    revised balance under an older date.
 
     Args:
         frames: All period records for the requested cadence.
@@ -571,8 +579,13 @@ def _merge_sec_instants(
         if instant is None:
             continue
         for concept, unit_key in instant["_units"].items():
-            record.setdefault(concept, instant[concept])
-            record["_units"].setdefault(concept, unit_key)
+            if concept in record:
+                continue
+            record[concept] = instant[concept]
+            record["_units"][concept] = unit_key
+            filed = instant["_filed"].get(concept, "")
+            if filed > (record["LAST_FILED"] or ""):
+                record["LAST_FILED"] = filed
     covered = {record["REPORT_DATE"] for record in durations}
     return durations + [
         record for end, record in instants.items() if end not in covered
@@ -620,7 +633,7 @@ def _fetch_sec_statement(code: str, *, statement: str, period: str) -> dict[str,
         units = concept.get("units") if isinstance(concept, dict) else None
         if not isinstance(units, dict):
             continue
-        unit_key, rows = _pick_sec_unit(units)
+        unit_key, rows = sec_frames.pick_unit(units)
         for row in rows:
             if not isinstance(row, dict):
                 continue
@@ -682,6 +695,7 @@ def _classify_market(code: str) -> str | None:
 class FinancialStatementsTool(BaseTool):
     """Fetch a stock's three financial statements or key per-period indicators."""
 
+    background_safe = True
     name = "get_financial_statements"
     market_identity_argument = "code"
     cache_ttl = 300.0  # read-only fetch; identical args are stable within a run

@@ -18,6 +18,9 @@ machines. For batch jobs raise the relevant ``*_MIN_INTERVAL`` env var.
 
 from __future__ import annotations
 
+from src.data_gateway.reads import managed_reader
+from backtest.loaders.acquisition import SourceAdmissionTimeout, source_deadline
+
 import logging
 import random
 import threading
@@ -202,6 +205,47 @@ def throttled_get_json(
         params=params,
         headers=headers,
         timeout=timeout,
+    )
+    response.raise_for_status()
+    return response.json()
+
+
+def _acquisition_timeout(timeout: float) -> float:
+    """Keep each HTTP transport inside its already assigned source budget."""
+    until = source_deadline.get()
+    if until is not None:
+        remaining = until - time.monotonic() - 0.05
+        if remaining <= 0:
+            raise SourceAdmissionTimeout("HTTP acquisition expired before dispatch")
+        timeout = min(timeout, remaining)
+    return timeout
+
+
+@managed_reader
+def throttled_post_json(
+    url: str,
+    *,
+    host_key: str,
+    min_interval: float,
+    json_body: Any,
+    params: dict[str, Any] | None = None,
+    headers: dict[str, str] | None = None,
+    timeout: float = 15.0,
+) -> Any:
+    """Throttled POST of a JSON body that decodes the response as JSON.
+
+    POST twin of :func:`throttled_get_json` for JSON-RPC style providers
+    (e.g. MCP-over-HTTP endpoints): same throttle/session bucketing, plus
+    ``raise_for_status()`` and ``.json()``. A non-2xx status or undecodable
+    body raises for the caller's retry policy to classify.
+    """
+    merged_headers = {"User-Agent": DEFAULT_USER_AGENT}
+    if headers:
+        merged_headers.update(headers)
+    _THROTTLE.wait(host_key, min_interval)
+    session = _session_for(host_key)
+    response = session.post(
+        url, json=json_body, params=params, headers=merged_headers, timeout=_acquisition_timeout(timeout)
     )
     response.raise_for_status()
     return response.json()

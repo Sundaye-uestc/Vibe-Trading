@@ -285,6 +285,14 @@ class TestFetchMinutesRouting:
         loader.api.stk_mins.assert_called_once()
         assert "000001.SZ" in result
 
+    def test_intraday_opens_and_declared_board_lots(self) -> None:
+        loader = self._make_loader()
+        loader.api.stk_mins.return_value = _make_minute_df()
+        bars = loader._fetch_minutes(["000001.SZ"], "2025-01-02", "2025-01-03", "1m")["000001.SZ"]
+        assert DataLoader.volume_units["a_share"] == "lots"
+        assert bars["volume"].tolist() == [10.0, 12.0, 11.0]
+        assert bars.index[0] == pd.Timestamp("2025-01-02 09:30", tz="Asia/Shanghai")
+
     def test_etf_warns_and_skips(self) -> None:
         loader = self._make_loader()
         result = loader._fetch_minutes(["510050.SH"], "2025-01-02", "2025-01-03", "5m")

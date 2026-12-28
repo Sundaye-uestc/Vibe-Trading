@@ -44,6 +44,7 @@ def _lookup(market: str, end: str | None) -> list[dict]:
 
 
 class CotPositionsTool(BaseTool):
+    background_safe = True
     name = "get_cot_positions"
     description = (
         "CFTC weekly Commitments of Traders (COT) for physical commodity futures. Reads published "

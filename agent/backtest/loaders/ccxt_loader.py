@@ -19,6 +19,7 @@ import pandas as pd
 
 from backtest.loaders.base import (
     cached_loader_fetch,
+    label_intraday_bars,
     check_budget,
     positive_env_float,
     positive_env_int,
@@ -46,6 +47,22 @@ _TIMEFRAME_DELTA = {
     "1w": pd.Timedelta(weeks=1),
     "1M": pd.Timedelta(days=31),
 }
+
+
+def _page_limit(exchange) -> int:
+    """OHLCV page size to request: 1000, or less when the exchange caps lower.
+
+    Pagination stops on a page shorter than the request, so asking OKX (300)
+    or Kraken (720) for 1000 rows would end the history after one page.
+    """
+    features = getattr(exchange, "features", None)
+    spot = features.get("spot") if isinstance(features, dict) else None
+    spec = spot.get("fetchOHLCV") if isinstance(spot, dict) else None
+    cap = spec.get("limit") if isinstance(spec, dict) else None
+    if isinstance(cap, int) and not isinstance(cap, bool) and 0 < cap < 1000:
+        return cap
+    return 1000
+
 
 # P12-b: ccxt had no request timeout and an unbounded paginated fetch with
 # no retry budget, so a transient disconnect hung get_market_data for 10+
@@ -259,7 +276,10 @@ class DataLoader:
         """
         validate_date_range(start_date, end_date)
 
-        timeframe = _INTERVAL_MAP.get(interval, "1d")
+        timeframe = _INTERVAL_MAP.get(interval.strip())
+        if timeframe is None:
+            logger.warning("unsupported CCXT interval %r", interval)
+            return {}
         since_ms = int(pd.Timestamp(start_date).timestamp() * 1000)
         end_ms = int((pd.Timestamp(end_date) + pd.Timedelta(days=1)).timestamp() * 1000)
 
@@ -277,14 +297,28 @@ class DataLoader:
             instrument_type = "spot"
             try:
                 ccxt_symbol, instrument_type = _parse_ccxt_symbol(code)
-                exchange = get_exchange(instrument_type)
                 artifact = (bracket_artifacts or {}).get(code)
+                brackets = None
+                if instrument_type == "swap":
+                    if require_brackets and artifact is None:
+                        raise ValueError(
+                            f"strict margin-risk fetch for {ccxt_symbol} requires a "
+                            "maintenance-bracket artifact, but none was supplied. This loader "
+                            "does not fetch authenticated brackets live: "
+                            "binanceusdm.fetch_leverage_tiers requires a Binance API key "
+                            "this backtest path does not carry. Pass a validated artifact via "
+                            "DataLoader.fetch(bracket_artifacts={code: artifact})."
+                        )
+                    if artifact is not None:
+                        brackets = _validate_bracket_artifact(
+                            artifact, expected_symbol=ccxt_symbol
+                        )
 
                 def fetch_frame():
+                    exchange = get_exchange(instrument_type)
                     if instrument_type == "swap":
                         return self._fetch_perpetual(
                             exchange, ccxt_symbol, timeframe, since_ms, end_ms,
-                            bracket_artifact=artifact, require_brackets=require_brackets,
                         )
                     return self._fetch_one(
                         exchange, ccxt_symbol, timeframe, since_ms, end_ms
@@ -299,7 +333,30 @@ class DataLoader:
                     fields=None,
                     fetch=fetch_frame,
                 )
+                df = label_intraday_bars(
+                    df, source=self.name, code=code, interval=interval,
+                    start_date=start_date, end_date=end_date,
+                    # The exchange supplies UTC even for crypto crosses (ETH-BTC).
+                    declared_timezone="UTC",
+                )
                 if df is not None and not df.empty:
+                    if instrument_type == "swap":
+                        # Execution and funding must refer to the same instant.
+                        # Native settlement columns stay UTC-naive in the cache,
+                        # just like the index before label_intraday_bars.
+                        if df.index.tz is not None:
+                            df["funding_settlement_time"] = pd.to_datetime(
+                                df["funding_settlement_time"], utc=True
+                            )
+                        # Old cache entries may contain a previous caller's brackets.
+                        df = df.drop(
+                            columns=["maintenance_brackets", "maintenance_bracket_version"],
+                            errors="ignore",
+                        )
+                        if brackets is not None:
+                            records, version = brackets
+                            df["maintenance_brackets"] = json.dumps(records)
+                            df["maintenance_bracket_version"] = version
                     result[code] = df
             except Exception as exc:
                 if instrument_type == "swap" or code.strip().upper().endswith("-PERP"):
@@ -310,24 +367,8 @@ class DataLoader:
     @classmethod
     def _fetch_perpetual(
         cls, exchange, symbol: str, timeframe: str, since_ms: int, end_ms: int,
-        *, bracket_artifact: dict | None = None, require_brackets: bool = False,
     ) -> pd.DataFrame:
-        """Fetch aligned trade-price and mark-price candles for one USD-M swap.
-
-        Maintenance brackets are never fetched live (see
-        ``_validate_bracket_artifact``): they're attached only when the caller
-        supplies a validated artifact. A strict caller (``require_brackets``)
-        fails closed before any network call when no artifact is supplied.
-        """
-        if require_brackets and bracket_artifact is None:
-            raise ValueError(
-                f"strict margin-risk fetch for {symbol} requires a maintenance-bracket "
-                "artifact, but none was supplied. This loader does not perform a live "
-                "authenticated bracket fetch (binanceusdm.fetch_leverage_tiers requires "
-                "a Binance API key this backtest path does not carry) — pass a validated "
-                "artifact via DataLoader.fetch(bracket_artifacts={code: artifact})."
-            )
-
+        """Fetch aligned trade-price, mark-price and funding data for one USD-M swap."""
         trade = cls._fetch_one(exchange, symbol, timeframe, since_ms, end_ms)
         mark = cls._fetch_one(
             exchange,
@@ -363,12 +404,6 @@ class DataLoader:
             result.loc[aligned, "funding_rate"] = funding.loc[aligned, "funding_rate"]
             result.loc[aligned, "funding_settlement_time"] = aligned
 
-        if bracket_artifact is not None:
-            brackets, version = _validate_bracket_artifact(
-                bracket_artifact, expected_symbol=symbol
-            )
-            result["maintenance_brackets"] = json.dumps(brackets)
-            result["maintenance_bracket_version"] = version
         return result
 
     @staticmethod
@@ -438,7 +473,7 @@ class DataLoader:
 
         all_rows: list = []
         cursor = since_ms
-        limit = 1000
+        limit = _page_limit(exchange)
         deadline = time.monotonic() + _CCXT_FETCH_BUDGET_S
         label = f"ccxt fetch for {symbol}"
         hit_page_cap = True

@@ -11,24 +11,28 @@ form.
 Yahoo officially lists HOSE under ``.VN``; HNX and UPCOM are not supported.
 
 The chart endpoint returns each bar's ``trade_date`` as an epoch-second
-timestamp; this loader converts those to a tz-naive ``DatetimeIndex`` and clips
-the ascending series to the requested inclusive date window.
+timestamp. Daily labels keep session dates, and intraday bars use the
+opening instant in the exchange's timezone.
 """
 
 from __future__ import annotations
 
 import datetime as dt
 import logging
+import re
 from typing import Dict, List, Optional
 
 import pandas as pd
 
 from backtest.loaders import yahoo_client
 from backtest.loaders.base import (
+    acquisition_error_kind,
     cached_loader_fetch,
     infinite_price_mask,
-    is_lse_symbol,
-    normalize_lse_quote_currency,
+    interval_timedelta,
+    is_intraday_interval,
+    label_intraday_bars,
+    normalize_declared_quote_currency,
     resample_four_hour_bars,
     validate_date_range,
 )
@@ -61,9 +65,18 @@ def _is_supported(code: str) -> bool:
     (#1206).
     """
     upper = code.strip().upper()
+    # .SS is also Yahoo's native venue for Shanghai indices and funds.
+    # Restrict only the project's .SH/.SZ conversions to supported A shares.
+    if upper.endswith((".SH", ".SZ")):
+        return _is_a_share(upper)
     if upper.startswith("^") or yahoo_client.is_native_listing(upper):
         return True
     return upper.removesuffix(".US").endswith(("=F", "=X")) or (upper.isascii() and upper.isalpha() and len(upper) <= 5)
+
+
+def _is_a_share(code: str) -> bool:
+    """Recognize mainland A-share identities, excluding B shares and indices."""
+    return bool(re.fullmatch(r"(?:6[0-9]{5}\.(?:SH|SS)|[03][0-9]{5}\.SZ)", code.upper()))
 
 
 def _to_yahoo_interval(interval: str) -> str:
@@ -84,38 +97,6 @@ def _to_yahoo_interval(interval: str) -> str:
     return _INTERVAL_MAP.get(normalized.upper(), normalized.lower())
 
 
-def _is_intraday_interval(interval: str) -> bool:
-    """Return whether *interval* is finer than one day (minute/hour bars).
-
-    Daily-and-coarser intervals (``1D``/``1W``/``1M``) carry no meaningful
-    intraday time and must be midnight-indexed to align with every other
-    loader's daily bars; minute/hour intervals keep their real timestamp.
-
-    Project convention follows the interval map: a bare trailing ``M`` is a
-    month (e.g. ``1M``) while a bare trailing lowercase ``m`` is a minute (e.g.
-    ``5m``), so case is significant for that one suffix and is NOT folded.
-
-    Args:
-        interval: Backtest interval such as ``1D``, ``1H``, ``5m`` or ``30min``.
-
-    Returns:
-        ``True`` for minute/hour granularities, ``False`` for day/week/month.
-    """
-    raw = str(interval or "1D").strip()
-    if not raw:
-        return False
-    lowered = raw.lower()
-    # Multi-letter month forms ('mo'/'mth'/'mon') are daily-coarser.
-    if lowered.endswith(("mo", "mth", "mon")):
-        return False
-    # Explicit minute spellings and hours are intraday.
-    if lowered.endswith(("min", "h")):
-        return True
-    # Bare trailing letter: lowercase 'm' = minute (intraday), uppercase
-    # 'M' = month (coarser), 'd'/'w' = day/week (coarser).
-    return raw.endswith("m")
-
-
 def _epoch_seconds(date_str: str) -> int:
     """Convert a ``YYYY-MM-DD`` date to UTC midnight epoch seconds.
 
@@ -134,15 +115,22 @@ def _epoch_seconds(date_str: str) -> int:
 
 
 def _rows_to_frame(
-    rows: List[dict], start_date: str, end_date: str, interval: str = "1D"
+    rows: List[dict],
+    start_date: str,
+    end_date: str,
+    interval: str = "1D",
+    *,
+    code: Optional[str] = None,
+    declared_timezone: Optional[str] = None,
 ) -> pd.DataFrame:
     """Build the OHLCV frame from chart rows, clipped to the inclusive window.
 
     For daily-and-coarser intervals the DatetimeIndex is normalized to midnight
     so the dates line up with every other loader's midnight-indexed daily bars
     (Yahoo stamps daily bars at the US market-open epoch, e.g. 14:30 UTC, which
-    would otherwise break fallback merge/join/dedup). Minute/hour intervals keep
-    their real intraday timestamp.
+    would otherwise break fallback merge/join/dedup). Minute/hour bars go
+    through :func:`label_intraday_bars`: exchange-local, tz-aware bar opens,
+    clipped to the window's local days.
 
     Args:
         rows: Ascending ``{trade_date(epoch s), open, high, low, close, volume}``
@@ -151,34 +139,109 @@ def _rows_to_frame(
         end_date: Inclusive window end (``YYYY-MM-DD``).
         interval: Backtest interval such as ``1D`` or ``1H``; selects whether the
             index is normalized to midnight.
+        code: Project symbol; required for intraday bars, whose zone it decides.
+        declared_timezone: Exchange zone the chart meta declared, used when the
+            symbol's market names none (a ``^`` index).
 
     Returns:
-        DataFrame indexed by a tz-naive ``trade_date`` with float OHLCV columns,
-        or an empty frame when no row carries usable OHLC.
+        DataFrame indexed by ``trade_date`` with float OHLCV columns: naive
+        session dates for daily bars, an exchange-zone index for intraday ones;
+        an empty frame when no row carries usable OHLC.
+
+    Raises:
+        ValueError: Intraday rows without a ``code``.
     """
     if not rows:
         return pd.DataFrame()
 
+    intraday = is_intraday_interval(interval)
+    if intraday and not code:
+        raise ValueError("intraday Yahoo bars need the symbol whose exchange clock labels them")
     frame = pd.DataFrame(rows)
-    index = pd.to_datetime(frame["trade_date"], unit="s", utc=True).dt.tz_convert(None)
-    if not _is_intraday_interval(interval):
-        index = index.dt.normalize()
+    index = pd.to_datetime(frame["trade_date"], unit="s", utc=True)
+    if not intraday:
+        index = index.dt.tz_convert(None).dt.normalize()
     frame = frame.drop(columns=["trade_date"])
     frame.index = pd.DatetimeIndex(index)
     frame.index.name = "trade_date"
 
     for column in _OHLCV_COLUMNS:
         if column not in frame.columns:
-            frame[column] = 0.0 if column == "volume" else pd.NA
+            frame[column] = pd.NA
 
     frame = frame.loc[:, list(_OHLCV_COLUMNS)].apply(pd.to_numeric, errors="coerce")
     frame["volume"] = frame["volume"].fillna(0.0)
     frame = frame.dropna(subset=["open", "high", "low", "close"])
 
+    if intraday:
+        frame = label_intraday_bars(
+            frame.astype(float).sort_index(),
+            source="yahoo",
+            code=code,
+            interval=interval,
+            start_date=start_date,
+            end_date=end_date,
+            declared_timezone=declared_timezone,
+        )
+        return frame
     lower = pd.Timestamp(start_date).normalize()
     upper = pd.Timestamp(end_date).normalize() + pd.Timedelta(days=1)
     frame = frame[(frame.index >= lower) & (frame.index < upper)]
-    return frame.astype(float).sort_index()
+    frame = frame.astype(float).sort_index()
+    frame.attrs.update(timezone="UTC", timestamp_basis="session_date")
+    return frame
+
+
+def _mainland_session_bars(frame: pd.DataFrame, interval: str) -> pd.DataFrame:
+    """Fold Yahoo boundary prints into the closing bar, never an order slot.
+
+    Yahoo may publish the final morning trade at 11:30. Its native hourly
+    grid also starts an afternoon candle at 12:30, spanning the break. Build
+    longer intervals from quarter-hours on the exchange's two trading blocks.
+    """
+    if frame.empty:
+        return frame
+    token = interval.strip().upper()
+    aggregate = token in {"1H", "4H"}
+    width = interval_timedelta("15m" if aggregate else interval)
+    minute = frame.index.hour * 60 + frame.index.minute
+    morning, noon, afternoon, end = 570, 690, 780, 900
+    boundary = (minute == noon) | (minute == end)
+    regular = ((minute >= morning) & (minute < noon)) | ((minute >= afternoon) & (minute < end))
+    # Without the preceding window we have no evidence of its opening price.
+    paired = boundary & (frame.index - width).isin(frame.index)
+    selected = regular | paired
+    frame = frame.loc[selected]
+    labels = frame.index.where(~paired[selected], frame.index - width)
+    if aggregate:
+        minutes = labels.hour * 60 + labels.minute
+        if token == "4H":
+            starts = morning
+        else:
+            anchor = (minutes >= afternoon).astype(int) * (afternoon - morning) + morning
+            starts = anchor + (minutes - anchor) // 60 * 60
+        labels = labels.normalize() + pd.to_timedelta(starts, unit="min")
+    if not aggregate and not paired.any():
+        return frame
+    # A partial window that lacks its opening bar is not an executable open.
+    result = frame.groupby(labels, sort=True).agg(
+        {"open": "first", "high": "max", "low": "min", "close": "last", "volume": "sum"}
+    )
+    result = result.loc[result.index.isin(frame.index)]
+    result.index.name = "trade_date"
+    result.attrs = dict(frame.attrs)
+    return result
+
+
+def _market_names_zone(code: str) -> bool:
+    """Return whether the exchange-zone table decides ``code``'s clock alone."""
+    from ._bar_clock import exchange_timezone
+
+    try:
+        exchange_timezone(code)
+    except ValueError:
+        return False
+    return True
 
 
 @register
@@ -188,12 +251,12 @@ class DataLoader:
     name = "yahoo"
     markets = {
         "us_equity", "hk_equity", "india_equity", "kr_equity", "ca_equity",
-        "vietnam_equity", "uk_equity",
+        "vietnam_equity", "uk_equity", "a_share",
     }
     # Yahoo chart volume is single shares for US/HK equities
     # (HKUDS/Vibe-Trading#1062; HK verified 2026-08-11, 00700.HK ratio 1.00
     # vs tencent/eastmoney). Other equity markets stay undeclared.
-    volume_units = {"us_equity": "shares", "hk_equity": "shares", "uk_equity": "shares"}
+    volume_units = {"a_share": "shares", "us_equity": "shares", "hk_equity": "shares", "uk_equity": "shares"}
     requires_auth = False
 
     def is_available(self) -> bool:
@@ -228,6 +291,7 @@ class DataLoader:
             that fails or returns no data is omitted; one failure never aborts
             the batch.
         """
+        self.fetch_errors: dict[str, str] = {}
         del fields
         if not codes:
             return {}
@@ -235,9 +299,14 @@ class DataLoader:
 
         result: Dict[str, pd.DataFrame] = {}
         for code in codes:
+            if not _is_supported(code):
+                self.fetch_errors[code] = "source_unavailable"
+                continue
             try:
+                mainland = _is_a_share(code) and is_intraday_interval(interval)
                 df = cached_loader_fetch(
                     source=self.name,
+                    source_revision="mainland-sessions-v1" if mainland else None,
                     symbol=code,
                     timeframe=interval,
                     start_date=start_date,
@@ -248,18 +317,23 @@ class DataLoader:
                     ),
                 )
                 if df is None or df.empty:
+                    self.fetch_errors[code] = "no_data"
                     continue
                 invalid = infinite_price_mask(df)
                 if invalid.any():
                     logger.warning("yahoo: dropping %d infinite price bar(s) for %s", invalid.sum(), code)
                     df = df.loc[~invalid]
-                # Older 4H cache entries also contain provider-native hourly bars.
-                if str(interval).strip().upper() == "4H" and not df.empty:
+                if mainland:
+                    df = _mainland_session_bars(df, interval)
+                elif str(interval).strip().upper() == "4H" and not df.empty:
                     df = resample_four_hour_bars(df)
                 if not df.empty:
                     result[code] = df
+                else:
+                    self.fetch_errors[code] = "invalid_data"
             except Exception as exc:
-                logger.warning("yahoo failed for %s: %s", code, exc)
+                self.fetch_errors[code] = acquisition_error_kind(exc)
+                logger.warning("yahoo failed for %s: %s", code, self.fetch_errors[code])
         return result
 
     def _fetch_one(
@@ -282,16 +356,33 @@ class DataLoader:
 
         # period2 is exclusive on Yahoo; extend one day past end_date so the
         # final inclusive bar is fetched, then clip precisely in _rows_to_frame.
-        period1 = _epoch_seconds(start_date)
-        period2 = _epoch_seconds(end_date) + 86400
+        # Intraday windows are exchange-local days, which can start or end
+        # up to a day either side of the UTC day; fetch that margin too.
+        margin = 86400 if is_intraday_interval(interval) else 0
+        period1 = _epoch_seconds(start_date) - margin
+        period2 = _epoch_seconds(end_date) + 86400 + margin
 
+        # Only an instrument whose market names no exchange (a ``^`` index)
+        # needs the zone the chart meta declares.
+        meta: dict = {}
+        extra = {"meta_out": meta} if margin and not _market_names_zone(code) else {}
         rows, currency = yahoo_client.get_chart(
             code,
-            interval=_to_yahoo_interval(interval),
+            interval="15m" if _is_a_share(code) and interval.strip().upper() in {"1H", "4H"}
+            else _to_yahoo_interval(interval),
             period1=period1,
             period2=period2,
+            **extra,
         )
-        frame = _rows_to_frame(rows, start_date, end_date, interval)
-        if is_lse_symbol(code):
-            frame = normalize_lse_quote_currency(frame, currency)
+        if not rows:
+            return None
+        if (_is_a_share(code) or re.fullmatch(r"[05]\d{5}\.SS", code.upper())) and currency != "CNY":
+            raise ValueError("Mainland share, fund and index quotes must declare CNY")
+        frame = _rows_to_frame(
+            rows, start_date, end_date, interval,
+            code=code, declared_timezone=meta.get("exchange_timezone"),
+        )
+        frame = normalize_declared_quote_currency(frame, code, currency)
+        if not frame.empty and infinite_price_mask(frame).all():
+            raise ValueError("no finite Yahoo price bars")
         return frame if not frame.empty else None
